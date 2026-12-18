@@ -55,6 +55,8 @@
  * their flat string key (e.g. `ext["x-feed.cursor"]`).
  */
 
+import { LocatorError } from "./errors.ts";
+
 // ── Read params + parsed url shape ──────────────────────────────────
 
 /**
@@ -282,7 +284,7 @@ export function parseUrl(url: string): ParsedUrl {
       case "page": {
         const n = Number(value);
         if (!Number.isFinite(n)) {
-          throw new Error(`Invalid ${key}: ${value}`);
+          throw new LocatorError(`Invalid ${key}: ${value}`);
         }
         params[key] = n;
         break;
@@ -300,7 +302,7 @@ export function parseUrl(url: string): ParsedUrl {
         params.fields = value.split(",").map((f) => f.trim()).filter(Boolean);
         break;
       default:
-        throw new Error(`Unknown read param: ${key}`);
+        throw new LocatorError(`Unknown read param: ${key}`);
     }
   }
 
@@ -315,7 +317,7 @@ export function parseUrl(url: string): ParsedUrl {
   let effectiveGlob = uriGlob;
   let effectiveUri = uriPrefix;
   if (uriGlob && params.pattern !== undefined) {
-    throw new Error(
+    throw new LocatorError(
       `b3nd-save: cannot combine URI-embedded glob ("${uriGlob}") with ` +
         `?pattern= query param ("${params.pattern}") — pick one`,
     );
@@ -337,7 +339,7 @@ export function parseUrl(url: string): ParsedUrl {
   if (explicitFn !== undefined) {
     fn = explicitFn;
   } else if (hasWildcards) {
-    throw new Error(
+    throw new LocatorError(
       `b3nd-save: URL contains wildcards but ?fn= is absent — declare ` +
         `the verb explicitly (e.g. ?fn=find for "**", ?fn=ls for "*"/"?")`,
     );
@@ -349,13 +351,13 @@ export function parseUrl(url: string): ParsedUrl {
   if (hasWildcards) {
     const hasDoubleStar = effectiveGlob.includes("**");
     if (fn === "ls" && hasDoubleStar) {
-      throw new Error(
+      throw new LocatorError(
         `b3nd-save: ?fn=ls rejects URLs containing "**" — use ?fn=find for ` +
           `recursive walks`,
       );
     }
     if (fn === "find" && !hasDoubleStar) {
-      throw new Error(
+      throw new LocatorError(
         `b3nd-save: ?fn=find requires "**" in the URL (or in legacy ` +
           `?pattern=); got "${effectiveGlob}"`,
       );
@@ -365,7 +367,7 @@ export function parseUrl(url: string): ParsedUrl {
     // nonsense and we reject it explicitly so callers don't get a
     // confusing point-read attempt on a literal "**" key.
     if (fn === "read") {
-      throw new Error(
+      throw new LocatorError(
         `b3nd-save: ?fn=read rejects URLs containing wildcards — use ?fn=ls ` +
           `or ?fn=find`,
       );
