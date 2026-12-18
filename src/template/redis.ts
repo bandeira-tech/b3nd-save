@@ -47,8 +47,9 @@ export function toRedis(plan: TemplatePlan): RedisQuery {
   return {
     match,
     lex: {
-      // Strictly above the prefix: a hole always holds something.
-      min: plan.prefix === "" ? "-" : `(${plan.prefix}`,
+      // Strictly above the prefix, the empty one included: a hole always
+      // holds something.
+      min: `(${plan.prefix}`,
       max: plan.upper === null ? "+" : `(${plan.upper}`,
     },
     exact: onlyRest,

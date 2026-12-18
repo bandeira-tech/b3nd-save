@@ -78,9 +78,43 @@ export type Params = Record<
 const VARCHAR = "(?:[A-Za-z0-9_]|%[0-9A-Fa-f]{2})";
 const VARNAME = new RegExp(`^${VARCHAR}+(?:\\.${VARCHAR}+)*$`);
 
-// RFC 6570 §2.1: what literal text may not contain.
-// deno-lint-ignore no-control-regex
-const NOT_LITERAL = /[\x00-\x20"'<>\\^`{|}\x7f]|%(?![0-9A-Fa-f]{2})/;
+/**
+ * RFC 6570 section 2.1: the first character literal text may not hold,
+ * or null. Outside ASCII the RFC allows `ucschar` and `iprivate`, which
+ * leaves out the C1 controls, the noncharacters and lone surrogates.
+ */
+function notLiteral(text: string): string | null {
+  for (let i = 0; i < text.length;) {
+    const point = text.codePointAt(i)!;
+    const ch = String.fromCodePoint(point);
+    if (point < 0x80) {
+      if (point <= 0x20 || point === 0x7f || "\"'<>\\^`{|}".includes(ch)) {
+        return ch;
+      }
+      if (ch === "%" && !/^%[0-9A-Fa-f]{2}/.test(text.slice(i, i + 3))) {
+        return ch;
+      }
+    } else if (!allowedBeyondAscii(point)) return ch;
+    i += ch.length;
+  }
+  return null;
+}
+
+function allowedBeyondAscii(point: number): boolean {
+  if (point >= 0xd800 && point <= 0xdfff) return false; // half a pair
+  // iprivate
+  if (
+    (point >= 0xe000 && point <= 0xf8ff) ||
+    (point >= 0xf0000 && point <= 0xffffd) ||
+    (point >= 0x100000 && point <= 0x10fffd)
+  ) return true;
+  // ucschar
+  if (point >= 0xa0 && point <= 0xd7ff) return true;
+  if (point >= 0xf900 && point <= 0xfdcf) return true;
+  if (point >= 0xfdf0 && point <= 0xffef) return true;
+  if (point >= 0xe0000 && point < 0xe1000) return false;
+  return point >= 0x10000 && point <= 0xefffd && (point & 0xffff) <= 0xfffd;
+}
 
 /** Parse a template. Throws {@link TemplateError} on anything RFC 6570 forbids. */
 export function parseTemplate(source: string): Template {
@@ -89,13 +123,13 @@ export function parseTemplate(source: string): Template {
   while (at < source.length) {
     const open = source.indexOf("{", at);
     const text = source.slice(at, open < 0 ? source.length : open);
-    const bad = text.match(NOT_LITERAL);
-    if (bad) {
+    const bad = notLiteral(text);
+    if (bad !== null) {
       throw new TemplateError(
-        bad[0] === "}"
+        bad === "}"
           ? `A "}" with no "{" before it: ${source}`
           : `Not allowed in the literal text of a template: ${
-            JSON.stringify(bad[0])
+            JSON.stringify(bad)
           }`,
       );
     }
@@ -196,7 +230,8 @@ const RULES: Record<Operator, OperatorRule> = {
 };
 
 function valueOf(params: Params, name: string): string | undefined {
-  const value = params[name];
+  // Own properties only: a variable may be called "constructor".
+  const value = Object.hasOwn(params, name) ? params[name] : undefined;
   if (value === undefined || value === null) return undefined;
   if (typeof value === "string") return value;
   if (typeof value === "number" || typeof value === "boolean") {
@@ -268,7 +303,9 @@ export function expand(template: string | Template, params: Params): string {
     ? parseTemplate(template)
     : template;
   return parsed.parts.map((part) =>
-    part.kind === "literal" ? part.text : expandExpression(part, params)
+    part.kind === "literal"
+      ? encodeReserved(part.text)
+      : expandExpression(part, params)
   ).join("");
 }
 
@@ -334,8 +371,9 @@ export function upperBound(prefix: string): string | null {
  *
  * A variable in `{var}` or `{+var}` that has no value becomes a hole.
  * Everything else is expanded as RFC 6570 says. Throws
- * {@link TemplateError} when two holes touch (they could not be told
- * apart) or when a hole falls after the `?` of the query string.
+ * {@link TemplateError} when two holes share a path segment (what each
+ * held could not be told apart), when one name is left out twice, or when
+ * a hole falls after the `?` of the query string.
  */
 export function plan(
   template: string | Template,
@@ -355,18 +393,34 @@ export function plan(
   };
   for (const part of parsed.parts) {
     if (part.kind === "literal") {
-      push(part.text);
+      // As in `expand`: literal text a URI cannot hold is percent-encoded,
+      // so a literal "ü" and a value "ü" name the same URI.
+      push(encodeReserved(part.text));
       continue;
     }
     const canBeHole = (part.operator === "" || part.operator === "+") &&
       part.names.length === 1;
     if (canBeHole && valueOf(params, part.names[0]) === undefined) {
+      const name = part.names[0];
+      // Two holes with no "/" between them cannot be told apart: text an
+      // expanded value may hold ("." or "-" or a digit) could belong to
+      // either. So a path segment holds at most one.
       const previous = bound[bound.length - 1];
-      if (previous?.kind === "hole") {
+      const before = bound[bound.length - 2];
+      const neighbour = previous?.kind === "hole"
+        ? previous
+        : previous?.kind === "literal" && !previous.text.includes("/") &&
+            before?.kind === "hole"
+        ? before
+        : undefined;
+      if (neighbour) {
         throw new TemplateError(
-          `{${previous.name}} and {${
-            part.names[0]
-          }} have nothing between them, so they cannot be told apart. Give one of them a value`,
+          `{${neighbour.name}} and {${name}} share a path segment, so what each held cannot be told apart. Give one of them a value`,
+        );
+      }
+      if (bound.some((b) => b.kind === "hole" && b.name === name)) {
+        throw new TemplateError(
+          `{${name}} is left out twice, and no single value can fill both places`,
         );
       }
       bound.push({
@@ -429,7 +483,9 @@ export function plan(
 /**
  * A function that tells whether a URI is one the plan names, and if so
  * what each hole held. A `{var}` value comes back percent-decoded, so it
- * equals what `expand` was given. A `{+var}` value comes back as written.
+ * equals what `expand` was given, for any value that is not empty. (An
+ * empty value expands to an empty segment, and a hole never matches
+ * nothing.) A `{+var}` value comes back as written.
  */
 export function matcher(
   p: TemplatePlan,
@@ -478,18 +534,22 @@ export function toGlobLocator(p: TemplatePlan): string {
       "Lowering onto the glob grammar chooses ?fn= itself; plan the template without a query string",
     );
   }
-  if (p.tail.length === 0) return p.prefix;
+  const literals = p.tail.filter((t): t is Literal => t.kind === "literal");
+  if ((p.prefix + literals.map((t) => t.text).join("")).includes("*")) {
+    throw new TemplateError(
+      'The glob grammar reads "*" as a wildcard, so a template with a literal "*" cannot be lowered onto it',
+    );
+  }
+  // One URI. The glob grammar lists a bare URI that ends in "/", so say
+  // plainly that this one is to be read.
+  if (p.tail.length === 0) {
+    return p.prefix.endsWith("/") ? `${p.prefix}?fn=read` : p.prefix;
+  }
   // The stores, and every rig in front of them, route a locator by its
   // scheme and host. A hole there leaves nothing to route by.
   if (!/^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/]*\//.test(p.prefix)) {
     throw new TemplateError(
       "The glob grammar routes by scheme and host, so a template must spell both out before its first variable",
-    );
-  }
-  const literals = p.tail.filter((t): t is Literal => t.kind === "literal");
-  if ((p.prefix + literals.map((t) => t.text).join("")).includes("*")) {
-    throw new TemplateError(
-      'The glob grammar reads "*" as a wildcard, so a template with a literal "*" cannot be lowered onto it',
     );
   }
   const holes = p.tail.filter((t): t is Hole => t.kind === "hole");

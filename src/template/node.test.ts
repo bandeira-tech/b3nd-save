@@ -1,0 +1,132 @@
+/// <reference lib="deno.ns" />
+/**
+ * `templates(node)`: template locators answered by the stores as they are,
+ * through the four operations and nothing else.
+ */
+
+import { assertEquals, assertRejects, assertThrows } from "@std/assert";
+import { mapToBytes, SaveClient } from "../clients/mod.ts";
+import { BYTES_ENTITY } from "../entity.ts";
+import { MemoryStore } from "../memory/mod.ts";
+import { CASES, CORPUS, expected, label } from "./_corpus.ts";
+import { templates } from "./node.ts";
+import { expand, plan, TemplateError } from "./template.ts";
+
+async function seeded() {
+  const store = new MemoryStore();
+  await store.provisionEntity(store.entitySupport(BYTES_ENTITY));
+  const client = new SaveClient(mapToBytes, BYTES_ENTITY, store);
+  const bytes = new TextEncoder().encode("x");
+  await client.receive(CORPUS.map((uri) => [uri, bytes]));
+  return templates(client);
+}
+
+const NOTES = "mutable://app/users/{user}/notes/{id}";
+
+Deno.test("templates(node): a locator with a variable left in it lists what matches", async () => {
+  const node = await seeded();
+  const locator = "mutable://app/users/alice/notes/{id}";
+  const [[echoed, uris]] = await node.read<string[]>([locator]);
+  assertEquals(echoed, locator); // the caller's locator comes back, not the lowered one
+  assertEquals([...uris].sort(), expected(plan(locator)));
+});
+
+Deno.test("templates(node): every query of the shared set that can be lowered is exact", async () => {
+  const node = await seeded();
+  let answered = 0;
+  for (const c of CASES) {
+    const [template, params] = c;
+    const p = plan(template, params);
+    if (p.tail.length === 0) continue; // one URI: covered below
+    // What a caller sends: the values it knows filled in, the rest left.
+    const locator = p.prefix +
+      p.tail.map((t) =>
+        t.kind === "literal" ? t.text : `{${t.many ? "+" : ""}${t.name}}`
+      ).join("");
+    let uris: string[];
+    try {
+      [[, uris]] = await node.read<string[]>([locator]);
+    } catch (e) {
+      if (e instanceof TemplateError) continue; // stated limits of the lowering
+      throw e;
+    }
+    assertEquals([...uris].sort(), expected(p), label(c));
+    answered++;
+  }
+  assertEquals(answered, 11);
+});
+
+Deno.test("templates(node): count, and the two names for listing", async () => {
+  const node = await seeded();
+  const base = "mutable://app/users/{user}/notes/1";
+  const want = expected(plan(base));
+  const [[, n], [, ls], [, find]] = await node.read([
+    `${base}?fn=count`,
+    `${base}?fn=ls&format=uris`,
+    `${base}?fn=find`,
+  ]);
+  assertEquals(n, want.length);
+  assertEquals((ls as string[]).slice().sort(), want);
+  assertEquals((find as string[]).slice().sort(), want);
+  assertEquals(want.length, 8);
+});
+
+Deno.test("templates(node): templates and plain locators share one read, in order", async () => {
+  const node = await seeded();
+  const one = expand(NOTES, { user: "alice", id: "1" });
+  const answers = await node.read([
+    one,
+    "mutable://app/users/alice/logs/{day}.json",
+    "mutable://app/users/nobody/notes/1",
+    "mutable://app/users/alice/notes/*?fn=ls&format=uris",
+  ]);
+  assertEquals(answers.map(([locator]) => locator), [
+    one,
+    "mutable://app/users/alice/logs/{day}.json",
+    "mutable://app/users/nobody/notes/1",
+    "mutable://app/users/alice/notes/*?fn=ls&format=uris",
+  ]);
+  assertEquals(answers[0][1] instanceof Uint8Array, true); // a plain read
+  assertEquals((answers[1][1] as string[]).length, 2);
+  assertEquals(answers[2][1] ?? null, null); // a plain miss
+  assertEquals(Array.isArray(answers[3][1]), true); // the glob grammar, untouched
+});
+
+Deno.test("templates(node): what it does not take is refused as the caller's mistake", async () => {
+  const node = await seeded();
+  const refused = [
+    "mutable://app/users/{user}/notes/{id}?limit=2", // paging
+    "mutable://app/users/{user}/notes/{id}?fn=read",
+    "mutable://app/{a}{b}/x", // two variables that touch
+    "{scheme}://app/users/alice/notes/1", // nothing to route by
+  ];
+  for (const locator of refused) {
+    const e = await assertRejects(() => node.read([locator]), TemplateError);
+    assertEquals(e.code, "INVALID_URI", locator);
+  }
+  assertThrows(
+    () =>
+      node.observe(
+        ["mutable://app/users/{user}/**"],
+        new AbortController().signal,
+      ),
+    TemplateError,
+  );
+});
+
+Deno.test("templates(node): status says the node takes templates; receive passes through", async () => {
+  const node = await seeded();
+  const status = await node.status();
+  assertEquals(
+    typeof (status.details as { templates?: string }).templates,
+    "string",
+  );
+  const uri = expand(NOTES, { user: "dora", id: "new note" });
+  assertEquals(uri, "mutable://app/users/dora/notes/new%20note");
+  const [result] = await node.receive([[uri, new TextEncoder().encode("y")]]);
+  assertEquals(result.accepted, true);
+  const [[, uris]] = await node.read<string[]>([
+    "mutable://app/users/dora/notes/{id}",
+  ]);
+  assertEquals(uris, [uri]);
+});

@@ -4,11 +4,14 @@
  *
  *   TEMPLATE_PG_URL=postgres://postgres@127.0.0.1:54329/postgres \
  *   TEMPLATE_REDIS_ADDR=127.0.0.1:63799 \
+ *
+ *   TEMPLATE_MYSQL="mysql --host=127.0.0.1 --port=33069 --user=root" \
  *     deno test --allow-all src/template/engines.integration.test.ts
  *
- * Each test is skipped when its variable is unset. Both clean up after
+ * Each test is skipped when its variable is unset. All clean up after
  * themselves: the Postgres test works in a schema of its own and drops
- * it; the Redis test deletes exactly the keys it wrote and never flushes.
+ * it; the MySQL test does the same with a database; the Redis test
+ * deletes exactly the keys it wrote and never flushes.
  */
 
 import { assert, assertEquals } from "@std/assert";
@@ -20,6 +23,9 @@ import { toRedis } from "./redis.ts";
 
 const PG_URL = Deno.env.get("TEMPLATE_PG_URL");
 const REDIS_ADDR = Deno.env.get("TEMPLATE_REDIS_ADDR");
+// The `mysql` command line client and how it reaches the server, e.g.
+// "mysql --host=127.0.0.1 --port=33069 --user=root". No driver is needed.
+const MYSQL = Deno.env.get("TEMPLATE_MYSQL");
 
 Deno.test({
   name: "postgres: every query selects what the plan's regex selects",
@@ -76,6 +82,103 @@ Deno.test({
     } finally {
       await client.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
       await client.end();
+    }
+  },
+});
+
+// ── MySQL, through its own command line client ──────────────────────
+
+const hex = (text: string) =>
+  "CONVERT(X'" +
+  Array.from(new TextEncoder().encode(text), (b) =>
+    b.toString(16).padStart(2, "0")).join("") +
+  "' USING utf8mb4)";
+
+/** Run a script; answer the rows it printed, one per line. */
+async function mysql(script: string): Promise<string[]> {
+  const [bin, ...args] = MYSQL!.split(" ");
+  const child = new Deno.Command(bin, {
+    args: [
+      ...args,
+      "--batch",
+      "--raw",
+      "--skip-column-names",
+      "--default-character-set=utf8mb4",
+    ],
+    stdin: "piped",
+    stdout: "piped",
+    stderr: "piped",
+  }).spawn();
+  const writer = child.stdin.getWriter();
+  await writer.write(new TextEncoder().encode(script));
+  await writer.close();
+  const { code, stdout, stderr } = await child.output();
+  if (code !== 0) throw new Error(new TextDecoder().decode(stderr));
+  return new TextDecoder().decode(stdout).split("\n").filter((l) => l !== "");
+}
+
+/** A statement with `?` placeholders, as a prepared statement in a script. */
+const prepared = (sql: string, args: string[]) =>
+  args.map((a, i) => `SET @a${i} = ${hex(a)};`).join("\n") +
+  `\nSET @q = ${hex(sql)};\nPREPARE s FROM @q;\nEXECUTE s` +
+  (args.length ? ` USING ${args.map((_, i) => `@a${i}`).join(", ")}` : "") +
+  ";\n";
+
+Deno.test({
+  name: "mysql: every query selects what the plan's regex selects",
+  ignore: !MYSQL,
+  async fn() {
+    const db = `tpl_${crypto.randomUUID().replaceAll("-", "")}`;
+    try {
+      // The range compares by code point only on a binary collation, and
+      // utf8mb4_bin pads with spaces ('a ' = 'a'), so it is 0900_bin.
+      await mysql(
+        `CREATE DATABASE ${db};\nUSE ${db};\n` +
+          "CREATE TABLE outputs (uri VARCHAR(700) CHARACTER SET utf8mb4 " +
+          "COLLATE utf8mb4_0900_bin PRIMARY KEY);\n" +
+          "CREATE TABLE loose (uri VARCHAR(700) CHARACTER SET utf8mb4 " +
+          "COLLATE utf8mb4_0900_ai_ci, KEY (uri));\n" +
+          CORPUS.map((uri) =>
+            `INSERT INTO outputs VALUES (${hex(uri)});\n` +
+            `INSERT INTO loose VALUES (${hex(uri)});`
+          ).join("\n"),
+      );
+      let looseWrong = 0;
+      for (const c of CASES) {
+        const p = planOf(c);
+        const q = toSql(p, "mysql");
+        assertEquals(q.exact, true, label(c));
+        const rows = await mysql(
+          `USE ${db};\n` +
+            prepared(`SELECT uri FROM outputs WHERE ${q.where}`, q.args),
+        );
+        assertEquals(rows.sort(), expected(p), label(c));
+        // The same clause on the server's default collation, to see
+        // whether the warning in sql.ts is earned.
+        const loose = await mysql(
+          `USE ${db};\n` +
+            prepared(`SELECT uri FROM loose WHERE ${q.where}`, q.args),
+        );
+        if (JSON.stringify(loose.sort()) !== JSON.stringify(expected(p))) {
+          looseWrong++;
+        }
+      }
+      console.log(
+        `  on a utf8mb4_0900_ai_ci column, ${looseWrong} of ${CASES.length} queries answer wrongly`,
+      );
+      assert(looseWrong > 0, "the default collation was expected to go wrong");
+      // The range is something the primary key can seek.
+      const q = toSql(plan(NOTES, { user: "alice" }), "mysql");
+      const explained = await mysql(
+        `USE ${db};\n` +
+          prepared(`EXPLAIN SELECT uri FROM outputs WHERE ${q.where}`, q.args),
+      );
+      assert(
+        /\trange\t.*PRIMARY/.test(explained.join("\n")),
+        explained.join("\n"),
+      );
+    } finally {
+      await mysql(`DROP DATABASE IF EXISTS ${db};`);
     }
   },
 });
@@ -167,6 +270,8 @@ Deno.test({
         await r.call("ZADD", index, "0", uri);
         await r.call("SET", uri, "x"); // and each URI as a key, for SCAN
       }
+      // An empty member: "everything" must not return it.
+      await r.call("ZADD", index, "0", "");
       let exactCount = 0;
       for (const c of CASES) {
         const p = planOf(c);
@@ -214,8 +319,8 @@ Deno.test({
           `scan ${label(c)}`,
         );
       }
-      // One URI, and the three "everything under a prefix" queries.
-      assertEquals(exactCount, 4);
+      // Two single URIs, and the three "everything under a prefix" queries.
+      assertEquals(exactCount, 5);
     } finally {
       await r.call("DEL", index, ...CORPUS);
       r.close();

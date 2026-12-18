@@ -17,12 +17,19 @@
  * The range is only right when the column compares by code point, which
  * is not every engine's default:
  *
- *   - SQLite: the default `BINARY` collation. Nothing to do.
+ *   - SQLite: the default `BINARY` collation, in a database whose text
+ *     encoding is UTF-8 (the default). In a UTF-16 database the order of
+ *     stored text is not code point order and the range is wrong.
  *   - Postgres: the clause says `COLLATE "C"`. For the range to use an
  *     index, build the index the same way: `(uri COLLATE "C")`.
- *   - MySQL: the column needs a binary collation, `utf8mb4_bin` or
- *     `utf8mb4_0900_bin`. With the default (`…_ai_ci`) the range and the
- *     case of a prefix are both wrong.
+ *   - MySQL: the column needs `utf8mb4_0900_bin`. Not `utf8mb4_bin`,
+ *     which pads with spaces, so `'a '` equals `'a'` there. And not the
+ *     default (`utf8mb4_0900_ai_ci`), where a query that is a range alone
+ *     also returns URIs that differ only in case: run on MySQL 8.4, one
+ *     of the test queries went wrong there.
+ *
+ * One more limit holds for SQLite: its text functions stop at a U+0000,
+ * so the clause is not right for stored URIs that contain one.
  */
 
 import type { Hole, Literal, TemplatePlan } from "./template.ts";
@@ -87,8 +94,10 @@ export function toSql(
     return { where: clauses.join(" AND "), args, exact: true };
   }
   if (dialect === "mysql") {
-    // c: case-sensitive. n: "." also matches line terminators.
-    clauses.push(`REGEXP_LIKE(${uri}, ${bind(plan.regex)}, 'cn')`);
+    // c: case-sensitive. n: "." also matches line terminators. And "\z"
+    // for the end: in ICU a "$" also matches before a final line break.
+    const regex = plan.regex.replace(/\$$/, "\\z");
+    clauses.push(`REGEXP_LIKE(${uri}, ${bind(regex)}, 'cn')`);
     return { where: clauses.join(" AND "), args, exact: true };
   }
 
@@ -111,7 +120,12 @@ export function toSql(
       `length(${rest()}) - length(replace(${rest()}, '/', '')) = ${slashes}`,
     );
   }
-  return { where: clauses.join(" AND "), args, exact: fits && !anyDepth };
+  return {
+    // With no prefix and no pattern there is nothing to say in SQL.
+    where: clauses.length > 0 ? clauses.join(" AND ") : "1 = 1",
+    args,
+    exact: fits && !anyDepth,
+  };
 }
 
 /** One part of the tail as SQLite GLOB text. A hole is one or more characters. */

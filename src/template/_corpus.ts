@@ -50,6 +50,7 @@ export const CASES: [string, Params][] = [
   [NOTES, {}], // two holes
   [NOTES, { id: "1" }], // a hole in the middle
   [NOTES, { user: "alice", id: "2" }], // no hole: one URI
+  [NOTES, { user: "alice", id: "" }], // one URI that ends in "/"
   [NOTES, { user: "nobody" }], // matches nothing
   [NOTES, { user: "ülrich" }], // a value that needs encoding
   [`${P}/{user}/{+rest}`, { user: "alice" }], // everything under a prefix

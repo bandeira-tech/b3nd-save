@@ -1,8 +1,8 @@
 # URI Templates as locators
 
-Status: a spike on one branch. Nothing in the package imports it, no store was
-changed, and it is not exported. It exists to make one idea concrete enough to
-decide on.
+Status: a spike on one branch. Nothing else in the package imports it, no store
+was changed, and it is not exported. It exists to make one idea concrete enough
+to decide on.
 
 ## The idea
 
@@ -43,14 +43,36 @@ toGlobLocator(p); // "mutable://app/users/alice/notes/*?fn=ls&format=uris"
 `{` and `}` cannot appear in a real URI, so a template is never mistaken for
 one. The glob grammar the stores serve today uses `*` and `?`, which can.
 
+## A node that takes templates today
+
+`templates(node)` in `./node.ts` wraps any node that answers the glob grammar
+and makes it answer template locators too, with the four operations and nothing
+else:
+
+```ts
+const node = templates(new SaveClient(mapToBytes, BYTES_ENTITY, store));
+await node.read(["mutable://app/users/alice/notes/{id}"]); // the URIs that match
+await node.read(["mutable://app/users/{user}/notes/1?fn=count"]); // how many
+```
+
+It lowers the template onto the glob grammar, reads from the node behind it and
+filters the answer with the template's own matcher, so the answer is exact
+whatever the store pushed down. Plain locators and `receive` pass through. It
+does not page, and it refuses `observe` with a template for now.
+
 ## What comes from the RFC and what does not
 
-| Part                                                  | Source                                         |
-| ----------------------------------------------------- | ---------------------------------------------- |
-| Template syntax, variable names, what a literal holds | RFC 6570 section 2                             |
-| Expansion, Levels 1 to 3 (all eight operators)        | RFC 6570 section 3; its examples are the tests |
-| Level 4: `{var:3}`, `{list*}`, list and map values    | refused with an error                          |
-| A variable left out means "any value"                 | added here; the RFC only expands               |
+| Part                                                  | Source                           |
+| ----------------------------------------------------- | -------------------------------- |
+| Template syntax, variable names, what a literal holds | RFC 6570 section 2               |
+| Expansion, Levels 1 to 3 (all eight operators)        | RFC 6570 section 3               |
+| Level 4: `{var:3}`, `{list*}`, list and map values    | refused with an error            |
+| A variable left out means "any value"                 | added here; the RFC only expands |
+
+The tests hold the RFC's examples from section 1.2. An independent review also
+ran every Level 1 to 3 example of sections 3.2.2 to 3.2.9, 75 in all; the two
+that failed were one defect (literal text beyond ASCII was not percent-encoded),
+now fixed and tested.
 
 The addition is kept narrow. Only two forms can be left out:
 
@@ -61,12 +83,15 @@ Every other expression is expanded as the RFC says, with missing variables
 dropped. So `…/notes/{id}?fn=ls{&limit,cursor}` works as written: `limit` and
 `cursor` appear when given and vanish when not.
 
-Three more rules, each with a test:
+The rules for what can be left out, each with a test:
 
-- Two variables with nothing between them (`{a}{b}`) cannot both be left out.
-- A variable after the `?` must have a value. Only the path is ranged over.
-- A `{var}` value read back from a match is percent-decoded, so it equals what
-  was given to `expand`, whatever it held (`a/b`, `ü`, `100%`).
+- **One per path segment.** `{name}.{ext}` cannot have both left out: `a.tar.gz`
+  could be read two ways. Give one a value, or put a `/` between them.
+- **Each name once.** `{a}/{a}` with `a` left out is refused.
+- **Only in the path.** A variable after the `?` must have a value.
+- **Never empty.** A value of `""` expands to an empty segment, and a variable
+  left out never matches one. Any other `{var}` value read back from a match
+  equals what was given to `expand`, whatever it held (`a/b`, `ü`, `100%`).
 
 ## The translations
 
@@ -74,28 +99,35 @@ One plan, six targets. "Exact" means the backend alone selects exactly the URIs
 the plan names. Otherwise it selects a superset and the node filters the rows
 with the plan's regular expression.
 
-| Target                | Prefix                  | The rest                               | Exact                                 | Run against              |
-| --------------------- | ----------------------- | -------------------------------------- | ------------------------------------- | ------------------------ |
-| In memory             | `startsWith`            | the regex                              | always                                | the tests                |
-| SQLite                | `uri >= ? AND uri < ?`  | `GLOB` on the tail, and a count of `/` | all but "one segment, then any depth" | SQLite, in memory        |
-| Postgres              | the same, `COLLATE "C"` | `uri ~ $n`                             | always                                | Postgres 14              |
-| MySQL                 | the same                | `REGEXP_LIKE(uri, ?, 'cn')`            | always, on a binary-collated column   | not run; text only       |
-| Redis                 | `ZRANGEBYLEX` bounds    | none; also a `SCAN MATCH` glob         | one URI, or everything under a prefix | Redis 8.2                |
-| Today's stores (glob) | the literal prefix      | `*` with `ls`, or `**` with `find`     | no; filter with the matcher           | memory and SQLite stores |
+| Target                | Prefix                  | The rest                               | Exact                                                                      | Run against              |
+| --------------------- | ----------------------- | -------------------------------------- | -------------------------------------------------------------------------- | ------------------------ |
+| In memory             | `startsWith`            | the regex                              | always                                                                     | the tests                |
+| SQLite                | `uri >= ? AND uri < ?`  | `GLOB` on the tail, and a count of `/` | unless a `{+var}` shares the tail, or the pattern is over the engine's cap | SQLite, in memory        |
+| Postgres              | the same, `COLLATE "C"` | `uri ~ $n`                             | always                                                                     | Postgres 14.18           |
+| MySQL                 | the same                | `REGEXP_LIKE(uri, ?, 'cn')`            | always, on a `utf8mb4_0900_bin` column                                     | MySQL 8.4.8              |
+| Redis                 | `ZRANGEBYLEX` bounds    | none; also a `SCAN MATCH` glob         | one URI, or everything under a prefix                                      | Redis 8.2.2              |
+| Today's stores (glob) | the literal prefix      | `*` with `ls`, or `**` with `find`     | no; filter with the matcher                                                | memory and SQLite stores |
 
 Each was checked the same way: 31 URIs chosen to trip a translation (case,
-depth, sibling prefixes, `%`, `_`, `*`, `[`, non-ASCII), 15 queries, and for
-every query the backend must return what the plan's own regex returns.
+depth, sibling prefixes, `%`, `_`, `*`, `[`, non-ASCII), 16 queries, and for
+every query the backend must return what the plan's own regex returns. The
+review then ran about 55,000 random plans against SQLite, 18,300 against
+Postgres and 8,500 against Redis; what it found is in the next section.
 
 Things worth knowing:
 
 - **The prefix is a range, with an upper bound.** `upper` is the smallest string
   above every string that starts with the prefix, so an index seeks to the
-  prefix and stops at its end. The SQLite test reads the query plan to confirm
-  it (`SEARCH … (uri>? AND uri<?)`), and the Postgres test does the same.
-- **The range needs code point order.** SQLite has it by default. Postgres needs
-  `COLLATE "C"`, on the clause and on the index. MySQL needs the column itself
-  to be `utf8mb4_bin`.
+  prefix and stops at its end. The SQLite, Postgres and MySQL tests each read
+  the query plan to confirm it.
+- **The range needs code point order.** SQLite has it by default in a UTF-8
+  database. Postgres needs `COLLATE "C"`, on the clause and on the index. MySQL
+  needs the column to be `utf8mb4_0900_bin`.
+- **MySQL has two traps, both seen on a real server.** `utf8mb4_bin` pads with
+  spaces, so `'a '` equals `'a'` there. And in its regular expressions `$` also
+  matches before a final line break, so the clause ends in `\z`. On the default
+  collation one of the 16 queries answers wrongly: everything under a prefix
+  also returns the same prefix in another case.
 - **SQLite has no regex.** The translation uses `GLOB` on the part after the
   prefix, where each variable is "one or more of anything", plus the number of
   `/` that part must contain. With that number fixed the wildcards are left with
@@ -106,12 +138,36 @@ Things worth knowing:
 - **Redis cannot say "one segment".** Its range is exact for everything under a
   prefix and a pre-filter for the rest.
 
+## What an independent review found
+
+A reviewer with no part in writing this was asked to break it, with Postgres and
+Redis to run against. It confirmed ten defects and raised two suspicions about
+MySQL, which the server then confirmed. Postgres and the upper bound held. The
+table lists them one finding to a row, so it is longer than ten.
+
+| Found                                                                                    | State                                                                                   |
+| ---------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| SQLite: an empty clause (invalid SQL) with no prefix and a pattern over the cap          | fixed, with a test                                                                      |
+| Redis: "everything" claimed exact and returned an empty member                           | fixed, run on Redis                                                                     |
+| `expand` left literal text beyond ASCII unencoded, against RFC section 3.1               | fixed, with a test                                                                      |
+| A variable named `constructor` or `toString` threw                                       | fixed, with a test                                                                      |
+| Literal text the RFC forbids was accepted (controls, noncharacters, half a surrogate)    | fixed, with a test                                                                      |
+| Two variables in one segment did not come back as given (`a.tar.gz`)                     | now refused at planning, with a test                                                    |
+| A URI ending in `/` was listed, not read, when lowered onto the glob grammar             | fixed, with a test                                                                      |
+| A literal `*` with no variable left reached the store unchecked                          | fixed, with a test                                                                      |
+| MySQL: `$` matches before a final line break; `utf8mb4_bin` pads spaces (both suspected) | both confirmed on MySQL 8.4.8 and fixed                                                 |
+| SQLite: literal U+FFFD, U+FFFE and U+FFFF are one character to `GLOB`                    | gone: the RFC forbids all three in literal text, and that is now enforced               |
+| SQLite: text functions stop at U+0000 in a stored URI                                    | a limit, stated in `sql.ts`                                                             |
+| SQLite: the range is wrong in a UTF-16 database                                          | a limit, stated in `sql.ts`                                                             |
+| An empty value expands and is never found by ranging                                     | a rule, stated above, with a test                                                       |
+| The memory store drops URIs that contain a line break under `**`                         | a defect in `src/glob.ts` on `main` (its `.*` lacks the dot-all flag); not touched here |
+
 ## Beside the glob grammar the stores serve today
 
 `src/url.ts` and `src/glob.ts` already push `?`, `*` and `**` down to SQL `LIKE`
 and to Mongo and Elasticsearch regex. A template lowers onto that grammar
-(`toGlobLocator`), which is how the two store tests here run with no store
-change. What a template adds on top:
+(`toGlobLocator`), which is how `templates(node)` and the store tests here run
+with no store change. What a template adds on top:
 
 - **Names.** A match gives `{ user: "alice", id: "7" }`, not a position.
 - **Queries the glob has no exact form for.** "Every user's note 1" is
@@ -134,19 +190,21 @@ template has to spell them out.
 deno test --allow-all src/template/
 ```
 
-24 tests pass: the RFC's examples for Levels 1 to 3, the planning rules, the
-SQLite translation against a real database, and templates answered end to end by
-the memory and SQLite stores as they are on `main`. The Postgres and Redis tests
-are skipped unless told where the servers are:
+36 tests pass: the RFC's examples, the planning rules, the SQLite translation
+against a real database, templates answered end to end by the memory and SQLite
+stores as they are on `main`, and `templates(node)`. Three more are skipped
+unless told where the servers are:
 
 ```
 TEMPLATE_PG_URL=postgres://postgres@127.0.0.1:54329/postgres \
 TEMPLATE_REDIS_ADDR=127.0.0.1:63799 \
+TEMPLATE_MYSQL="mysql --host=127.0.0.1 --port=33069 --user=root" \
   deno test --allow-all src/template/engines.integration.test.ts
 ```
 
-Both passed on 2026-12-18 against Postgres 14.18 and Redis 8.2.2 started for the
-purpose. MySQL was not installed; its clause is checked as text only.
+All three passed on 2026-12-18 against Postgres 14.18, MySQL 8.4.8 and Redis
+8.2.2, each started for the purpose. The MySQL test drives the server's own
+command line client, so it needs no driver.
 
 ## Open, for whoever decides
 
@@ -155,14 +213,15 @@ purpose. MySQL was not installed; its clause is checked as text only.
    its literal prefix without knowing what a template is. The alternative is to
    send the template and the values apart.
 2. **Whether `?fn=` stays.** A template already says shallow or deep. `fn` would
-   only say what to compute over the match: list it, or count it.
+   only say what to compute over the match: list it, or count it. That is what
+   `templates(node)` does.
 3. **How strict a match is.** Here `{var}` matches any run without `/`, so a
    stored segment such as `2026-12-18T10:20` matches. A stricter reading would
    match only what expansion can produce.
 4. **What an answer carries.** URIs only, with the caller matching again for the
    values, or the values beside each URI.
 5. **Paging.** An exact translation pages correctly. A superset filtered
-   afterwards can return a short page. That affects SQLite's one inexact case,
+   afterwards can return a short page. That affects SQLite's inexact cases,
    Redis, and the lowering onto today's grammar.
 6. **Level 4.** `{id:2}/{id}` (a prefix of a value) is a natural fit for sharded
    keys and is left out.

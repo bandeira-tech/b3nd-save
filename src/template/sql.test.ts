@@ -118,10 +118,28 @@ Deno.test("sql: the three dialects, as text", () => {
     args: [
       "mutable://app/users/alice/notes/",
       "mutable://app/users/alice/notes0",
-      "^mutable://app/users/alice/notes/([^/]+)$",
+      // "\z", not "$": in MySQL's regex a "$" also matches before a final
+      // line break. Seen on MySQL 8.4.
+      "^mutable://app/users/alice/notes/([^/]+)\\z",
     ],
     exact: true,
   });
+});
+
+Deno.test("sqlite: with nothing to say in SQL the clause is still a clause", () => {
+  // No prefix, a {+var} that is not the whole tail, and a pattern over the
+  // cap: every part drops out. Found by an independent review.
+  const db = database();
+  const p = plan("{+path}/notes/1");
+  const q = toSql(p, "sqlite", { maxPatternBytes: 4 });
+  assertEquals(q, { where: "1 = 1", args: [], exact: false });
+  const match = matcher(p);
+  assertEquals(
+    select(db, q.where, q.args).filter((uri) => match(uri) !== null),
+    expected(p),
+  );
+  assertEquals(expected(p).length > 5, true);
+  db.close();
 });
 
 Deno.test("sql: one URI is an equality, and everything under a prefix is a range alone", () => {

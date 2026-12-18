@@ -179,6 +179,75 @@ Deno.test("plan: directives ride in the query string and are never ranged over",
   );
 });
 
+Deno.test("expand: literal text a URI cannot hold is percent-encoded (RFC 6570 section 3.1)", () => {
+  assertEquals(expand("caf\u00e9/{var}", RFC), "caf%C3%A9/value");
+  assertEquals(expand("\u{1f600}{var}", RFC), "%F0%9F%98%80value");
+  // So a literal and a value name the same URI.
+  assertEquals(
+    plan("mutable://app/\u00fclrich/{id}").prefix,
+    plan("mutable://app/{user}/{id}", { user: "\u00fclrich" }).prefix,
+  );
+});
+
+Deno.test("parse: the RFC's ranges for literal text beyond ASCII", () => {
+  for (
+    const ok of ["caf\u00e9", "\u65e5\u672c", "\u{1f600}", "\ue000"]
+  ) {
+    parseTemplate(`mutable://app/${ok}/{x}`);
+  }
+  const refused = [
+    "\u0080", // a C1 control
+    "\ufdd0", // noncharacters
+    "\ufffd", // the specials block ends the allowed range at U+FFEF
+    "\ufffe",
+    "\uffff",
+    "\u{1fffe}",
+    "\u{e0001}", // a tag
+    "\u{10ffff}",
+    "\ud800", // half a surrogate pair
+  ];
+  for (const bad of refused) {
+    assertThrows(
+      () => parseTemplate(`mutable://app/${bad}/{x}`),
+      TemplateError,
+      undefined,
+      bad.codePointAt(0)!.toString(16),
+    );
+  }
+});
+
+Deno.test("expand, plan: a variable may be named like something every object has", () => {
+  assertEquals(expand("x/{constructor}", {}), "x/");
+  assertEquals(expand("x/{toString}", { toString: "y" }), "x/y");
+  assertEquals(plan("x/{constructor}").names, ["constructor"]);
+});
+
+Deno.test("plan: a path segment holds one hole, and a name is left out once", () => {
+  // "a.tar.gz" could be name "a" + ext "tar.gz" or name "a.tar" + ext "gz".
+  assertThrows(
+    () => plan("mutable://app/files/{name}.{ext}"),
+    TemplateError,
+    "told apart",
+  );
+  assertThrows(() => plan("mutable://app/{+dir}-{x}"), TemplateError);
+  assertEquals(
+    plan("mutable://app/files/{name}.{ext}", { ext: "gz" }).names,
+    ["name"],
+  );
+  assertThrows(() => plan("mutable://app/{a}/{a}"), TemplateError, "twice");
+  // Given once, a name fills both places.
+  assertEquals(
+    plan("mutable://app/{a}/{a}", { a: "x" }).prefix,
+    "mutable://app/x/x",
+  );
+});
+
+Deno.test("matcher: an empty value expands, and is never found by ranging", () => {
+  const uri = expand(NOTES, { user: "", id: "1" });
+  assertEquals(uri, "mutable://app/users//notes/1");
+  assertEquals(matcher(plan(NOTES))(uri), null);
+});
+
 Deno.test("plan: two holes with nothing between them are refused", () => {
   assertThrows(() => plan("mutable://app/{a}{b}"), TemplateError, "told apart");
   // With a value for either, it is a query again.
@@ -224,5 +293,15 @@ Deno.test("toGlobLocator: the same query in the grammar the stores serve today",
   assertThrows(
     () => toGlobLocator(plan("mutable://app/{x}?fn=count")),
     TemplateError,
+  );
+  // Also when no hole is left, so the store never sees the "*".
+  assertThrows(
+    () => toGlobLocator(plan("mutable://app/{+p}", { p: "a*b" })),
+    TemplateError,
+  );
+  // One URI that ends in "/" is read, not listed.
+  assertEquals(
+    toGlobLocator(plan(NOTES, { user: "alice", id: "" })),
+    "mutable://app/users/alice/notes/?fn=read",
   );
 });
