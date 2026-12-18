@@ -275,21 +275,22 @@ function buildSaveLocalRegexBody(pattern: string): string {
  *   - `*`  → `%`   (zero or more chars)
  *   - `**` → `%`   (no SQL-LIKE distinction — both collapse to `%`;
  *                  the depth constraint, if any, is layered separately
- *                  by the caller via `NOT LIKE %/%`)
+ *                  by the caller)
  *   - `?`  → `_`   (exactly one char)
  *   - literal `%`, `_`, `\\` are escaped to `\\%`, `\\_`, `\\\\`
  *
- * Returns just the pattern body. Composition with the literal prefix
- * (`uri LIKE ? || ? ESCAPE '\\'` with args `[prefixLike, patternBody]`)
- * is the caller's job — the caller already has the prefix as a bind
- * arg.
+ * Returns just the pattern body. Composition with the literal prefix is
+ * the caller's job — the caller already has the prefix as a bind arg.
+ * Postgres concatenates (`uri LIKE ? || ? ESCAPE '\\'` with args
+ * `[prefixLike, patternBody]`); SQLite matches the body against the part
+ * of the uri below the prefix, so its prefix is never a pattern.
  *
  * Note that `**` and `*` both map to `%` because SQL LIKE has no
  * single-segment vs multi-segment notion. Callers that need to enforce
- * shallow-only semantics (the historical `NOT LIKE prefix || '%/%'`
- * sqlite/postgres trick) layer that constraint on top of the LIKE body
- * themselves. Find-style (recursive) handlers drop the trick when the
- * caller's fn is `find`.
+ * shallow-only semantics layer that constraint on top of the LIKE body
+ * themselves (Postgres with `NOT LIKE prefix || '%/%'`, SQLite with
+ * `instr`). Find-style (recursive) handlers drop it when the caller's
+ * fn is `find`.
  */
 export function globToSqlLike(pattern: string): string {
   // SQL LIKE doesn't have the regex-grammar subtleties compilePattern

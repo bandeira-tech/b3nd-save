@@ -98,6 +98,10 @@ export interface SqliteEntityMeta extends EntityMeta {
  * `uri >= ?` is implied by the `substr` test under the column's binary
  * collation. It is there so the walk can start at the prefix on the
  * primary key instead of at the first row.
+ * There is no upper bound yet, so the walk runs on to the end of the
+ * table, as the `LIKE` did from the start of it. Bounding it above (the
+ * prefix with its last code point incremented) is the next step for
+ * large tables and for substrates that bill rows read.
  *
  * Binds, in order: PREFIX_SQL takes the prefix three times, DIRECT_SQL
  * once, PATTERN_SQL the prefix and then the `LIKE` body of the pattern.

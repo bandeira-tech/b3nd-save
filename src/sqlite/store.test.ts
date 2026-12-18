@@ -649,7 +649,7 @@ Deno.test("SqliteStore - atomicBatch: write rolls back on per-entry failure", as
 // ── fn=find push-down — sqlite-specific ───────────────────────────
 
 Deno.test(
-  "SqliteStore — fn=ls KEEPS the NOT LIKE %/% shallow safety predicate (regression)",
+  "SqliteStore — fn=ls KEEPS the direct-children predicate (regression)",
   async () => {
     // The v2 fn=find work relaxes the shallow safety clause ONLY for
     // fn=find. fn=ls must continue to return depth-1 leaves under the

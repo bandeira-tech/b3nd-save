@@ -25,7 +25,9 @@ complex"). The prefix is now compared with `substr(uri, 1, length(?)) = ?`, and
 the direct-children test with `instr`. A `?pattern=` is still a `LIKE`, applied
 to the part below the prefix only. Results for prefixes that differ from stored
 URIs only by case change: they no longer match. The Postgres store is unchanged;
-its `LIKE` is case-sensitive and has no such cap.
+its `LIKE` is case-sensitive and has no such cap. The walk is bounded from below
+only: it starts at the prefix and runs to the end of the table, where the `LIKE`
+scanned all of it. An upper bound is a follow-up.
 
 ### Fixed — `fn=count` answers a number through `mapToBytes`
 
