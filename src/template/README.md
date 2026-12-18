@@ -69,10 +69,10 @@ does not page, and it refuses `observe` with a template for now.
 | Level 4: `{var:3}`, `{list*}`, list and map values    | refused with an error            |
 | A variable left out means "any value"                 | added here; the RFC only expands |
 
-The tests hold the RFC's examples from section 1.2. An independent review also
-ran every Level 1 to 3 example of sections 3.2.2 to 3.2.9, 75 in all; the two
-that failed were one defect (literal text beyond ASCII was not percent-encoded),
-now fixed and tested.
+The tests hold the RFC's own examples: those of section 1.2, and every Level 1
+to 3 example of sections 3.2.2 to 3.2.9, 61 of them. An independent review ran
+the same sections before those tests existed and found one defect, literal text
+beyond ASCII not being percent-encoded; it is fixed.
 
 The addition is kept narrow. Only two forms can be left out:
 
@@ -190,7 +190,7 @@ template has to spell them out.
 deno test --allow-all src/template/
 ```
 
-36 tests pass: the RFC's examples, the planning rules, the SQLite translation
+37 tests pass: the RFC's examples, the planning rules, the SQLite translation
 against a real database, templates answered end to end by the memory and SQLite
 stores as they are on `main`, and `templates(node)`. Three more are skipped
 unless told where the servers are:
