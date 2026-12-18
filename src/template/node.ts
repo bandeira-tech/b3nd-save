@@ -44,18 +44,14 @@ import {
 } from "./template.ts";
 
 /**
- * A plan as a pattern for `observe`: segment by segment, a literal stays,
- * a segment with a `{var}` in it becomes `*`, and from the first `{+var}`
- * on the rest is one final `**`. A superset of what the plan names.
+ * A plan as a pattern for `observe`, always a superset of what the plan
+ * names. With no `{+var}`: segment by segment, a literal stays and a
+ * segment with a `{var}` in it becomes `*`. With a `{+var}`: the literal
+ * segments before the first variable, then one final `**`.
  */
 export function toObservePattern(p: TemplatePlan): string {
   if (p.query) {
     throw new TemplateError("observe takes a template with no query string");
-  }
-  if (!/^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/]*\//.test(p.prefix)) {
-    throw new TemplateError(
-      "A template must spell out its scheme and host before its first variable",
-    );
   }
   // Mark the holes with characters no URI holds, then walk the segments.
   const ONE = "\u0001";
@@ -63,21 +59,48 @@ export function toObservePattern(p: TemplatePlan): string {
   const marked = p.prefix +
     p.tail.map((t) => t.kind === "literal" ? t.text : t.many ? MANY : ONE)
       .join("");
+  const segments = marked.split("/");
+  // The pattern grammar gives "*" and a leading ":" a meaning of their own,
+  // so literal text may hold neither.
+  for (const segment of segments) {
+    if (segment.includes("*") || segment.startsWith(":")) {
+      throw new TemplateError(
+        `observe matches patterns in which "*" and a leading ":" are not plain text, so it cannot take ${
+          JSON.stringify(
+            segment.replaceAll(ONE, "{…}").replaceAll(MANY, "{+…}"),
+          )
+        }`,
+      );
+    }
+  }
+  // Every variable has a value: one URI, observed as it is.
+  if (p.tail.length === 0) return p.prefix;
+  if (!/^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/]*\//.test(p.prefix)) {
+    throw new TemplateError(
+      "A template must spell out its scheme and host before its first variable",
+    );
+  }
+  const deep = segments.findIndex((segment) => segment.includes(MANY));
   const out: string[] = [];
-  for (const segment of marked.split("/")) {
-    if (segment.includes(MANY)) {
+  for (const [i, segment] of segments.entries()) {
+    const hole = segment.includes(ONE) || segment.includes(MANY);
+    // A pattern with both "*" and "**" is matched in b3nd-core by a regular
+    // expression whose "**" stops at a line break. A pattern that is a
+    // literal start and one final "**" is matched by `startsWith`, which
+    // does not. So when the template goes deep, stop at its first variable.
+    if (i === deep || (deep >= 0 && hole)) {
       out.push("**");
       break;
     }
-    out.push(segment.includes(ONE) ? "*" : segment);
+    out.push(hole ? "*" : segment);
   }
   return out.join("/");
 }
 
-const isTemplate = (locator: string) => {
-  const mark = locator.indexOf("?");
-  return (mark < 0 ? locator : locator.slice(0, mark)).includes("{");
-};
+// No URI holds a "{", so one anywhere makes the locator a template. That
+// includes the query string, where a variable must have a value: planning
+// then says so, where the node behind would answer something obscure.
+const isTemplate = (locator: string) => locator.includes("{");
 
 /** What the query string of a template locator asks for. */
 function wanted(query: string): "uris" | "count" {

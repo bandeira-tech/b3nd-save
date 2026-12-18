@@ -271,6 +271,12 @@ Deno.test("plan: directives ride in the query string and are never ranged over",
     TemplateError,
     "query string",
   );
+  // The same reason when the name also stands in the path.
+  assertThrows(
+    () => plan("mutable://app/{x}?a={x}"),
+    TemplateError,
+    "query string",
+  );
 });
 
 Deno.test("expand: literal text a URI cannot hold is percent-encoded (RFC 6570 section 3.1)", () => {
@@ -329,6 +335,14 @@ Deno.test("plan: a path segment holds one hole, and a name is left out once", ()
     ["name"],
   );
   assertThrows(() => plan("mutable://app/{a}/{a}"), TemplateError, "twice");
+  // "1/2/3" could be x "1" + y "2/3" or x "1/2" + y "3".
+  assertThrows(() => plan("mutable://app/{+x}/{+y}"), TemplateError, "span");
+  assertThrows(() => plan("mutable://app/{+x}/b/{+y}"), TemplateError, "span");
+  // One that spans, among others that do not, reads one way only.
+  assertEquals(
+    matcher(plan("mutable://app/{a}/{+x}/k/{b}"))("mutable://app/1/2/3/k/4"),
+    { a: "1", x: "2/3", b: "4" },
+  );
   // Given once, a name fills both places.
   assertEquals(
     plan("mutable://app/{a}/{a}", { a: "x" }).prefix,

@@ -95,6 +95,8 @@ Deno.test("templates(node): templates and plain locators share one read, in orde
 Deno.test("templates(node): what it does not take is refused as the caller's mistake", async () => {
   const node = await seeded();
   const refused = [
+    "mutable://app/users/alice?fn={f}", // a variable in the query string
+    "mutable://app/users/{+a}/x/{+b}", // two variables that span segments
     "mutable://app/users/{user}/notes/{id}?limit=2", // paging
     "mutable://app/users/{user}/notes/{id}?fn=read",
     "mutable://app/{a}{b}/x", // two variables that touch
@@ -127,7 +129,12 @@ Deno.test("toObservePattern: a template as the segment pattern observe matches",
   const cases: [string, string][] = [
     ["mutable://app/users/{user}/notes/{id}", "mutable://app/users/*/notes/*"],
     ["mutable://app/users/alice/{+rest}", "mutable://app/users/alice/**"],
-    ["mutable://app/users/{user}/{+rest}", "mutable://app/users/*/**"],
+    // Deep: stop at the first variable, so b3nd-core matches by prefix and
+    // a URI with a line break in it is not lost.
+    ["mutable://app/users/{user}/{+rest}", "mutable://app/users/**"],
+    ["mutable://app/{a}/x/{+rest}/y/{b}", "mutable://app/**"],
+    // One URI: read and observe agree it needs no variable to route by.
+    ["mutable://app{/missing}", "mutable://app"],
     ["mutable://app/logs/{day}.json", "mutable://app/logs/*"],
     ["mutable://app/files/x{+rest}/tail", "mutable://app/files/**"],
     ["mutable://app/users/alice/notes/1", "mutable://app/users/alice/notes/1"],
@@ -136,6 +143,22 @@ Deno.test("toObservePattern: a template as the segment pattern observe matches",
     assertEquals(toObservePattern(plan(template)), pattern, template);
   }
   assertThrows(() => toObservePattern(plan("{s}://app/x/{y}")), TemplateError);
+  // Text the pattern grammar would read as its own syntax.
+  for (
+    const bad of [
+      "m://a/:id/{x}",
+      "m://a/{x}/:v",
+      "m://a/b*c/{x}",
+      "m://a/**/{x}",
+    ]
+  ) {
+    assertThrows(
+      () => toObservePattern(plan(bad)),
+      TemplateError,
+      undefined,
+      bad,
+    );
+  }
   assertThrows(() => toObservePattern(plan("m://a/{x}?fn=ls")), TemplateError);
 });
 

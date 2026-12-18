@@ -145,9 +145,12 @@ Things worth knowing:
   prefix, where each variable is "one or more of anything", plus the number of
   `/` that part must contain. With that number fixed the wildcards are left with
   none, which makes it exact. `GLOB` is case-sensitive, unlike `LIKE`.
-- **Durable Object SQLite caps a pattern at 50 bytes.** The pattern here covers
-  only the part after the prefix, and `maxPatternBytes` drops it when it would
-  not fit; the clause then says it is a superset.
+- **Durable Object SQLite and D1 cap a pattern at 50 bytes.** The pattern here
+  covers only the part after the prefix, and `maxPatternBytes` drops it when it
+  would not fit; the clause then says it is a superset. Run on D1 through the
+  b3nd.org demo node on both sides of the cap: patterns of 43 to 50 bytes were
+  taken and exact, longer ones were dropped and filtered, and the answer was
+  right each time.
 - **Redis cannot say "one segment".** Its range is exact for everything under a
   prefix and a pre-filter for the rest.
 

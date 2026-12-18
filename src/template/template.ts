@@ -371,9 +371,10 @@ export function upperBound(prefix: string): string | null {
  *
  * A variable in `{var}` or `{+var}` that has no value becomes a hole.
  * Everything else is expanded as RFC 6570 says. Throws
- * {@link TemplateError} when two holes share a path segment (what each
- * held could not be told apart), when one name is left out twice, or when
- * a hole falls after the `?` of the query string.
+ * {@link TemplateError} when two holes share a path segment or two
+ * `{+var}` holes are left (what each held could not be told apart), when
+ * one name is left out twice, or when a hole falls after the `?` of the
+ * query string.
  */
 export function plan(
   template: string | Template,
@@ -402,6 +403,20 @@ export function plan(
       part.names.length === 1;
     if (canBeHole && valueOf(params, part.names[0]) === undefined) {
       const name = part.names[0];
+      if (bound.some((b) => b.kind === "literal" && b.text.includes("?"))) {
+        throw new TemplateError(
+          `{${name}} is in the query string and has no value. Only the path can be ranged over`,
+        );
+      }
+      // One hole may span segments, not two: with `{+x}/{+y}` the "/" that
+      // parts them could be any "/" in the URI.
+      const other = part.operator === "+" &&
+        bound.find((b): b is Hole => b.kind === "hole" && b.many);
+      if (other) {
+        throw new TemplateError(
+          `{+${other.name}} and {+${name}} are both left out, so what each held cannot be told apart. Only one variable can span path segments`,
+        );
+      }
       // Two holes with no "/" between them cannot be told apart: text an
       // expanded value may hold ("." or "-" or a digit) could belong to
       // either. So a path segment holds at most one.
