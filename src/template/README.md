@@ -62,7 +62,8 @@ does not page.
 
 `observe` takes a template too: `…/users/alice/logs/{day}.json` is lowered to
 the segment pattern `…/users/alice/logs/*`, and each batch is filtered with the
-matcher. One call takes templates or plain locators, not both.
+matcher. A template with a `{+var}` is observed by its literal start and a final
+`**`. One call takes templates or plain locators, not both.
 
 A template locator passes through the reference stack as it is. With
 `templates(…)` as the connection of a `Rig` (`b3nd-core` 0.26) served by
@@ -100,6 +101,8 @@ The rules for what can be left out, each with a test:
 
 - **One per path segment.** `{name}.{ext}` cannot have both left out: `a.tar.gz`
   could be read two ways. Give one a value, or put a `/` between them.
+- **One that spans segments.** `{+x}/{+y}` cannot have both left out, for the
+  same reason.
 - **Each name once.** `{a}/{a}` with `a` left out is refused.
 - **Only in the path.** A variable after the `?` must have a value.
 - **Never empty.** A value of `""` expands to an empty segment, and a variable
@@ -161,30 +164,46 @@ Redis to run against. It confirmed ten defects and raised two suspicions about
 MySQL, which the server then confirmed. Postgres and the upper bound held. The
 table lists them one finding to a row, so it is longer than ten.
 
-| Found                                                                                    | State                                                                                   |
-| ---------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| SQLite: an empty clause (invalid SQL) with no prefix and a pattern over the cap          | fixed, with a test                                                                      |
-| Redis: "everything" claimed exact and returned an empty member                           | fixed, run on Redis                                                                     |
-| `expand` left literal text beyond ASCII unencoded, against RFC section 3.1               | fixed, with a test                                                                      |
-| A variable named `constructor` or `toString` threw                                       | fixed, with a test                                                                      |
-| Literal text the RFC forbids was accepted (controls, noncharacters, half a surrogate)    | fixed, with a test                                                                      |
-| Two variables in one segment did not come back as given (`a.tar.gz`)                     | now refused at planning, with a test                                                    |
-| A URI ending in `/` was listed, not read, when lowered onto the glob grammar             | fixed, with a test                                                                      |
-| A literal `*` with no variable left reached the store unchecked                          | fixed, with a test                                                                      |
-| MySQL: `$` matches before a final line break; `utf8mb4_bin` pads spaces (both suspected) | both confirmed on MySQL 8.4.8 and fixed                                                 |
-| SQLite: literal U+FFFD, U+FFFE and U+FFFF are one character to `GLOB`                    | gone: the RFC forbids all three in literal text, and that is now enforced               |
-| SQLite: text functions stop at U+0000 in a stored URI                                    | a limit, stated in `sql.ts`                                                             |
-| SQLite: the range is wrong in a UTF-16 database                                          | a limit, stated in `sql.ts`                                                             |
-| An empty value expands and is never found by ranging                                     | a rule, stated above, with a test                                                       |
-| The memory store drops URIs that contain a line break under `**`                         | a defect in `src/glob.ts` on `main` (its `.*` lacks the dot-all flag); not touched here |
+| Found                                                                                                                                             | State                                                                                   |
+| ------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| SQLite: an empty clause (invalid SQL) with no prefix and a pattern over the cap                                                                   | fixed, with a test                                                                      |
+| Redis: "everything" claimed exact and returned an empty member                                                                                    | fixed, run on Redis                                                                     |
+| `expand` left literal text beyond ASCII unencoded, against RFC section 3.1                                                                        | fixed, with a test                                                                      |
+| A variable named `constructor` or `toString` threw                                                                                                | fixed, with a test                                                                      |
+| Literal text the RFC forbids was accepted (controls, noncharacters, half a surrogate)                                                             | fixed, with a test                                                                      |
+| Two variables in one segment did not come back as given (`a.tar.gz`)                                                                              | now refused at planning, with a test                                                    |
+| A URI ending in `/` was listed, not read, when lowered onto the glob grammar                                                                      | fixed, with a test                                                                      |
+| A literal `*` with no variable left reached the store unchecked                                                                                   | fixed, with a test                                                                      |
+| MySQL: `$` matches before a final line break; `utf8mb4_bin` pads spaces (both suspected)                                                          | both confirmed on MySQL 8.4.8 and fixed                                                 |
+| SQLite: literal U+FFFD, U+FFFE and U+FFFF are one character to `GLOB`                                                                             | gone: the RFC forbids all three in literal text, and that is now enforced               |
+| SQLite: text functions stop at U+0000 in a stored URI                                                                                             | a limit, stated in `sql.ts`                                                             |
+| SQLite: the range is wrong in a UTF-16 database                                                                                                   | a limit, stated in `sql.ts`                                                             |
+| An empty value expands and is never found by ranging                                                                                              | a rule, stated above, with a test                                                       |
+| The memory store drops URIs that contain a line break under `**`, which is how every template with more than one segment to range over is lowered | a defect in `src/glob.ts` on `main` (its `.*` lacks the dot-all flag); not touched here |
 
-After the fixes the reviewer's own random tests were run again with new seeds:
-14,239 SQLite queries with no wrong answer, 17,644 round trips with no wrong
-value (1,542 came back empty-handed because a value was empty, as the rule
-says), and all 75 RFC examples. Its lowering test still reports URIs dropped by
-the memory store, every one of them a URI with a line break in it. Postgres and
-Redis were not run again at that scale; the integration tests passed on both
-after the fixes.
+A second, shorter review then read `node.ts` and those fixes. It confirmed six
+more, none of them a wrong answer from `read`:
+
+| Found                                                                              | State                                                   |
+| ---------------------------------------------------------------------------------- | ------------------------------------------------------- |
+| `observe` lost URIs with a line break when a `{var}` came before a `{+var}`        | fixed: a deep template is observed by its literal start |
+| `observe` threw a plain error for literal text the pattern grammar reads as syntax | fixed: refused as the caller's mistake, with a test     |
+| Two `{+var}` left out (`{+x}/{+y}`) did not come back as given                     | now refused at planning, with a test                    |
+| A variable only in the query string reached the store and failed obscurely         | fixed, with a test                                      |
+| `observe` refused a template with no variable left, which `read` takes             | fixed, with a test                                      |
+| A variable in the query string was refused for the wrong reason                    | fixed, with a test                                      |
+
+It also checked all 1,114,112 code points against the RFC's rules for literal
+text and ran about 4,000 random templates through `templates(node)` on the
+memory and SQLite stores, with no difference from the matcher.
+
+After the first round of fixes the first reviewer's own random tests were run
+again with new seeds: 14,239 SQLite queries with no wrong answer, 17,644 round
+trips with no wrong value (1,542 came back empty-handed because a value was
+empty, as the rule says), and all 75 RFC examples. Its lowering test still
+reports URIs dropped by the memory store, every one of them a URI with a line
+break in it. Postgres and Redis were not run again at that scale; the
+integration tests passed on both after the fixes.
 
 ## Beside the glob grammar the stores serve today
 
