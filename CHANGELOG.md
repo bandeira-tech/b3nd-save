@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Fixed — `fn=count` answers a number through `mapToBytes`
+
+`SaveClient.read` handed every non-listing result to `mapper.fromStore` as a
+record. A count is a number, so `mapToBytes` read `(n).payload` and answered a
+miss: every bytes node advertised `count` in `status().fns` and returned nothing
+for it, in process and over every transport. The read path now translates the
+URI and passes a numeric payload through. `passThroughRecord` was unaffected.
+
 ## 0.14.0 — SQLite `ls`/`find`/`count` raise on executor errors instead of answering empty
 
 ### Behavior change — `SqliteStore._ls` / `_count` no longer swallow executor failures

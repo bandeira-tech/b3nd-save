@@ -312,6 +312,16 @@ export class SaveClient<TIn = unknown, TOut = TIn> extends ObserveEmitter
           out.push([outerBack.uri, inner as T]);
           continue;
         }
+        // fn=count answers a number, not a record. Translate the URI
+        // and pass the number through: handing it to `fromStore` as a
+        // record loses it under any mapper that unwraps a field
+        // (`mapToBytes` read `(n).payload` and answered a miss).
+        if (typeof storePayload === "number") {
+          const back = await this.mapper.fromStore(storeUri);
+          if (back === null) continue;
+          out.push([back.uri, storePayload as T]);
+          continue;
+        }
         // Leaf case: single-URI read.
         const back = await this.mapper.fromStore(
           storeUri,
