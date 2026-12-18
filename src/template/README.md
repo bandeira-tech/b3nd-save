@@ -64,6 +64,15 @@ does not page.
 the segment pattern `…/users/alice/logs/*`, and each batch is filtered with the
 matcher. One call takes templates or plain locators, not both.
 
+A template locator passes through the reference stack as it is. With
+`templates(…)` as the connection of a `Rig` (`b3nd-core` 0.26) served by
+`httpApi` (`b3nd-move`, the protocol branch), `HttpClient.read` on
+`…/users/{user}/notes/1` answered the matching URIs, `?fn=count` answered the
+number, and a template with two variables in one segment came back as `400`.
+Nothing in core, in the transport or in a store changed. That was a scratch
+check across repositories, not a test kept here: `b3nd-save` does not depend on
+`b3nd-move`.
+
 ## What comes from the RFC and what does not
 
 | Part                                                  | Source                           |
