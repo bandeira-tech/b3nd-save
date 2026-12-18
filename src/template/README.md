@@ -162,6 +162,14 @@ table lists them one finding to a row, so it is longer than ten.
 | An empty value expands and is never found by ranging                                     | a rule, stated above, with a test                                                       |
 | The memory store drops URIs that contain a line break under `**`                         | a defect in `src/glob.ts` on `main` (its `.*` lacks the dot-all flag); not touched here |
 
+After the fixes the reviewer's own random tests were run again with new seeds:
+14,239 SQLite queries with no wrong answer, 17,644 round trips with no wrong
+value (1,542 came back empty-handed because a value was empty, as the rule
+says), and all 75 RFC examples. Its lowering test still reports URIs dropped by
+the memory store, every one of them a URI with a line break in it. Postgres and
+Redis were not run again at that scale; the integration tests passed on both
+after the fixes.
+
 ## Beside the glob grammar the stores serve today
 
 `src/url.ts` and `src/glob.ts` already push `?`, `*` and `**` down to SQL `LIKE`
