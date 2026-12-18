@@ -14,6 +14,19 @@ It carries `code: "INVALID_URI"`, the string value of b3nd-core's
 importing this package; b3nd-move does from its next release. Messages are
 unchanged, and `LocatorError` is still an `Error`.
 
+### Fixed — `SqliteStore` compares a listing prefix exactly, not as a `LIKE` pattern
+
+`ls`, `find` and `count` matched their prefix with `uri LIKE ? || '%'`. Two
+things followed. `LIKE` folds ASCII case in SQLite, so a listing under
+`…/Alice/` also returned what was under `…/alice/`. And `LIKE` caps the length
+of its pattern: on Cloudflare Durable Object SQLite the cap is about 50 bytes,
+so every listing with a longer prefix was refused ("LIKE or GLOB pattern too
+complex"). The prefix is now compared with `substr(uri, 1, length(?)) = ?`, and
+the direct-children test with `instr`. A `?pattern=` is still a `LIKE`, applied
+to the part below the prefix only. Results for prefixes that differ from stored
+URIs only by case change: they no longer match. The Postgres store is unchanged;
+its `LIKE` is case-sensitive and has no such cap.
+
 ### Fixed — `fn=count` answers a number through `mapToBytes`
 
 `SaveClient.read` handed every non-listing result to `mapper.fromStore` as a
