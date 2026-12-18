@@ -1,0 +1,502 @@
+/**
+ * @module
+ * URI Templates (RFC 6570) as b3nd locators. A spike.
+ *
+ * A protocol on b3nd already describes its address space with templates:
+ *
+ *     mutable://app/users/{user}/notes/{id}
+ *
+ * This module makes the same string the query. Give it the values you know
+ * and it expands them the way RFC 6570 says; the variables you leave out
+ * become holes, and the template with holes names a set of URIs:
+ *
+ *     plan("mutable://app/users/{user}/notes/{id}", { user: "alice" })
+ *       → every URI of the form mutable://app/users/alice/notes/<one segment>
+ *
+ * The result is a {@link TemplatePlan}: a literal prefix, an exclusive
+ * upper bound for it, what follows the prefix, and one anchored regular
+ * expression that says exactly which URIs match. A node that stores
+ * outputs turns the plan into whatever its backend speaks (`./sql.ts`,
+ * `./redis.ts`); a node that only routes passes the locator along
+ * untouched, because `{` and `}` cannot appear in a real URI and so a
+ * template can never be mistaken for one.
+ *
+ * What is taken from the RFC, and what is not:
+ *
+ *   - Expansion is RFC 6570 Levels 1 to 3: `{var}`, `{+var}`, `{#var}`,
+ *     `{.var}`, `{/var}`, `{;var}`, `{?var}`, `{&var}`, with lists of
+ *     variables. The RFC's own examples are the tests.
+ *   - Level 4 (the `:n` prefix and the `*` explode modifiers, list and
+ *     map values) is refused, not half-implemented.
+ *   - The RFC defines expansion only. Leaving a variable out and reading
+ *     the gap as "any value" is this module's addition, and it is allowed
+ *     for two forms only: `{var}`, which stands for one or more characters
+ *     with no `/`, and `{+var}`, which stands for one or more characters of
+ *     any kind. Every other expression is expanded as the RFC says, with
+ *     undefined variables dropped.
+ */
+
+/** A template or its parameters could not be used. The caller's mistake. */
+export class TemplateError extends Error {
+  /** Same code b3nd uses for a locator a node rejects; HTTP answers 400. */
+  readonly code = "INVALID_URI";
+  constructor(message: string) {
+    super(message);
+    this.name = "TemplateError";
+  }
+}
+
+// ── parsing ─────────────────────────────────────────────────────────
+
+type Operator = "" | "+" | "#" | "." | "/" | ";" | "?" | "&";
+
+/** Literal text of a template. */
+export interface Literal {
+  kind: "literal";
+  text: string;
+}
+
+/** `{…}`: an operator and the variables it applies to. */
+export interface Expression {
+  kind: "expression";
+  operator: Operator;
+  names: string[];
+}
+
+/** A parsed template. */
+export interface Template {
+  source: string;
+  parts: (Literal | Expression)[];
+}
+
+/** Values for a template's variables. `undefined` and `null` mean "not given". */
+export type Params = Record<
+  string,
+  string | number | boolean | null | undefined
+>;
+
+const VARCHAR = "(?:[A-Za-z0-9_]|%[0-9A-Fa-f]{2})";
+const VARNAME = new RegExp(`^${VARCHAR}+(?:\\.${VARCHAR}+)*$`);
+
+// RFC 6570 §2.1: what literal text may not contain.
+// deno-lint-ignore no-control-regex
+const NOT_LITERAL = /[\x00-\x20"'<>\\^`{|}\x7f]|%(?![0-9A-Fa-f]{2})/;
+
+/** Parse a template. Throws {@link TemplateError} on anything RFC 6570 forbids. */
+export function parseTemplate(source: string): Template {
+  const parts: (Literal | Expression)[] = [];
+  let at = 0;
+  while (at < source.length) {
+    const open = source.indexOf("{", at);
+    const text = source.slice(at, open < 0 ? source.length : open);
+    const bad = text.match(NOT_LITERAL);
+    if (bad) {
+      throw new TemplateError(
+        bad[0] === "}"
+          ? `A "}" with no "{" before it: ${source}`
+          : `Not allowed in the literal text of a template: ${
+            JSON.stringify(bad[0])
+          }`,
+      );
+    }
+    if (text) parts.push({ kind: "literal", text });
+    if (open < 0) break;
+    const close = source.indexOf("}", open);
+    if (close < 0) throw new TemplateError(`A "{" is never closed: ${source}`);
+    parts.push(parseExpression(source.slice(open + 1, close)));
+    at = close + 1;
+  }
+  return { source, parts };
+}
+
+function parseExpression(body: string): Expression {
+  if (body === "") throw new TemplateError(`An empty expression: {}`);
+  let operator: Operator = "";
+  let list = body;
+  if ("+#./;?&".includes(body[0])) {
+    operator = body[0] as Operator;
+    list = body.slice(1);
+  } else if ("=,!@|".includes(body[0])) {
+    throw new TemplateError(
+      `The operator "${body[0]}" in {${body}} is reserved by RFC 6570`,
+    );
+  }
+  const names = list.split(",").map((spec) => {
+    if (/[:*]/.test(spec)) {
+      throw new TemplateError(
+        `{${body}} uses a Level 4 modifier (":n" or "*"), which this profile leaves out`,
+      );
+    }
+    if (!VARNAME.test(spec)) {
+      throw new TemplateError(
+        `Not a variable name: ${JSON.stringify(spec)} in {${body}}`,
+      );
+    }
+    return spec;
+  });
+  return { kind: "expression", operator, names };
+}
+
+// ── expansion (RFC 6570 §3.2, Levels 1 to 3) ────────────────────────
+
+interface OperatorRule {
+  first: string;
+  separator: string;
+  named: boolean;
+  ifEmpty: string;
+  reserved: boolean;
+}
+
+// The table of RFC 6570 Appendix A.
+const RULES: Record<Operator, OperatorRule> = {
+  "": { first: "", separator: ",", named: false, ifEmpty: "", reserved: false },
+  "+": { first: "", separator: ",", named: false, ifEmpty: "", reserved: true },
+  "#": {
+    first: "#",
+    separator: ",",
+    named: false,
+    ifEmpty: "",
+    reserved: true,
+  },
+  ".": {
+    first: ".",
+    separator: ".",
+    named: false,
+    ifEmpty: "",
+    reserved: false,
+  },
+  "/": {
+    first: "/",
+    separator: "/",
+    named: false,
+    ifEmpty: "",
+    reserved: false,
+  },
+  ";": {
+    first: ";",
+    separator: ";",
+    named: true,
+    ifEmpty: "",
+    reserved: false,
+  },
+  "?": {
+    first: "?",
+    separator: "&",
+    named: true,
+    ifEmpty: "=",
+    reserved: false,
+  },
+  "&": {
+    first: "&",
+    separator: "&",
+    named: true,
+    ifEmpty: "=",
+    reserved: false,
+  },
+};
+
+function valueOf(params: Params, name: string): string | undefined {
+  const value = params[name];
+  if (value === undefined || value === null) return undefined;
+  if (typeof value === "string") return value;
+  if (typeof value === "number" || typeof value === "boolean") {
+    return String(value);
+  }
+  throw new TemplateError(
+    `The value of "${name}" is a list or a map; those need RFC 6570 Level 4, which this profile leaves out`,
+  );
+}
+
+function percentEncode(text: string): string {
+  try {
+    return encodeURIComponent(text);
+  } catch {
+    throw new TemplateError("A value holds text that cannot be encoded");
+  }
+}
+
+/** Keep only RFC 3986 unreserved characters; percent-encode the rest. */
+function encodeUnreserved(value: string): string {
+  return percentEncode(value).replace(
+    /[!'()*]/g,
+    (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase(),
+  );
+}
+
+/** Keep unreserved, reserved and already percent-encoded text; encode the rest. */
+function encodeReserved(value: string): string {
+  let out = "";
+  for (let i = 0; i < value.length;) {
+    if (/^%[0-9A-Fa-f]{2}/.test(value.slice(i, i + 3))) {
+      out += value.slice(i, i + 3);
+      i += 3;
+      continue;
+    }
+    const ch = String.fromCodePoint(value.codePointAt(i)!);
+    out += /^[A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=]$/.test(ch)
+      ? ch
+      : percentEncode(ch);
+    i += ch.length;
+  }
+  return out;
+}
+
+function expandExpression(expression: Expression, params: Params): string {
+  const rule = RULES[expression.operator];
+  let out = "";
+  let first = true;
+  for (const name of expression.names) {
+    const value = valueOf(params, name);
+    if (value === undefined) continue;
+    out += first ? rule.first : rule.separator;
+    first = false;
+    const encoded = rule.reserved
+      ? encodeReserved(value)
+      : encodeUnreserved(value);
+    if (!rule.named) out += encoded;
+    else out += name + (value === "" ? rule.ifEmpty : "=" + encoded);
+  }
+  return out;
+}
+
+/**
+ * Expand a template exactly as RFC 6570 says: every expression is replaced,
+ * and a variable with no value contributes nothing.
+ */
+export function expand(template: string | Template, params: Params): string {
+  const parsed = typeof template === "string"
+    ? parseTemplate(template)
+    : template;
+  return parsed.parts.map((part) =>
+    part.kind === "literal" ? part.text : expandExpression(part, params)
+  ).join("");
+}
+
+// ── from a template and its params to a plan ────────────────────────
+
+/** A variable left without a value: the part of the URI the query ranges over. */
+export interface Hole {
+  kind: "hole";
+  name: string;
+  /** false for `{var}`: no `/` inside. true for `{+var}`: anything. */
+  many: boolean;
+}
+
+/** What a storing node needs to answer a template with holes. */
+export interface TemplatePlan {
+  /** The template the plan was made from. */
+  template: string;
+  /** Literal text before the first hole; the whole URI when there is none. */
+  prefix: string;
+  /**
+   * The smallest string greater than every string that starts with
+   * `prefix`, so the URIs under the prefix are exactly `prefix <= uri < upper`.
+   * Ordered by code point, which is the byte order of UTF-8. `null` when
+   * the prefix is empty or has no successor.
+   */
+  upper: string | null;
+  /** What follows the prefix, in order. Empty for a single URI. */
+  tail: (Literal | Hole)[];
+  /** Names of the holes, in order. */
+  names: string[];
+  /**
+   * Source of an anchored regular expression that matches exactly the
+   * URIs the plan names, with one capture group per hole. Use it with the
+   * "dot matches newline" flag (`s` in JavaScript).
+   */
+  regex: string;
+  /** Everything from the first literal `?` on, untouched: `?fn=ls&limit=10`. */
+  query: string;
+}
+
+const escapeRegex = (text: string) =>
+  text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/**
+ * The smallest string that sorts after every string starting with
+ * `prefix`, in code point order. `null` if there is none.
+ */
+export function upperBound(prefix: string): string | null {
+  const points = Array.from(prefix);
+  while (points.length > 0) {
+    const last = points.pop()!.codePointAt(0)!;
+    if (last < 0x10ffff) {
+      // The surrogate range is not text; step over it.
+      const next = last === 0xd7ff ? 0xe000 : last + 1;
+      return points.join("") + String.fromCodePoint(next);
+    }
+  }
+  return null;
+}
+
+/**
+ * Bind the values that are given and plan the query over the rest.
+ *
+ * A variable in `{var}` or `{+var}` that has no value becomes a hole.
+ * Everything else is expanded as RFC 6570 says. Throws
+ * {@link TemplateError} when two holes touch (they could not be told
+ * apart) or when a hole falls after the `?` of the query string.
+ */
+export function plan(
+  template: string | Template,
+  params: Params = {},
+): TemplatePlan {
+  const parsed = typeof template === "string"
+    ? parseTemplate(template)
+    : template;
+
+  // 1. Expand what has a value; keep holes for what does not.
+  const bound: (Literal | Hole)[] = [];
+  const push = (text: string) => {
+    if (text === "") return;
+    const last = bound[bound.length - 1];
+    if (last?.kind === "literal") last.text += text;
+    else bound.push({ kind: "literal", text });
+  };
+  for (const part of parsed.parts) {
+    if (part.kind === "literal") {
+      push(part.text);
+      continue;
+    }
+    const canBeHole = (part.operator === "" || part.operator === "+") &&
+      part.names.length === 1;
+    if (canBeHole && valueOf(params, part.names[0]) === undefined) {
+      const previous = bound[bound.length - 1];
+      if (previous?.kind === "hole") {
+        throw new TemplateError(
+          `{${previous.name}} and {${
+            part.names[0]
+          }} have nothing between them, so they cannot be told apart. Give one of them a value`,
+        );
+      }
+      bound.push({
+        kind: "hole",
+        name: part.names[0],
+        many: part.operator === "+",
+      });
+    } else push(expandExpression(part, params));
+  }
+
+  // 2. Split off the query string. Directives are never ranged over.
+  let query = "";
+  const path: (Literal | Hole)[] = [];
+  for (let i = 0; i < bound.length; i++) {
+    const part = bound[i];
+    const mark = part.kind === "literal" ? part.text.indexOf("?") : -1;
+    if (mark < 0) {
+      path.push(part);
+      continue;
+    }
+    const rest = [
+      { kind: "literal" as const, text: (part as Literal).text.slice(mark) },
+      ...bound.slice(i + 1),
+    ];
+    const hole = rest.find((p) => p.kind === "hole") as Hole | undefined;
+    if (hole) {
+      throw new TemplateError(
+        `{${hole.name}} is in the query string and has no value. Only the path can be ranged over`,
+      );
+    }
+    query = rest.map((p) => (p as Literal).text).join("");
+    const before = (part as Literal).text.slice(0, mark);
+    if (before) path.push({ kind: "literal", text: before });
+    break;
+  }
+
+  // 3. The plan.
+  const head = path[0];
+  const prefix = head?.kind === "literal" ? head.text : "";
+  const tail = head?.kind === "literal" ? path.slice(1) : path;
+  const regex = "^" + escapeRegex(prefix) +
+    tail.map((part) =>
+      part.kind === "literal"
+        ? escapeRegex(part.text)
+        : part.many
+        ? "(.+)"
+        : "([^/]+)"
+    ).join("") + "$";
+  return {
+    template: parsed.source,
+    prefix,
+    upper: upperBound(prefix),
+    tail,
+    names: tail.filter((p): p is Hole => p.kind === "hole").map((p) => p.name),
+    regex,
+    query,
+  };
+}
+
+/**
+ * A function that tells whether a URI is one the plan names, and if so
+ * what each hole held. A `{var}` value comes back percent-decoded, so it
+ * equals what `expand` was given. A `{+var}` value comes back as written.
+ */
+export function matcher(
+  p: TemplatePlan,
+): (uri: string) => Record<string, string> | null {
+  const regex = new RegExp(p.regex, "s");
+  const holes = p.tail.filter((part): part is Hole => part.kind === "hole");
+  return (uri) => {
+    const found = regex.exec(uri);
+    if (!found) return null;
+    const values: Record<string, string> = {};
+    holes.forEach((hole, i) => {
+      const raw = found[i + 1];
+      if (hole.many) values[hole.name] = raw;
+      else {
+        try {
+          values[hole.name] = decodeURIComponent(raw);
+        } catch {
+          values[hole.name] = raw;
+        }
+      }
+    });
+    return values;
+  };
+}
+
+// ── onto the grammar the stores in this package already serve ───────
+
+/**
+ * The same query in the glob grammar every store here already answers
+ * (`src/url.ts`), as a locator ready for `read`. That grammar is looser
+ * than a template, so the answer is a superset; filter it with
+ * {@link matcher} to make it exact.
+ *
+ *   - one `{var}` hole and no `/` after the prefix: `*` with `fn=ls`;
+ *   - anything else: every hole becomes `**` with `fn=find`. The glob
+ *     grammar has no exact form for "one segment here, one segment
+ *     there" (`ls` is shallow, `find` wants `**`), which is one of the
+ *     things a template adds.
+ *
+ * The listing is asked for as URIs only. A plan that carries its own query
+ * string is refused: this lowering chooses the function itself.
+ */
+export function toGlobLocator(p: TemplatePlan): string {
+  if (p.query) {
+    throw new TemplateError(
+      "Lowering onto the glob grammar chooses ?fn= itself; plan the template without a query string",
+    );
+  }
+  if (p.tail.length === 0) return p.prefix;
+  // The stores, and every rig in front of them, route a locator by its
+  // scheme and host. A hole there leaves nothing to route by.
+  if (!/^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/]*\//.test(p.prefix)) {
+    throw new TemplateError(
+      "The glob grammar routes by scheme and host, so a template must spell both out before its first variable",
+    );
+  }
+  const literals = p.tail.filter((t): t is Literal => t.kind === "literal");
+  if ((p.prefix + literals.map((t) => t.text).join("")).includes("*")) {
+    throw new TemplateError(
+      'The glob grammar reads "*" as a wildcard, so a template with a literal "*" cannot be lowered onto it',
+    );
+  }
+  const holes = p.tail.filter((t): t is Hole => t.kind === "hole");
+  const shallow = holes.length === 1 && !holes[0].many &&
+    !literals.some((t) => t.text.includes("/"));
+  const path = p.prefix +
+    p.tail.map((t) => t.kind === "literal" ? t.text : shallow ? "*" : "**")
+      .join("");
+  return `${path}?fn=${shallow ? "ls" : "find"}&format=uris`;
+}
