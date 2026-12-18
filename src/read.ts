@@ -21,6 +21,7 @@
 import type { Output } from "@bandeira-tech/b3nd-core/types";
 import type { EntityRecord } from "./entity.ts";
 import type { ReadParams } from "./url.ts";
+import { LocatorError } from "./locator-error.ts";
 
 /**
  * Validate standard ReadParams and throw on anything we cannot honor.
@@ -47,13 +48,13 @@ export function validateReadParams(
   storeName: string,
 ): void {
   if (params.cursor !== undefined && params.page !== undefined) {
-    throw new Error(
+    throw new LocatorError(
       `${storeName}: cursor and page cannot be combined — pick one pagination mode`,
     );
   }
   const format = params.format ?? "full";
   if (format !== "full" && format !== "uris") {
-    throw new Error(`${storeName}: unsupported format: ${format}`);
+    throw new LocatorError(`${storeName}: unsupported format: ${format}`);
   }
 }
 

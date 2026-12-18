@@ -7,11 +7,12 @@
 `parseUrl` threw a plain `Error` for an unknown read parameter, a wildcard
 without `?fn=`, or a value out of range. Over HTTP that reached the caller as a
 `500`, although the caller caused it. The seven throw sites now raise
-`LocatorError` (exported from `./errors`), which carries `code: "INVALID_URI"`,
-the string value of b3nd-core's `ErrorCode.INVALID_URI`. A transport can read
-the code and answer `400` without importing this package; b3nd-move does from
-its next release. Messages are unchanged, and `LocatorError` is still an
-`Error`.
+`LocatorError` (exported from `./errors`), as do the dispatcher's refusals of an
+unsupported function, an unsupported format and a cursor combined with a page.
+It carries `code: "INVALID_URI"`, the string value of b3nd-core's
+`ErrorCode.INVALID_URI`. A transport can read the code and answer `400` without
+importing this package; b3nd-move does from its next release. Messages are
+unchanged, and `LocatorError` is still an `Error`.
 
 ### Fixed — `fn=count` answers a number through `mapToBytes`
 

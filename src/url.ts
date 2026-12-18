@@ -55,7 +55,7 @@
  * their flat string key (e.g. `ext["x-feed.cursor"]`).
  */
 
-import { LocatorError } from "./errors.ts";
+import { LocatorError } from "./locator-error.ts";
 
 // ── Read params + parsed url shape ──────────────────────────────────
 
