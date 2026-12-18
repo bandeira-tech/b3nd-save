@@ -58,7 +58,11 @@ await node.read(["mutable://app/users/{user}/notes/1?fn=count"]); // how many
 It lowers the template onto the glob grammar, reads from the node behind it and
 filters the answer with the template's own matcher, so the answer is exact
 whatever the store pushed down. Plain locators and `receive` pass through. It
-does not page, and it refuses `observe` with a template for now.
+does not page.
+
+`observe` takes a template too: `…/users/alice/logs/{day}.json` is lowered to
+the segment pattern `…/users/alice/logs/*`, and each batch is filtered with the
+matcher. One call takes templates or plain locators, not both.
 
 ## What comes from the RFC and what does not
 
@@ -198,7 +202,7 @@ template has to spell them out.
 deno test --allow-all src/template/
 ```
 
-37 tests pass: the RFC's examples, the planning rules, the SQLite translation
+39 tests pass: the RFC's examples, the planning rules, the SQLite translation
 against a real database, templates answered end to end by the memory and SQLite
 stores as they are on `main`, and `templates(node)`. Three more are skipped
 unless told where the servers are:

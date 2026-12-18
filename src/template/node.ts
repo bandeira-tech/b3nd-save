@@ -21,16 +21,58 @@
  *   - `?fn=count`: how many match.
  *
  * Paging is not offered: the filter runs after the inner node answered,
- * so a page cut by the inner node could come back short. `observe` with
- * a template is refused for now; it needs the matcher where `b3nd-core`
- * matches patterns.
+ * so a page cut by the inner node could come back short.
+ *
+ * `observe` takes templates too. Each is lowered onto the segment
+ * patterns `b3nd-core` matches (`*` for a segment with a variable in it,
+ * a final `**` from the first `{+var}` on), and every batch is filtered
+ * with the templates' own matchers. One call takes templates or plain
+ * locators, not both: the node behind does not say which locator a URI
+ * matched, so a mixed batch could not be filtered.
  */
 
 import type {
   Output,
   ProtocolInterfaceNode,
 } from "@bandeira-tech/b3nd-core/types";
-import { matcher, plan, TemplateError, toGlobLocator } from "./template.ts";
+import {
+  matcher,
+  plan,
+  TemplateError,
+  type TemplatePlan,
+  toGlobLocator,
+} from "./template.ts";
+
+/**
+ * A plan as a pattern for `observe`: segment by segment, a literal stays,
+ * a segment with a `{var}` in it becomes `*`, and from the first `{+var}`
+ * on the rest is one final `**`. A superset of what the plan names.
+ */
+export function toObservePattern(p: TemplatePlan): string {
+  if (p.query) {
+    throw new TemplateError("observe takes a template with no query string");
+  }
+  if (!/^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/]*\//.test(p.prefix)) {
+    throw new TemplateError(
+      "A template must spell out its scheme and host before its first variable",
+    );
+  }
+  // Mark the holes with characters no URI holds, then walk the segments.
+  const ONE = "\u0001";
+  const MANY = "\u0002";
+  const marked = p.prefix +
+    p.tail.map((t) => t.kind === "literal" ? t.text : t.many ? MANY : ONE)
+      .join("");
+  const out: string[] = [];
+  for (const segment of marked.split("/")) {
+    if (segment.includes(MANY)) {
+      out.push("**");
+      break;
+    }
+    out.push(segment.includes(ONE) ? "*" : segment);
+  }
+  return out.join("/");
+}
 
 const isTemplate = (locator: string) => {
   const mark = locator.indexOf("?");
@@ -98,13 +140,24 @@ export function templates(inner: ProtocolInterfaceNode): ProtocolInterfaceNode {
     },
 
     observe(locators, signal) {
-      const template = locators.find(isTemplate);
-      if (template !== undefined) {
+      const asked = locators.filter(isTemplate);
+      if (asked.length === 0) return inner.observe(locators, signal);
+      if (asked.length !== locators.length) {
         throw new TemplateError(
-          `observe does not take a template yet: ${template}`,
+          "One observe takes templates or plain locators, not both",
         );
       }
-      return inner.observe(locators, signal);
+      const plans = asked.map((locator) => plan(locator));
+      const patterns = plans.map(toObservePattern);
+      const matchers = plans.map(matcher);
+      return (async function* () {
+        for await (const batch of inner.observe(patterns, signal)) {
+          const kept = batch.filter((uri) =>
+            matchers.some((match) => match(uri) !== null)
+          );
+          if (kept.length > 0) yield kept;
+        }
+      })();
     },
 
     async status() {

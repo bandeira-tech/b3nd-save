@@ -9,7 +9,7 @@ import { mapToBytes, SaveClient } from "../clients/mod.ts";
 import { BYTES_ENTITY } from "../entity.ts";
 import { MemoryStore } from "../memory/mod.ts";
 import { CASES, CORPUS, expected, label } from "./_corpus.ts";
-import { templates } from "./node.ts";
+import { templates, toObservePattern } from "./node.ts";
 import { expand, plan, TemplateError } from "./template.ts";
 
 async function seeded() {
@@ -104,14 +104,6 @@ Deno.test("templates(node): what it does not take is refused as the caller's mis
     const e = await assertRejects(() => node.read([locator]), TemplateError);
     assertEquals(e.code, "INVALID_URI", locator);
   }
-  assertThrows(
-    () =>
-      node.observe(
-        ["mutable://app/users/{user}/**"],
-        new AbortController().signal,
-      ),
-    TemplateError,
-  );
 });
 
 Deno.test("templates(node): status says the node takes templates; receive passes through", async () => {
@@ -129,4 +121,66 @@ Deno.test("templates(node): status says the node takes templates; receive passes
     "mutable://app/users/dora/notes/{id}",
   ]);
   assertEquals(uris, [uri]);
+});
+
+Deno.test("toObservePattern: a template as the segment pattern observe matches", () => {
+  const cases: [string, string][] = [
+    ["mutable://app/users/{user}/notes/{id}", "mutable://app/users/*/notes/*"],
+    ["mutable://app/users/alice/{+rest}", "mutable://app/users/alice/**"],
+    ["mutable://app/users/{user}/{+rest}", "mutable://app/users/*/**"],
+    ["mutable://app/logs/{day}.json", "mutable://app/logs/*"],
+    ["mutable://app/files/x{+rest}/tail", "mutable://app/files/**"],
+    ["mutable://app/users/alice/notes/1", "mutable://app/users/alice/notes/1"],
+  ];
+  for (const [template, pattern] of cases) {
+    assertEquals(toObservePattern(plan(template)), pattern, template);
+  }
+  assertThrows(() => toObservePattern(plan("{s}://app/x/{y}")), TemplateError);
+  assertThrows(() => toObservePattern(plan("m://a/{x}?fn=ls")), TemplateError);
+});
+
+Deno.test("templates(node): observe lowers the template and keeps only what it names", async () => {
+  // A node that yields what it is told to, and records the patterns asked.
+  const asked: string[][] = [];
+  const batches = [
+    ["mutable://app/users/alice/logs/2026-12-18.json"],
+    ["mutable://app/users/alice/logs/readme.txt"], // fits `logs/*`, not the template
+    [
+      "mutable://app/users/alice/logs/2026-12-19.json",
+      "mutable://app/users/alice/logs/notes.md",
+    ],
+  ];
+  const inner = {
+    receive: () => Promise.resolve([]),
+    read: () => Promise.resolve([]),
+    status: () => Promise.resolve({ status: "healthy" as const }),
+    async *observe(patterns: string[]) {
+      asked.push(patterns);
+      for (const batch of batches) yield batch;
+    },
+  };
+  const node = templates(inner);
+  const seen: string[][] = [];
+  const signal = new AbortController().signal;
+  for await (
+    const uris of node.observe(
+      ["mutable://app/users/alice/logs/{day}.json"],
+      signal,
+    )
+  ) seen.push([...uris]);
+  assertEquals(asked, [["mutable://app/users/alice/logs/*"]]);
+  assertEquals(seen, [
+    ["mutable://app/users/alice/logs/2026-12-18.json"],
+    ["mutable://app/users/alice/logs/2026-12-19.json"],
+  ]);
+
+  // Plain locators go straight through, and the two kinds do not mix.
+  asked.length = 0;
+  for await (const _ of node.observe(["mutable://app/**"], signal)) break;
+  assertEquals(asked, [["mutable://app/**"]]);
+  assertThrows(
+    () => node.observe(["mutable://app/**", "mutable://app/{x}"], signal),
+    TemplateError,
+    "not both",
+  );
 });
