@@ -54,6 +54,16 @@ export interface KeyRange {
  */
 export type OrderedKeys = (range: KeyRange) => Promise<string[]> | string[];
 
+/**
+ * A place in the walk: every URI the plan names that sorts before it has
+ * been yielded, and none at or after it has. (`open`: `from` itself is
+ * before the mark.)
+ */
+export interface SeekMark {
+  from: string;
+  open: boolean;
+}
+
 export interface SeekOptions {
   /**
    * The most keys asked for in one question where every key might be an
@@ -63,6 +73,21 @@ export interface SeekOptions {
   page?: number;
   /** Yield only URIs after this one: a cursor over the answer. */
   after?: string;
+  /**
+   * Take the walk up again from a mark it reported. Use this, not
+   * `after`, when the walk was stopped by what it read and not by what
+   * it answered: between two answers a walk can read many keys, and only
+   * the walk knows how far it got.
+   */
+  resume?: SeekMark;
+  /**
+   * Told before each question where the walk has got to. Keep the last
+   * one. If the walk then stops because `keys` refused (a budget ran
+   * out), `resume` from it loses nothing and repeats nothing. A consumer
+   * that stops by itself part-way should resume from the later of the
+   * last mark and the last URI it was handed.
+   */
+  onMark?: (mark: SeekMark) => void;
 }
 
 /** Compare by code point. A JavaScript `<` compares UTF-16 units. */
@@ -86,8 +111,14 @@ export async function* seekWalk(
   options: SeekOptions = {},
 ): AsyncGenerator<string> {
   const page = Math.max(2, options.page ?? 256);
-  const { after } = options;
   const accepts = matcher(p);
+  // Where the walk may start: after a URI, or at a mark, whichever is
+  // further on.
+  let start: SeekMark | null = options.resume ?? null;
+  if (options.after !== undefined) {
+    const d = start === null ? 1 : byCodePoint(options.after, start.from);
+    if (d >= 0) start = { from: options.after, open: true };
+  }
 
   // The last thing learnt: "the first key at or after `from` is `first`".
   // Stepping into a directory starts by asking for the first key in it,
@@ -123,29 +154,40 @@ export async function* seekWalk(
     return got;
   };
 
-  // Every question goes through here, so the cursor is applied once: a
-  // stretch that starts at or before it starts just after it instead.
+  // Where a question really starts, once the place the walk was told to
+  // start from is taken into account.
+  const placed = (from: string, open: boolean): SeekMark => {
+    if (start !== null) {
+      const d = byCodePoint(start.from, from);
+      if (d > 0 || (d === 0 && start.open)) return start;
+    }
+    return { from, open };
+  };
+
+  // True when the key already held is the first key of this question.
+  const held = (from: string, open: boolean): boolean => {
+    if (known === null) return false;
+    const at = placed(from, open);
+    const begin = byCodePoint(at.from, known.from);
+    const end = byCodePoint(at.from, known.first);
+    return (begin > 0 || (begin === 0 && (at.open || !known.open))) &&
+      (end < 0 || (end === 0 && !at.open));
+  };
+
+  // Every question goes through here.
   const ask = async (
     under: string,
-    from: string,
-    open: boolean,
+    asked: string,
+    askedOpen: boolean,
     limit: number,
   ): Promise<string[]> => {
-    if (after !== undefined && byCodePoint(after, from) >= 0) {
-      from = after;
-      open = true;
-    }
+    const { from, open } = placed(asked, askedOpen);
+    options.onMark?.({ from, open });
     const below = upperBound(under);
-    if (limit === 1 && known !== null) {
-      const start = byCodePoint(from, known.from);
-      const end = byCodePoint(from, known.first);
-      const notBefore = start > 0 || (start === 0 && (open || !known.open));
-      const notPast = end < 0 || (end === 0 && !open);
-      if (notBefore && notPast) {
-        return below === null || byCodePoint(known.first, below) < 0
-          ? inStretch([known.first], from, open, below)
-          : [];
-      }
+    if (limit === 1 && known !== null && held(asked, askedOpen)) {
+      return below === null || byCodePoint(known.first, below) < 0
+        ? inStretch([known.first], from, open, below)
+        : [];
     }
     const got = inStretch(
       await keys({ from, open, below, limit, under }),
@@ -177,12 +219,17 @@ export async function* seekWalk(
     if (part.many) {
       let from = base;
       let open = false;
+      // If the key that led here is the first one, take it as held and
+      // read on from it; a walk taken up again then spends what it reads
+      // on new ground.
+      let limit = held(base, false) ? 1 : page;
       for (;;) {
-        const got = await ask(base, from, open, page);
+        const got = await ask(base, from, open, limit);
         for (const key of got) if (accepts(key) !== null) yield key;
-        if (got.length < page) return;
+        if (got.length < limit) return;
         from = got[got.length - 1];
         open = true;
+        limit = page;
       }
     }
 
@@ -201,9 +248,12 @@ export async function* seekWalk(
     let open = false;
     // Start small: where directories are stepped over, one key says which
     // directory comes next and the rest of a page would be read for
-    // nothing. Grow while keys are being used one after another.
+    // nothing. Grow while keys are being used one after another. Where
+    // the key that led here is the first one, it is taken as held and not
+    // read again, so a walk taken up again spends what it reads on new
+    // ground and always moves forward.
     const least = deeper ? 1 : 2;
-    let limit = least;
+    let limit = held(base, false) ? 1 : least;
     for (;;) {
       const got = await ask(base, from, open, limit);
       let stepped = false;
@@ -234,7 +284,7 @@ export async function* seekWalk(
       }
       if (stepped) limit = least;
       else if (got.length < limit) return;
-      else limit = Math.min(page, limit * 2);
+      else limit = Math.min(page, Math.max(least, limit * 2));
     }
   }
 

@@ -171,6 +171,14 @@ past the whole directory. It reads one key per directory stepped over and the
 keys under the last one. The answer is exact and comes out in ascending order,
 so `after` and `limit` page through it.
 
+A walk can also be stopped by what it has read and taken up again. Between two
+answers it may read many keys, and only the walk knows how far it got, so it
+reports a mark before each question (`onMark`): every answer before the mark has
+been yielded. A caller that counts keys in its own `keys` function and refuses
+when a budget is spent resumes from the last mark (`resume`), losing nothing and
+repeating nothing. Each run moves forward, however small the budget. The budget
+itself is the caller's; the walk has none.
+
 ```ts
 import { nodeKeys, seekAll, toSeekSql } from "./seek.ts";
 
@@ -301,12 +309,13 @@ All three passed on 2026-12-18 against Postgres 14.18, MySQL 8.4.8 and Redis
 8.2.2, each started for the purpose. The MySQL test drives the server's own
 command line client, so it needs no driver.
 
-The seek walk: 24 tests. It yields what the matcher accepts, in order, for about
+The seek walk: 27 tests. It yields what the matcher accepts, in order, for about
 3,000 random templates over random trees, with random page sizes, cursors and
 limits; it is checked on real SQLite through `toSeekSql` and through a node's
 own `read`; and it refuses a source that answers out of order or outside the
-stretch it asked for. Not run: Postgres, MySQL and Redis with the seek clauses;
-their text is asserted, not executed.
+stretch it asked for. Walks cut into runs by a budget of 1 to 257 keys, and by
+random budgets over random trees, add up to the whole answer. Not run: Postgres,
+MySQL and Redis with the seek clauses; their text is asserted, not executed.
 
 ## Open, for whoever decides
 

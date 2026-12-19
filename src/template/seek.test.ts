@@ -21,6 +21,8 @@ import {
   nodeKeys,
   type OrderedKeys,
   seekAll,
+  type SeekMark,
+  seekWalk,
   sortKeys,
   toSeekRedis,
   toSeekSql,
@@ -241,6 +243,122 @@ Deno.test("seekWalk — a source that answers out of order or out of the stretch
   const generous: OrderedKeys = (range) =>
     arrayKeys(SMALL)({ ...range, limit: range.limit + 1 });
   await assertRejects(() => seekAll(p, generous), Error, "Asked for");
+});
+
+// ── stopping on what was read, and taking it up again ───────────────
+
+class OverBudget extends Error {}
+
+/**
+ * Walk with a budget of keys read per run, as a sweep with a read cap
+ * does: when a run's budget is spent the source refuses, and the next run
+ * resumes from the last mark the walk reported.
+ */
+async function walkInRuns(
+  template: string,
+  all: readonly string[],
+  budget: number,
+  page: number,
+) {
+  const source = arrayKeys(all);
+  const found: string[] = [];
+  let resume: SeekMark | undefined;
+  let runs = 0;
+  for (;;) {
+    if (++runs > 100000) throw new Error("the walk stopped moving forward");
+    let read = 0;
+    let mark = resume;
+    const keys: OrderedKeys = async (range) => {
+      if (read >= budget) throw new OverBudget();
+      const got = await source(range);
+      read += Math.max(1, got.length);
+      return got;
+    };
+    try {
+      for await (
+        const uri of seekWalk(plan(template), keys, {
+          page,
+          resume,
+          onMark: (m) => (mark = m),
+        })
+      ) found.push(uri);
+      return { found, runs };
+    } catch (error) {
+      if (!(error instanceof OverBudget)) throw error;
+      resume = mark;
+    }
+  }
+}
+
+Deno.test("seekWalk — stopped by a read budget and resumed from its mark, it loses nothing and repeats nothing", async () => {
+  const all = tenants();
+  for (
+    const template of [
+      "x://d/tenants/{tenant}/apps/inbox/agents/{agent}/requests/{request}",
+      "x://d/tenants/{tenant}/apps/inbox/agents/{agent}/requests/{request}/receipt",
+      "x://d/tenants/{tenant}/apps/inbox/agents/{agent}/requests/{+rest}",
+      "x://d/tenants/t0{n}/files/{file}/body",
+    ]
+  ) {
+    const want = expected(template, all);
+    for (const budget of [1, 2, 3, 7, 50, 257]) {
+      for (const page of [2, 4, 256]) {
+        const { found, runs } = await walkInRuns(template, all, budget, page);
+        assertEquals(found, want, `${template} budget ${budget} page ${page}`);
+        if (budget === 1) assert(runs > 10);
+      }
+    }
+  }
+});
+
+Deno.test("seekWalk — resumed from random marks over random trees, the runs add up to the answer", async () => {
+  const random = rng(7);
+  let compared = 0;
+  for (let round = 0; round < 6; round++) {
+    const { keys, segment } = randomTree(random, 300);
+    for (let i = 0; i < 120; i++) {
+      const template = randomTemplate(random, random.pick(keys), segment);
+      try {
+        plan(template);
+      } catch (error) {
+        if (error instanceof TemplateError) continue;
+        throw error;
+      }
+      const budget = 1 + random.int(6);
+      const { found } = await walkInRuns(
+        template,
+        keys,
+        budget,
+        random.pick([2, 3, 256]),
+      );
+      assertEquals(
+        found,
+        expected(template, keys),
+        `${template} budget ${budget}`,
+      );
+      compared++;
+    }
+  }
+  assert(compared > 500, `only ${compared} templates were walked in runs`);
+});
+
+Deno.test("seekWalk — marks only move forward", async () => {
+  const all = tenants();
+  const marks: SeekMark[] = [];
+  await seekAll(
+    plan("x://d/tenants/{tenant}/apps/inbox/agents/{agent}/requests/{request}"),
+    arrayKeys(all),
+    { onMark: (m) => marks.push(m) },
+  );
+  assert(marks.length > 100);
+  for (let i = 1; i < marks.length; i++) {
+    const [a, b] = [marks[i - 1], marks[i]];
+    const order = sortKeys([a.from, b.from]);
+    const forward = a.from === b.from
+      ? Number(b.open) >= Number(a.open)
+      : order[0] === a.from;
+    assert(forward, `${JSON.stringify(a)} then ${JSON.stringify(b)}`);
+  }
 });
 
 // ── it reads little ─────────────────────────────────────────────────
