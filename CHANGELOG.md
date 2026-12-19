@@ -27,6 +27,18 @@ to the part below the prefix only. Results for prefixes that differ from stored
 URIs only by case change: they no longer match. The Postgres store is unchanged;
 its `LIKE` is case-sensitive and has no such cap.
 
+### Fixed — a paged listing keeps its rows and its cursor through `SaveClient`
+
+A listing asked for with `limit=` ends in a cursor slot,
+`[cursorUri, { next }]`. `SaveClient.read` did not expect it. With `format=uris`
+the page was no longer a list of strings, so it was handed to the mapper as one
+record, and `mapToBytes` answered a miss for the whole page. With records, the
+slot was mapped as a row and its `next` was lost. So paging did not work through
+a bytes node on any store. The slot is now set aside while the rows are mapped
+and put back after them, with its URI and its `next` passed through the mapper's
+URI mapping. Whether a slot is there is decided from the request (`limit=` was
+asked), not guessed from the answer, since a record may itself be `{ next }`.
+
 ### Changed — a `SqliteStore` listing walks only its own part of the table
 
 The exact prefix test cannot use an index, so a listing read from the prefix to

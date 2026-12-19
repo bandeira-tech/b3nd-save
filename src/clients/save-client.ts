@@ -147,6 +147,30 @@ function isOutputArray(arr: unknown): arr is Array<[string, unknown]> {
   return Array.isArray(arr) && (arr.length === 0 || isOutputTuple(arr[0]));
 }
 
+/** The slot a listing asked for with `limit=` ends in (see `dispatch.ts`). */
+type CursorSlot = [string, { next: string | null }];
+
+/**
+ * True when `url` asked for a page: its listing then ends in a cursor
+ * slot, whatever else is in it. Asked of the request and not guessed from
+ * the answer, because a record may itself look like `{ next }`.
+ */
+function askedForPage(url: string): boolean {
+  const mark = url.indexOf("?");
+  return mark >= 0 && new URLSearchParams(url.slice(mark + 1)).has("limit");
+}
+
+function isCursorSlot(entry: unknown): entry is CursorSlot {
+  if (!isOutputTuple(entry)) return false;
+  const slot = entry[1];
+  if (slot === null || typeof slot !== "object" || Array.isArray(slot)) {
+    return false;
+  }
+  const next = (slot as { next?: unknown }).next;
+  return Object.keys(slot).length === 1 &&
+    (typeof next === "string" || next === null);
+}
+
 export class SaveClient<TIn = unknown, TOut = TIn> extends ObserveEmitter
   implements ProtocolInterfaceNode {
   readonly mapper: SaveMapper<TIn, TOut>;
@@ -266,17 +290,46 @@ export class SaveClient<TIn = unknown, TOut = TIn> extends ObserveEmitter
     );
 
     const out: Output<T>[] = [];
-    for (const row of rows) {
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
       // Output-tuple shape: `[storeUri, payload]`. `payload` is either
       // a leaf (an `EntityRecord` for fn=read; a `string[]` for
       // fn=ls&format=uris; a number for fn=count) or an inner
       // Output-array (fn=ls&format=full / fn=find&format=full).
       if (isOutputTuple(row)) {
-        const [storeUri, storePayload] = row;
+        const [storeUri, answered] = row;
+        // A listing asked for with `limit=` ends in a cursor slot,
+        // `[cursorUri, { next }]`. It is neither a row nor a URI, so it
+        // is set aside here and put back after the rows are mapped.
+        // Left in, it made a page of URIs look like a single record
+        // (`mapToBytes` then answered a miss for the whole page), and
+        // in a page of records its `next` was read as a record and lost.
+        let slot: CursorSlot | undefined;
+        let storePayload: unknown = answered;
+        if (
+          Array.isArray(answered) && askedForPage(storeUris[i]) &&
+          isCursorSlot(answered[answered.length - 1])
+        ) {
+          slot = answered[answered.length - 1] as CursorSlot;
+          storePayload = answered.slice(0, -1);
+        }
+        const slotBack = async (): Promise<CursorSlot[]> => {
+          if (!slot) return [];
+          const at = await this.mapper.fromStore(slot[0]);
+          if (at === null) return [];
+          const next = slot[1].next === null
+            ? null
+            : (await this.mapper.fromStore(slot[1].next))?.uri ?? null;
+          return [[at.uri, { next }]];
+        };
         // Nested Output-array (ls/find with format=full) — recurse
         // into each inner tuple so wire URIs and payloads come back
-        // out of the mapper on both levels.
-        if (isOutputArray(storePayload)) {
+        // out of the mapper on both levels. An empty page is this
+        // shape too.
+        if (
+          isOutputArray(storePayload) &&
+          !(storePayload.length > 0 && typeof storePayload[0] === "string")
+        ) {
           const inner: Output<unknown>[] = [];
           for (const [innerStoreUri, innerRecord] of storePayload) {
             const innerBack = await this.mapper.fromStore(
@@ -292,7 +345,7 @@ export class SaveClient<TIn = unknown, TOut = TIn> extends ObserveEmitter
           // for symmetry with the leaf branch.
           const outerBack = await this.mapper.fromStore(storeUri);
           if (outerBack === null) continue;
-          out.push([outerBack.uri, inner as T]);
+          out.push([outerBack.uri, [...inner, ...await slotBack()] as T]);
           continue;
         }
         // format=uris leaves the outer payload as `string[]` — inner
@@ -309,7 +362,7 @@ export class SaveClient<TIn = unknown, TOut = TIn> extends ObserveEmitter
           }
           const outerBack = await this.mapper.fromStore(storeUri);
           if (outerBack === null) continue;
-          out.push([outerBack.uri, inner as T]);
+          out.push([outerBack.uri, [...inner, ...await slotBack()] as T]);
           continue;
         }
         // fn=count answers a number, not a record. Translate the URI

@@ -132,6 +132,101 @@ Deno.test("SaveClient - bytes: fn=count answers a number through mapToBytes", as
   assertEquals(empty, 0);
 });
 
+// A listing asked for with `limit=` ends in a cursor slot,
+// `[cursorUri, { next }]`. Through the mapper it used to be lost with
+// everything else on the page: a page of URIs was read as one record and
+// answered as a miss.
+
+type Slot = [string, { next: string | null }];
+const slotOf = (page: unknown[]) =>
+  page.find((entry): entry is Slot =>
+    Array.isArray(entry) && entry.length === 2 &&
+    typeof entry[1] === "object" && entry[1] !== null && "next" in entry[1]
+  );
+
+Deno.test("SaveClient - bytes: a page of URIs keeps its rows and its cursor through mapToBytes", async () => {
+  const client = await bytesClient();
+  await client.receive([
+    ["store://page/a", enc("1")],
+    ["store://page/b", enc("2")],
+    ["store://page/c", enc("3")],
+  ]);
+  const first = "store://page/?fn=ls&format=uris&sortBy=uri&limit=2";
+  const [[uri, page]] = await client.read<unknown[]>([first]);
+  assertEquals(uri, first);
+  assert(Array.isArray(page), "a page of URIs was answered as a miss");
+  assertEquals(page.filter((entry) => typeof entry === "string"), [
+    "store://page/a",
+    "store://page/b",
+  ]);
+  const slot = slotOf(page);
+  assert(slot, "the page lost its cursor slot");
+  assertEquals(slot[1].next, "store://page/b");
+
+  // The slot's URI is the next request, as it stands.
+  const [[, rest]] = await client.read<unknown[]>([slot[0]]);
+  assertEquals(rest.filter((entry) => typeof entry === "string"), [
+    "store://page/c",
+  ]);
+  assertEquals(slotOf(rest)?.[1].next, null);
+});
+
+Deno.test("SaveClient - bytes: a page of records keeps its payloads and its cursor through mapToBytes", async () => {
+  const client = await bytesClient();
+  await client.receive([
+    ["store://full/a", enc("1")],
+    ["store://full/b", enc("2")],
+    ["store://full/c", enc("3")],
+  ]);
+  const [[, page]] = await client.read<unknown[]>([
+    "store://full/?fn=ls&sortBy=uri&limit=2",
+  ]);
+  const slot = slotOf(page);
+  assert(slot, "the page lost its cursor slot");
+  assertEquals(slot[1].next, "store://full/b");
+  const rows = page.filter((entry) => entry !== slot) as [string, unknown][];
+  assertEquals(rows.map(([u, bytes]) => [u, dec(bytes)]), [
+    ["store://full/a", "1"],
+    ["store://full/b", "2"],
+  ]);
+});
+
+Deno.test("SaveClient - bytes: an empty page is a cursor slot and nothing else", async () => {
+  const client = await bytesClient();
+  for (const format of ["&format=uris", ""]) {
+    const [[, page]] = await client.read<unknown[]>([
+      `store://empty/?fn=ls${format}&sortBy=uri&limit=2`,
+    ]);
+    assert(Array.isArray(page));
+    assertEquals(page.length, 1);
+    assertEquals(slotOf(page)?.[1].next, null);
+  }
+});
+
+Deno.test("SaveClient - entity: a record that looks like a cursor slot is a record when no page was asked for", async () => {
+  const schema: EntitySchema = {
+    name: "links",
+    fields: [{ name: "next", type: [TYPE_TAGS.STRING] }],
+  };
+  const store = await provisioned(new MemoryStore(), schema);
+  const client = new SaveClient<Record<string, unknown>>(
+    passThroughRecord,
+    schema,
+    store,
+  );
+  await client.receive([
+    ["data://links/a", { next: "data://links/b" }],
+    ["data://links/b", { next: "data://links/c" }],
+  ]);
+  const [[, all]] = await client.read<[string, unknown][]>([
+    "data://links/?fn=ls&sortBy=uri",
+  ]);
+  assertEquals(all, [
+    ["data://links/a", { next: "data://links/b" }],
+    ["data://links/b", { next: "data://links/c" }],
+  ]);
+});
+
 Deno.test("SaveClient - status delegates to the store", async () => {
   const status = await (await bytesClient()).status();
   assertEquals(status.status, "healthy");
