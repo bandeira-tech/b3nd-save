@@ -43,8 +43,8 @@ unbounded walk over 1,500 random listings is in `bounded-walk.test.ts`.
 The range is only right where the database orders text by code point. SQLite
 does in a UTF-8 database and does not in a UTF-16 one, where the upper bound
 drops rows. The store asks once, with one `SELECT` that compares two pairs of
-characters, and keeps the walk bounded from below only when the answer is no
-or the question is refused. `./sqlite/range.ts` holds the arithmetic as pure
+characters, and keeps the walk bounded from below only when the answer is no or
+the question is refused. `./sqlite/range.ts` holds the arithmetic as pure
 functions.
 
 ### Fixed — `fn=count` answers a number through `mapToBytes`
