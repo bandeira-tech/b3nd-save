@@ -22,19 +22,18 @@
  * gate. Operations against a not-yet-provisioned meta surface
  * SQLite's natural failure per entry.
  *
- * `fn=ls` / `fn=count` push down to SQL — the shallow-direct-leaves
- * predicate (`uri LIKE prefix || '%' AND uri NOT LIKE prefix || '%/%'`)
- * is enforced in the WHERE clause against the entity's table.
+ * `fn=ls` / `fn=count` push down to SQL: the prefix and the
+ * direct-children test are both in the WHERE clause against the
+ * entity's table, as exact comparisons and not as `LIKE` patterns (see
+ * `EXACT_PREFIX_SQL`).
  *
  * `fn=find` (v2 spec §3.5; foundation PR #82) reuses the same `_ls`
- * SQL composition with a single branch: under `fn=find` the shallow
- * safety predicate (`AND uri NOT LIKE prefix || '%/%'`) is DROPPED so
- * the LIKE prefix walk crosses `/` and matches the whole subtree.
- * The prefix bind is still a two-arg `[prefix, globToSqlLike(pattern)]`
- * pair — never concatenated into the pattern body, so room/segment
- * names containing literal `%`/`_` cannot break out of the parameter
- * (LIKE-injection safety via `ESCAPE '\'`). `pushDownFind: true` is
- * advertised so dispatch trusts the backend's deep walk.
+ * SQL composition with a single branch: the direct-children test is
+ * dropped, so the walk crosses `/` and matches the whole subtree. A
+ * `?pattern=` is the one `LIKE` left, bound as its own parameter with
+ * `ESCAPE '\'` and matched against the part below the prefix.
+ * `pushDownFind: true` is advertised so dispatch trusts the backend's
+ * deep walk.
  *
  * Writes are wrapped in a transaction (`capabilities.atomicBatch =
  * true`). Stream-shaped values on `BLOB` columns are collected to
@@ -64,6 +63,7 @@ import { IDENTIFIER_PATTERN, isValidIdentifier } from "../identifiers.ts";
 import type { StoreCapabilities, StoreWriteResult } from "../types.ts";
 import { type ColumnPlan, planColumns } from "./columns.ts";
 import type { SqliteExecutor } from "./mod.ts";
+import { likeLead, walkRange } from "./range.ts";
 
 const STORE_NAME = "SqliteStore";
 
@@ -85,22 +85,42 @@ export interface SqliteEntityMeta extends EntityMeta {
 }
 
 /**
- * Escape the SQL `LIKE` metacharacters (`%`, `_`, `\`) in a literal
- * prefix or substring so the value can be safely bound into a `LIKE ?`
- * clause paired with `ESCAPE '\'`. Without this, a prefix carrying a
- * literal `%` (URL-encoded byte segment) or `_` (snake_case segment)
- * would expand to a SQL wildcard inside the bind value — a
- * LIKE-injection that parameterisation alone does NOT block.
+ * The listing predicates. A prefix is an address, so it is compared
+ * exactly and is never sent as a `LIKE` pattern:
  *
- * Used by `_ls` and `_count` for every prefix bind so room/segment
- * names containing `%`/`_` stay inert.
+ *   - `LIKE` folds ASCII case in SQLite, so `…/Alice/` also listed
+ *     `…/alice/…`.
+ *   - `LIKE` caps the pattern length. On Cloudflare Durable Object
+ *     SQLite the cap is about 50 bytes, and every listing with a longer
+ *     prefix was refused ("LIKE or GLOB pattern too complex").
+ *   - `%` and `_` in a prefix need no escaping when nothing treats them
+ *     as wildcards.
+ *
+ * The exact test cannot use an index, so a range on the primary key
+ * stands beside it and says where the walk starts and stops: from the
+ * prefix to the first key past it (see `./range.ts`). A `?pattern=`'s
+ * literal start and a keyset cursor narrow the same range. The range is
+ * implied by the exact test where the table orders text by code point;
+ * where it does not (a UTF-16 database), the walk keeps only its lower
+ * end and the cursor stays a clause of its own (see `walk`).
+ *
+ * Binds, in order: the range's ends, EXACT_PREFIX_SQL the prefix twice,
+ * DIRECT_SQL once, PATTERN_SQL the prefix and then the `LIKE` body of the
+ * pattern. A `?pattern=` is still a `LIKE`, on the part below the prefix
+ * only.
  */
-function escapeSqlLike(value: string): string {
-  return value
-    .replace(/\\/g, "\\\\")
-    .replace(/%/g, "\\%")
-    .replace(/_/g, "\\_");
-}
+const EXACT_PREFIX_SQL = `substr(uri, 1, length(?)) = ?`;
+const DIRECT_SQL = `instr(substr(uri, length(?) + 1), '/') = 0`;
+const PATTERN_SQL = `substr(uri, length(?) + 1) LIKE ? ESCAPE '\\'`;
+
+/**
+ * One row, true when the database compares text by code point: U+00FF
+ * before U+0100 (false in UTF-16LE, which compares the low byte first)
+ * and U+FFFF before U+10000 (false in any UTF-16, where the second is a
+ * surrogate pair).
+ */
+const CODE_POINT_ORDER_SQL =
+  `SELECT (char(255) < char(256) AND char(65535) < char(65536)) AS n`;
 
 function rowToBytes(value: unknown): Uint8Array {
   if (value instanceof Uint8Array) return value;
@@ -121,6 +141,8 @@ function entityTableName(tablePrefix: string, entityName: string): string {
 export class SqliteStore implements EntityStore<SqliteEntityMeta> {
   private readonly tablePrefix: string;
   private readonly executor: SqliteExecutor;
+  /** Asked once, on the first listing; see `ordersByCodePoint`. */
+  private codePointOrder: boolean | undefined;
 
   constructor(tablePrefix: string, executor: SqliteExecutor) {
     if (!tablePrefix) throw new Error("tablePrefix is required");
@@ -401,38 +423,14 @@ CREATE INDEX IF NOT EXISTS "idx_${meta.tableName}_uri" ON "${meta.tableName}" (u
     const order = sortByCol
       ? ` ORDER BY ${sortByCol} ${params.sortOrder === "desc" ? "DESC" : "ASC"}`
       : "";
-    // Base prefix predicate. Under `fn=ls` (deep=false) the
-    // shallow-direct-leaves safety predicate `AND uri NOT LIKE
-    // prefix||'%/%'` is layered on top so the listing stops at depth-1.
-    // Under `fn=find` (deep=true) that predicate is dropped — find's
-    // entire purpose is to cross `/` and walk the subtree.
-    //
-    // LIKE-injection safety: SQLite parameterisation prevents SQL
-    // injection but the `%`/`_` characters carried in the bind VALUE
-    // are still treated as wildcards by LIKE. Room and segment names
-    // routinely include `%` (URL-encoded bytes) or `_` (snake_case),
-    // so we ESCAPE the prefix bind with `\` and pair every LIKE clause
-    // with `ESCAPE '\'`. Without the escape, a prefix
-    // `store://r/100%/` would match `store://r/100x/...` too. The
-    // pattern body is also escaped (by `globToSqlLike`) and uses the
-    // same `ESCAPE '\'`.
-    const prefixLike = escapeSqlLike(parsed.uri);
+    // The prefix predicates, then the direct-children predicate under
+    // `fn=ls` (deep=false). `fn=find` (deep=true) drops the second: its
+    // whole purpose is to cross `/` and walk the subtree. See
+    // EXACT_PREFIX_SQL for why neither is a LIKE.
+    const walk = this.walk(parsed, deep);
     let sql =
-      `SELECT ${selectClause} FROM "${meta.tableName}" WHERE uri LIKE ? || '%' ESCAPE '\\'`;
-    const args: unknown[] = [prefixLike];
-    if (!deep) {
-      sql += ` AND uri NOT LIKE ? || '%/%' ESCAPE '\\'`;
-      args.push(prefixLike);
-    }
-    if (params.pattern !== undefined) {
-      args.push(prefixLike, globToSqlLike(params.pattern));
-      sql += ` AND uri LIKE ? || ? ESCAPE '\\'`;
-    }
-    if (params.cursor !== undefined) {
-      args.push(params.cursor);
-      const op = params.sortOrder === "desc" ? "<" : ">";
-      sql += ` AND uri ${op} ?`;
-    }
+      `SELECT ${selectClause} FROM "${meta.tableName}" WHERE ${walk.sql}`;
+    const args = walk.args;
     sql += order;
     if (params.limit !== undefined) {
       const page = params.page ?? 1;
@@ -455,23 +453,82 @@ CREATE INDEX IF NOT EXISTS "idx_${meta.tableName}_uri" ON "${meta.tableName}" (u
     ]);
   }
 
+  /**
+   * True when this database compares text by code point, which is what
+   * lets a range on the URI column stand for a prefix. Asked once. A
+   * database that will not answer is treated as one that does not.
+   */
+  private ordersByCodePoint(): boolean {
+    if (this.codePointOrder === undefined) {
+      try {
+        const res = this.executor.query(CODE_POINT_ORDER_SQL, []);
+        const row = res.rows?.[0] as { n?: unknown } | undefined;
+        this.codePointOrder = Number(row?.n) === 1;
+      } catch {
+        this.codePointOrder = false;
+      }
+    }
+    return this.codePointOrder;
+  }
+
+  /**
+   * The WHERE clause of a listing or a count, and its binds: where the
+   * walk starts and stops on the primary key, the exact prefix test,
+   * direct children only unless `deep`, and the pattern if there is one.
+   */
+  private walk(
+    parsed: ParsedUrl,
+    deep: boolean,
+  ): { sql: string; args: unknown[] } {
+    const prefix = parsed.uri;
+    const { params } = parsed;
+    const desc = params.sortOrder === "desc";
+    const body = params.pattern === undefined
+      ? undefined
+      : globToSqlLike(params.pattern);
+    const parts: string[] = [];
+    const args: unknown[] = [];
+    if (this.ordersByCodePoint()) {
+      const { lower, upper } = walkRange(prefix, {
+        lead: body === undefined ? "" : likeLead(body),
+        cursor: params.cursor,
+        desc,
+      });
+      parts.push(`uri ${lower.inclusive ? ">=" : ">"} ?`);
+      args.push(lower.value);
+      if (upper !== null) {
+        parts.push(`uri < ?`);
+        args.push(upper.value);
+      }
+    } else {
+      // Only this much is true in every text encoding: a prefix sorts
+      // before whatever it is a prefix of.
+      parts.push(`uri >= ?`);
+      args.push(prefix);
+      if (params.cursor !== undefined) {
+        parts.push(`uri ${desc ? "<" : ">"} ?`);
+        args.push(params.cursor);
+      }
+    }
+    parts.push(EXACT_PREFIX_SQL);
+    args.push(prefix, prefix);
+    if (!deep) {
+      parts.push(DIRECT_SQL);
+      args.push(prefix);
+    }
+    if (body !== undefined) {
+      parts.push(PATTERN_SQL);
+      args.push(prefix, body);
+    }
+    return { sql: parts.join(" AND "), args };
+  }
+
   private _count(meta: SqliteEntityMeta, parsed: ParsedUrl): number {
-    // Same LIKE-injection treatment as `_ls`: escape the prefix bind
-    // and pair every LIKE with `ESCAPE '\'` so literal `%`/`_` in
-    // room/segment names stay inert.
-    const prefixLike = escapeSqlLike(parsed.uri);
-    let sql =
-      `SELECT COUNT(*) AS n FROM "${meta.tableName}" WHERE uri LIKE ? || '%' ESCAPE '\\' AND uri NOT LIKE ? || '%/%' ESCAPE '\\'`;
-    const args: unknown[] = [prefixLike, prefixLike];
-    if (parsed.params.pattern !== undefined) {
-      args.push(prefixLike, globToSqlLike(parsed.params.pattern));
-      sql += ` AND uri LIKE ? || ? ESCAPE '\\'`;
-    }
-    if (parsed.params.cursor !== undefined) {
-      args.push(parsed.params.cursor);
-      const op = parsed.params.sortOrder === "desc" ? "<" : ">";
-      sql += ` AND uri ${op} ?`;
-    }
+    // Same predicates as `_ls`, over direct children.
+    const walk = this.walk(parsed, false);
+    const sql =
+      `SELECT COUNT(*) AS n FROM "${meta.tableName}" WHERE ${walk.sql}`;
+    const args = walk.args;
     // Same contract as `_ls`: an executor error raises, it never
     // becomes a count of 0.
     const res = this.executor.query(sql, args);

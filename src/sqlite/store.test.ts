@@ -649,7 +649,7 @@ Deno.test("SqliteStore - atomicBatch: write rolls back on per-entry failure", as
 // ── fn=find push-down — sqlite-specific ───────────────────────────
 
 Deno.test(
-  "SqliteStore — fn=ls KEEPS the NOT LIKE %/% shallow safety predicate (regression)",
+  "SqliteStore — fn=ls KEEPS the direct-children predicate (regression)",
   async () => {
     // The v2 fn=find work relaxes the shallow safety clause ONLY for
     // fn=find. fn=ls must continue to return depth-1 leaves under the
@@ -796,3 +796,104 @@ Deno.test(
     }
   },
 );
+
+// ── Prefix matching is exact ──────────────────────────────────────
+//
+// SQLite's LIKE folds ASCII case and caps the pattern length (about 50
+// bytes on Cloudflare Durable Object SQLite). A listing prefix is an
+// address, so it is compared exactly and is never sent as a LIKE
+// pattern.
+
+Deno.test("SqliteStore — a listing prefix is case-sensitive (ls, find, count)", async () => {
+  const { store, cleanup } = freshStore();
+  try {
+    const meta = store.entitySupport(userSchema);
+    await store.provisionEntity(meta);
+    await store.write(meta, [
+      { uri: "x://u/Alice/1", record: { name: "upper" } },
+      { uri: "x://u/alice/1", record: { name: "lower" } },
+      { uri: "x://u/alice/deep/2", record: { name: "lower-deep" } },
+    ]);
+    const [[, ls]] = await store.read<string[]>(meta, [
+      "x://u/Alice/?fn=ls&format=uris",
+    ]);
+    assertEquals(ls, ["x://u/Alice/1"]);
+    const [[, find]] = await store.read<string[]>(meta, [
+      "x://u/Alice/?fn=find&format=uris",
+    ]);
+    assertEquals(find, ["x://u/Alice/1"]);
+    const [[, n]] = await store.read<number>(meta, ["x://u/Alice/?fn=count"]);
+    assertEquals(n, 1);
+    const [[, lower]] = await store.read<string[]>(meta, [
+      "x://u/alice/?fn=find&format=uris",
+    ]);
+    assertEquals([...lower].sort(), ["x://u/alice/1", "x://u/alice/deep/2"]);
+  } finally {
+    cleanup();
+  }
+});
+
+Deno.test("SqliteStore — a plain listing sends no LIKE, however long the prefix", async () => {
+  const { executor, db } = createSqliteExecutor();
+  const seen: string[] = [];
+  const recording: SqliteExecutor = {
+    ...executor,
+    query(sql: string, args?: unknown[]) {
+      seen.push(sql);
+      return executor.query(sql, args);
+    },
+  };
+  const store = new SqliteStore(TABLE_PREFIX, recording);
+  try {
+    const meta = store.entitySupport(userSchema);
+    await store.provisionEntity(meta);
+    const prefix = `x://u/${"segment-".repeat(12)}/100%_done/`;
+    await store.write(meta, [
+      { uri: `${prefix}a`, record: { name: "a" } },
+      { uri: `${prefix}b/c`, record: { name: "c" } },
+      { uri: `${prefix.replace("100%_done", "100xydone")}z`, record: {} },
+    ]);
+    seen.length = 0;
+    const [[, ls]] = await store.read<string[]>(meta, [
+      `${prefix}?fn=ls&format=uris`,
+    ]);
+    const [[, find]] = await store.read<string[]>(meta, [
+      `${prefix}?fn=find&format=uris`,
+    ]);
+    const [[, n]] = await store.read<number>(meta, [`${prefix}?fn=count`]);
+    assertEquals(ls, [`${prefix}a`]);
+    assertEquals([...find].sort(), [`${prefix}a`, `${prefix}b/c`]);
+    assertEquals(n, 1);
+    const listings = seen.filter((sql) => /^\s*SELECT/i.test(sql));
+    assert(listings.length >= 3);
+    for (const sql of listings) {
+      assert(!/\bLIKE\b/i.test(sql), `a listing used LIKE: ${sql}`);
+    }
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("SqliteStore — a pattern is matched below the prefix, and only the pattern is a LIKE", async () => {
+  const { store, cleanup } = freshStore();
+  try {
+    const meta = store.entitySupport(userSchema);
+    await store.provisionEntity(meta);
+    const prefix = `x://u/${"segment-".repeat(12)}/`;
+    await store.write(meta, [
+      { uri: `${prefix}note-1`, record: { name: "1" } },
+      { uri: `${prefix}note-2`, record: { name: "2" } },
+      { uri: `${prefix}other`, record: { name: "o" } },
+    ]);
+    const [[, hit]] = await store.read<string[]>(meta, [
+      `${prefix}?fn=ls&format=uris&pattern=note-*`,
+    ]);
+    assertEquals([...hit].sort(), [`${prefix}note-1`, `${prefix}note-2`]);
+    const [[, n]] = await store.read<number>(meta, [
+      `${prefix}?fn=count&pattern=note-*`,
+    ]);
+    assertEquals(n, 2);
+  } finally {
+    cleanup();
+  }
+});

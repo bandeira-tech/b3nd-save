@@ -30,3 +30,5 @@ export function storageFailure(
     errorDetail: Errors.storageError(message, uri),
   };
 }
+
+export { LocatorError } from "./locator-error.ts";

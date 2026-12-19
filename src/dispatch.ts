@@ -47,6 +47,7 @@ import { compareSortable, projectRecord } from "./read.ts";
 import { compileSaveGlob, matchesGlob } from "./glob.ts";
 import type { ParsedUrl, ReadParams } from "./url.ts";
 import { parseUrl } from "./url.ts";
+import { LocatorError } from "./locator-error.ts";
 
 export interface ReadHandlers {
   /** Point read. Return `undefined` for a miss. */
@@ -263,7 +264,7 @@ export async function dispatchRead<T = unknown>(
     if (
       parsed.params.cursor !== undefined && parsed.params.page !== undefined
     ) {
-      throw new Error(
+      throw new LocatorError(
         `${storeName}: cursor and page cannot be combined — pick one pagination mode`,
       );
     }
@@ -300,7 +301,7 @@ export async function dispatchRead<T = unknown>(
         // matches the unknown-fn throw below so existing callers can
         // detect it the same way.
         if (isFind && !handlers.find) {
-          throw new Error(`${storeName}: unsupported fn 'find'`);
+          throw new LocatorError(`${storeName}: unsupported fn 'find'`);
         }
         const format = parsed.params.format ?? "full";
         // For find, `handlers.find` is guaranteed present by the guard
@@ -468,7 +469,7 @@ export async function dispatchRead<T = unknown>(
         }
         if (isDeepCount && !handlers.pushDownCount) {
           if (!handlers.find) {
-            throw new Error(`${storeName}: unsupported fn 'count'`);
+            throw new LocatorError(`${storeName}: unsupported fn 'count'`);
           }
           // In-process deep count via the find walk. We post-filter
           // against the user's glob (same rule the find path applies
@@ -543,7 +544,7 @@ export async function dispatchRead<T = unknown>(
           payload = await handlers.ext(parsed);
           break;
         }
-        throw new Error(`${storeName}: unsupported fn '${parsed.fn}'`);
+        throw new LocatorError(`${storeName}: unsupported fn '${parsed.fn}'`);
     }
     out.push([url, payload as T]);
   }

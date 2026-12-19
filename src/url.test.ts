@@ -12,6 +12,7 @@ import {
   splitLocatorGlob,
   uriOf,
 } from "./url.ts";
+import { LocatorError } from "./locator-error.ts";
 
 // ── parseUrl: fn dispatch ──────────────────────────────────────────
 
@@ -414,4 +415,17 @@ Deno.test("parseUrl - deprecation log fires once per process", () => {
   assertEquals(warned.length, 1, `expected 1 warning, got ${warned.length}`);
   assertEquals(warned[0].includes("?pattern="), true);
   assertEquals(warned[0].includes("deprecated"), true);
+});
+
+Deno.test("parseUrl - a rejected locator raises a coded LocatorError", () => {
+  for (const bad of ["store://a/*", "store://a?nope=1", "store://a/**?fn=ls"]) {
+    try {
+      parseUrl(bad);
+      throw new Error(`expected ${bad} to be rejected`);
+    } catch (e) {
+      if (!(e instanceof LocatorError)) throw e;
+      assertEquals(e.code, "INVALID_URI");
+      assertEquals(e instanceof Error, true);
+    }
+  }
 });

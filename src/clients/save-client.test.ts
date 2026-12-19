@@ -118,6 +118,20 @@ Deno.test("SaveClient - bytes: observe emits on receive and delete", async () =>
   assert(events.length >= 1);
 });
 
+Deno.test("SaveClient - bytes: fn=count answers a number through mapToBytes", async () => {
+  const client = await bytesClient();
+  await client.receive([
+    ["store://count/a", enc("1")],
+    ["store://count/b", enc("2")],
+    ["store://count/deep/c", enc("3")],
+  ]);
+  const [[uri, direct]] = await client.read<number>(["store://count?fn=count"]);
+  assertEquals(uri, "store://count?fn=count");
+  assertEquals(direct, 2);
+  const [[, empty]] = await client.read<number>(["store://nothing?fn=count"]);
+  assertEquals(empty, 0);
+});
+
 Deno.test("SaveClient - status delegates to the store", async () => {
   const status = await (await bytesClient()).status();
   assertEquals(status.status, "healthy");

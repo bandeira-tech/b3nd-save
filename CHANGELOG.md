@@ -1,5 +1,60 @@
 # Changelog
 
+## Unreleased
+
+### Added — `LocatorError`, a coded error for locators the grammar rejects
+
+`parseUrl` threw a plain `Error` for an unknown read parameter, a wildcard
+without `?fn=`, or a value out of range. Over HTTP that reached the caller as a
+`500`, although the caller caused it. The seven throw sites now raise
+`LocatorError` (exported from `./errors`), as do the dispatcher's refusals of an
+unsupported function, an unsupported format and a cursor combined with a page.
+It carries `code: "INVALID_URI"`, the string value of b3nd-core's
+`ErrorCode.INVALID_URI`. A transport can read the code and answer `400` without
+importing this package; b3nd-move does from its next release. Messages are
+unchanged, and `LocatorError` is still an `Error`.
+
+### Fixed — `SqliteStore` compares a listing prefix exactly, not as a `LIKE` pattern
+
+`ls`, `find` and `count` matched their prefix with `uri LIKE ? || '%'`. Two
+things followed. `LIKE` folds ASCII case in SQLite, so a listing under
+`…/Alice/` also returned what was under `…/alice/`. And `LIKE` caps the length
+of its pattern: on Cloudflare Durable Object SQLite the cap is about 50 bytes,
+so every listing with a longer prefix was refused ("LIKE or GLOB pattern too
+complex"). The prefix is now compared with `substr(uri, 1, length(?)) = ?`, and
+the direct-children test with `instr`. A `?pattern=` is still a `LIKE`, applied
+to the part below the prefix only. Results for prefixes that differ from stored
+URIs only by case change: they no longer match. The Postgres store is unchanged;
+its `LIKE` is case-sensitive and has no such cap.
+
+### Changed — a `SqliteStore` listing walks only its own part of the table
+
+The exact prefix test cannot use an index, so a listing read from the prefix to
+the end of the table. A range on the primary key now stands beside the test:
+`uri >= <prefix> AND uri < <the prefix with its last code point incremented>`,
+which is where the rows under a prefix start and stop. Two things narrow the
+same range. The literal text a `?pattern=` begins with extends the prefix, up to
+its first wildcard or ASCII letter (`LIKE` folds ASCII case; a range does not).
+A keyset cursor replaces an end of the range instead of being a second
+comparison on the same column, so each page seeks to the cursor and does not
+re-read the rows before it. Answers are unchanged; a comparison against the
+unbounded walk over 1,500 random listings is in `bounded-walk.test.ts`.
+
+The range is only right where the database orders text by code point. SQLite
+does in a UTF-8 database and does not in a UTF-16 one, where the upper bound
+drops rows. The store asks once, with one `SELECT` that compares two pairs of
+characters, and keeps the walk bounded from below only when the answer is no or
+the question is refused. `./sqlite/range.ts` holds the arithmetic as pure
+functions.
+
+### Fixed — `fn=count` answers a number through `mapToBytes`
+
+`SaveClient.read` handed every non-listing result to `mapper.fromStore` as a
+record. A count is a number, so `mapToBytes` read `(n).payload` and answered a
+miss: every bytes node advertised `count` in `status().fns` and returned nothing
+for it, in process and over every transport. The read path now translates the
+URI and passes a numeric payload through. `passThroughRecord` was unaffected.
+
 ## 0.14.0 — SQLite `ls`/`find`/`count` raise on executor errors instead of answering empty
 
 ### Behavior change — `SqliteStore._ls` / `_count` no longer swallow executor failures
