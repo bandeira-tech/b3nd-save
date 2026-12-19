@@ -25,7 +25,7 @@
  * `fn=ls` / `fn=count` push down to SQL: the prefix and the
  * direct-children test are both in the WHERE clause against the
  * entity's table, as exact comparisons and not as `LIKE` patterns (see
- * `PREFIX_SQL`).
+ * `EXACT_PREFIX_SQL`).
  *
  * `fn=find` (v2 spec §3.5; foundation PR #82) reuses the same `_ls`
  * SQL composition with a single branch: the direct-children test is
@@ -63,6 +63,7 @@ import { IDENTIFIER_PATTERN, isValidIdentifier } from "../identifiers.ts";
 import type { StoreCapabilities, StoreWriteResult } from "../types.ts";
 import { type ColumnPlan, planColumns } from "./columns.ts";
 import type { SqliteExecutor } from "./mod.ts";
+import { likeLead, walkRange } from "./range.ts";
 
 const STORE_NAME = "SqliteStore";
 
@@ -95,21 +96,31 @@ export interface SqliteEntityMeta extends EntityMeta {
  *   - `%` and `_` in a prefix need no escaping when nothing treats them
  *     as wildcards.
  *
- * `uri >= ?` is implied by the `substr` test under the column's binary
- * collation. It is there so the walk can start at the prefix on the
- * primary key instead of at the first row.
- * There is no upper bound yet, so the walk runs on to the end of the
- * table, as the `LIKE` did from the start of it. Bounding it above (the
- * prefix with its last code point incremented) is the next step for
- * large tables and for substrates that bill rows read.
+ * The exact test cannot use an index, so a range on the primary key
+ * stands beside it and says where the walk starts and stops: from the
+ * prefix to the first key past it (see `./range.ts`). A `?pattern=`'s
+ * literal start and a keyset cursor narrow the same range. The range is
+ * implied by the exact test where the table orders text by code point;
+ * where it does not (a UTF-16 database), the walk keeps only its lower
+ * end and the cursor stays a clause of its own (see `walk`).
  *
- * Binds, in order: PREFIX_SQL takes the prefix three times, DIRECT_SQL
- * once, PATTERN_SQL the prefix and then the `LIKE` body of the pattern.
- * A `?pattern=` is still a `LIKE`, on the part below the prefix only.
+ * Binds, in order: the range's ends, EXACT_PREFIX_SQL the prefix twice,
+ * DIRECT_SQL once, PATTERN_SQL the prefix and then the `LIKE` body of the
+ * pattern. A `?pattern=` is still a `LIKE`, on the part below the prefix
+ * only.
  */
-const PREFIX_SQL = `uri >= ? AND substr(uri, 1, length(?)) = ?`;
+const EXACT_PREFIX_SQL = `substr(uri, 1, length(?)) = ?`;
 const DIRECT_SQL = `instr(substr(uri, length(?) + 1), '/') = 0`;
 const PATTERN_SQL = `substr(uri, length(?) + 1) LIKE ? ESCAPE '\\'`;
+
+/**
+ * One row, true when the database compares text by code point: U+00FF
+ * before U+0100 (false in UTF-16LE, which compares the low byte first)
+ * and U+FFFF before U+10000 (false in any UTF-16, where the second is a
+ * surrogate pair).
+ */
+const CODE_POINT_ORDER_SQL =
+  `SELECT (char(255) < char(256) AND char(65535) < char(65536)) AS n`;
 
 function rowToBytes(value: unknown): Uint8Array {
   if (value instanceof Uint8Array) return value;
@@ -130,6 +141,8 @@ function entityTableName(tablePrefix: string, entityName: string): string {
 export class SqliteStore implements EntityStore<SqliteEntityMeta> {
   private readonly tablePrefix: string;
   private readonly executor: SqliteExecutor;
+  /** Asked once, on the first listing; see `ordersByCodePoint`. */
+  private codePointOrder: boolean | undefined;
 
   constructor(tablePrefix: string, executor: SqliteExecutor) {
     if (!tablePrefix) throw new Error("tablePrefix is required");
@@ -410,27 +423,14 @@ CREATE INDEX IF NOT EXISTS "idx_${meta.tableName}_uri" ON "${meta.tableName}" (u
     const order = sortByCol
       ? ` ORDER BY ${sortByCol} ${params.sortOrder === "desc" ? "DESC" : "ASC"}`
       : "";
-    // Base prefix predicate, then the direct-children predicate under
+    // The prefix predicates, then the direct-children predicate under
     // `fn=ls` (deep=false). `fn=find` (deep=true) drops the second: its
     // whole purpose is to cross `/` and walk the subtree. See
-    // PREFIX_SQL for why neither is a LIKE.
-    const prefix = parsed.uri;
+    // EXACT_PREFIX_SQL for why neither is a LIKE.
+    const walk = this.walk(parsed, deep);
     let sql =
-      `SELECT ${selectClause} FROM "${meta.tableName}" WHERE ${PREFIX_SQL}`;
-    const args: unknown[] = [prefix, prefix, prefix];
-    if (!deep) {
-      sql += ` AND ${DIRECT_SQL}`;
-      args.push(prefix);
-    }
-    if (params.pattern !== undefined) {
-      sql += ` AND ${PATTERN_SQL}`;
-      args.push(prefix, globToSqlLike(params.pattern));
-    }
-    if (params.cursor !== undefined) {
-      args.push(params.cursor);
-      const op = params.sortOrder === "desc" ? "<" : ">";
-      sql += ` AND uri ${op} ?`;
-    }
+      `SELECT ${selectClause} FROM "${meta.tableName}" WHERE ${walk.sql}`;
+    const args = walk.args;
     sql += order;
     if (params.limit !== undefined) {
       const page = params.page ?? 1;
@@ -453,21 +453,82 @@ CREATE INDEX IF NOT EXISTS "idx_${meta.tableName}_uri" ON "${meta.tableName}" (u
     ]);
   }
 
-  private _count(meta: SqliteEntityMeta, parsed: ParsedUrl): number {
-    // Same exact prefix predicates as `_ls`.
+  /**
+   * True when this database compares text by code point, which is what
+   * lets a range on the URI column stand for a prefix. Asked once. A
+   * database that will not answer is treated as one that does not.
+   */
+  private ordersByCodePoint(): boolean {
+    if (this.codePointOrder === undefined) {
+      try {
+        const res = this.executor.query(CODE_POINT_ORDER_SQL, []);
+        const row = res.rows?.[0] as { n?: unknown } | undefined;
+        this.codePointOrder = Number(row?.n) === 1;
+      } catch {
+        this.codePointOrder = false;
+      }
+    }
+    return this.codePointOrder;
+  }
+
+  /**
+   * The WHERE clause of a listing or a count, and its binds: where the
+   * walk starts and stops on the primary key, the exact prefix test,
+   * direct children only unless `deep`, and the pattern if there is one.
+   */
+  private walk(
+    parsed: ParsedUrl,
+    deep: boolean,
+  ): { sql: string; args: unknown[] } {
     const prefix = parsed.uri;
-    let sql =
-      `SELECT COUNT(*) AS n FROM "${meta.tableName}" WHERE ${PREFIX_SQL} AND ${DIRECT_SQL}`;
-    const args: unknown[] = [prefix, prefix, prefix, prefix];
-    if (parsed.params.pattern !== undefined) {
-      sql += ` AND ${PATTERN_SQL}`;
-      args.push(prefix, globToSqlLike(parsed.params.pattern));
+    const { params } = parsed;
+    const desc = params.sortOrder === "desc";
+    const body = params.pattern === undefined
+      ? undefined
+      : globToSqlLike(params.pattern);
+    const parts: string[] = [];
+    const args: unknown[] = [];
+    if (this.ordersByCodePoint()) {
+      const { lower, upper } = walkRange(prefix, {
+        lead: body === undefined ? "" : likeLead(body),
+        cursor: params.cursor,
+        desc,
+      });
+      parts.push(`uri ${lower.inclusive ? ">=" : ">"} ?`);
+      args.push(lower.value);
+      if (upper !== null) {
+        parts.push(`uri < ?`);
+        args.push(upper.value);
+      }
+    } else {
+      // Only this much is true in every text encoding: a prefix sorts
+      // before whatever it is a prefix of.
+      parts.push(`uri >= ?`);
+      args.push(prefix);
+      if (params.cursor !== undefined) {
+        parts.push(`uri ${desc ? "<" : ">"} ?`);
+        args.push(params.cursor);
+      }
     }
-    if (parsed.params.cursor !== undefined) {
-      args.push(parsed.params.cursor);
-      const op = parsed.params.sortOrder === "desc" ? "<" : ">";
-      sql += ` AND uri ${op} ?`;
+    parts.push(EXACT_PREFIX_SQL);
+    args.push(prefix, prefix);
+    if (!deep) {
+      parts.push(DIRECT_SQL);
+      args.push(prefix);
     }
+    if (body !== undefined) {
+      parts.push(PATTERN_SQL);
+      args.push(prefix, body);
+    }
+    return { sql: parts.join(" AND "), args };
+  }
+
+  private _count(meta: SqliteEntityMeta, parsed: ParsedUrl): number {
+    // Same predicates as `_ls`, over direct children.
+    const walk = this.walk(parsed, false);
+    const sql =
+      `SELECT COUNT(*) AS n FROM "${meta.tableName}" WHERE ${walk.sql}`;
+    const args = walk.args;
     // Same contract as `_ls`: an executor error raises, it never
     // becomes a count of 0.
     const res = this.executor.query(sql, args);

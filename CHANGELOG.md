@@ -25,9 +25,27 @@ complex"). The prefix is now compared with `substr(uri, 1, length(?)) = ?`, and
 the direct-children test with `instr`. A `?pattern=` is still a `LIKE`, applied
 to the part below the prefix only. Results for prefixes that differ from stored
 URIs only by case change: they no longer match. The Postgres store is unchanged;
-its `LIKE` is case-sensitive and has no such cap. The walk is bounded from below
-only: it starts at the prefix and runs to the end of the table, where the `LIKE`
-scanned all of it. An upper bound is a follow-up.
+its `LIKE` is case-sensitive and has no such cap.
+
+### Changed — a `SqliteStore` listing walks only its own part of the table
+
+The exact prefix test cannot use an index, so a listing read from the prefix to
+the end of the table. A range on the primary key now stands beside the test:
+`uri >= <prefix> AND uri < <the prefix with its last code point incremented>`,
+which is where the rows under a prefix start and stop. Two things narrow the
+same range. The literal text a `?pattern=` begins with extends the prefix, up to
+its first wildcard or ASCII letter (`LIKE` folds ASCII case; a range does not).
+A keyset cursor replaces an end of the range instead of being a second
+comparison on the same column, so each page seeks to the cursor and does not
+re-read the rows before it. Answers are unchanged; a comparison against the
+unbounded walk over 1,500 random listings is in `bounded-walk.test.ts`.
+
+The range is only right where the database orders text by code point. SQLite
+does in a UTF-8 database and does not in a UTF-16 one, where the upper bound
+drops rows. The store asks once, with one `SELECT` that compares two pairs of
+characters, and keeps the walk bounded from below only when the answer is no
+or the question is refused. `./sqlite/range.ts` holds the arithmetic as pure
+functions.
 
 ### Fixed — `fn=count` answers a number through `mapToBytes`
 
