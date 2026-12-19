@@ -33,11 +33,13 @@ A listing asked for with `limit=` ends in a cursor slot,
 `[cursorUri, { next }]`. `SaveClient.read` did not expect it. With `format=uris`
 the page was no longer a list of strings, so it was handed to the mapper as one
 record, and `mapToBytes` answered a miss for the whole page. With records, the
-slot was mapped as a row and its `next` was lost. So paging did not work through
-a bytes node on any store. The slot is now set aside while the rows are mapped
-and put back after them, with its URI and its `next` passed through the mapper's
-URI mapping. Whether a slot is there is decided from the request (`limit=` was
-asked), not guessed from the answer, since a record may itself be `{ next }`.
+rows came back and the slot kept its URI, but the slot was mapped as a row and
+its `{ next }` came back undefined: the page could be followed by the slot's
+URI, with nothing to say whether it was the last. The slot is now set aside
+while the rows are mapped and put back after them, with its URI and its `next`
+passed through the mapper's URI mapping. Whether a slot is there is decided from
+the request (`limit=` was asked), not guessed from the answer, since a record
+may itself be `{ next }`.
 
 ### Changed — a `SqliteStore` listing walks only its own part of the table
 
