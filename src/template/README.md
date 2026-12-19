@@ -157,6 +157,58 @@ Things worth knowing:
 - **Redis cannot say "one segment".** Its range is exact for everything under a
   prefix and a pre-filter for the rest.
 
+## Answering by seeking
+
+`toSql` is one clause: a range under the literal prefix and a pattern for the
+rest. That reads every row under the prefix. When the first hole is near the
+root, the prefix is most of the store.
+
+`./seek.ts` answers the same plan another way. It asks the store one kind of
+question, "the next keys at or after here, below there", and steps through the
+tree with it: at a `{var}` it takes the first key, reads off the directory that
+key is in, goes in if the template continues there, then asks for the first key
+past the whole directory. It reads one key per directory stepped over and the
+keys under the last one. The answer is exact and comes out in ascending order,
+so `after` and `limit` page through it.
+
+```ts
+import { nodeKeys, seekAll, toSeekSql } from "./seek.ts";
+
+const p = plan("mutable://app/tenants/{tenant}/inbox/{message}");
+// Any b3nd node, through read and the listing grammar it already serves:
+await seekAll(p, nodeKeys(node), { limit: 50 });
+// A table of URIs, with the SQL written for the dialect:
+await seekAll(
+  p,
+  (range) => rows(`SELECT uri FROM t ${toSeekSql(range, "sqlite").tail}`),
+);
+```
+
+What a store supplies is one function, `OrderedKeys`. `toSeekSql` writes it for
+SQLite, Postgres and MySQL, `toSeekRedis` for `ZRANGEBYLEX`, `arrayKeys` for a
+sorted array, and `nodeKeys` asks any node through `read`, as a deep listing by
+URI from a cursor with a limit. Nothing is added to a store or to the four
+operations.
+
+Measured on a made-up tree of 12,480 keys (40 tenants, each with 300 unrelated
+keys and 3 agents holding 2 requests), on SQLite:
+
+| template                                                    | answers | one clause reads | seeking reads | statements |
+| ----------------------------------------------------------- | ------: | ---------------: | ------------: | ---------: |
+| `…/tenants/{tenant}/apps/inbox/agents/{agent}/requests/{r}` |     240 |           12,480 |           480 |        401 |
+| the same, ending `/receipt`                                 |     120 |           12,480 |           600 |        641 |
+| `…/tenants/t07/apps/inbox/agents/{agent}/requests/{r}`      |       6 |               12 |            12 |         10 |
+| `…/tenants/{tenant}/files/{file}/body`                      |  12,000 |           12,480 |        12,040 |     12,081 |
+
+Two things to read off it. Seeking wins when the template picks a little out of
+a lot, here 26 times fewer rows. And it does not win when the answer is most of
+what is under the prefix: the last row reads as many keys as the clause and
+takes twelve thousand statements to do it. Seeking costs a statement per
+directory, which is nothing in an embedded database and a round trip in a
+networked one. So this module offers both and does not choose: which is cheaper
+depends on how much of the prefix matches, and only the caller or the store's
+own statistics know that.
+
 ## What an independent review found
 
 A reviewer with no part in writing this was asked to break it, with Postgres and
@@ -248,6 +300,13 @@ TEMPLATE_MYSQL="mysql --host=127.0.0.1 --port=33069 --user=root" \
 All three passed on 2026-12-18 against Postgres 14.18, MySQL 8.4.8 and Redis
 8.2.2, each started for the purpose. The MySQL test drives the server's own
 command line client, so it needs no driver.
+
+The seek walk: 24 tests. It yields what the matcher accepts, in order, for about
+3,000 random templates over random trees, with random page sizes, cursors and
+limits; it is checked on real SQLite through `toSeekSql` and through a node's
+own `read`; and it refuses a source that answers out of order or outside the
+stretch it asked for. Not run: Postgres, MySQL and Redis with the seek clauses;
+their text is asserted, not executed.
 
 ## Open, for whoever decides
 
