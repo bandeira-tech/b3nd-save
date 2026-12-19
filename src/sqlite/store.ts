@@ -210,17 +210,19 @@ export class SqliteStore implements EntityStore<SqliteEntityMeta> {
     const colDdl = meta.columns
       .map((c) => `"${c.name}" ${c.sqlType}`)
       .join(",\n  ");
-    const sql = `CREATE TABLE IF NOT EXISTS "${meta.tableName}" (
+    // One index on the URI, the one SQLite keeps for the primary key.
+    // It serves point reads and range walks alike. Earlier versions
+    // also created `idx_<table>_uri` on the same column: a second index
+    // every new URI had to be written to, and nothing read from that
+    // the first could not serve. A table that already has it keeps it;
+    // dropping it there is the operator's call.
+    this.executor.query(
+      `CREATE TABLE IF NOT EXISTS "${meta.tableName}" (
   uri TEXT PRIMARY KEY${meta.columns.length > 0 ? ",\n  " + colDdl : ""},
   created_at TEXT DEFAULT (datetime('now')),
   updated_at TEXT DEFAULT (datetime('now'))
-);
-CREATE INDEX IF NOT EXISTS "idx_${meta.tableName}_uri" ON "${meta.tableName}" (uri);`;
-    // SQLite drivers vary on whether `query` accepts multi-statement
-    // SQL; split and run each.
-    for (const stmt of sql.split(";").map((s) => s.trim()).filter(Boolean)) {
-      this.executor.query(stmt);
-    }
+)`,
+    );
     const status = await this.entityStatus(meta);
     if (status !== "live") {
       throw new Error(

@@ -27,6 +27,21 @@ to the part below the prefix only. Results for prefixes that differ from stored
 URIs only by case change: they no longer match. The Postgres store is unchanged;
 its `LIKE` is case-sensitive and has no such cap.
 
+### Changed — `SqliteStore` provisions one index on the URI, not two
+
+A table is created with `uri TEXT PRIMARY KEY`, which SQLite backs with a unique
+index of its own. Provisioning also ran `CREATE INDEX idx_<table>_uri` on the
+same column. Every new URI was written to both, and nothing read from the second
+that the first could not serve. Measured on Durable Object SQLite in local
+workerd, with the counters the bill is taken from: an insert of a new URI wrote
+3 rows with the second index and 2 without it; 5,000 new rows wrote 15,000 and
+10,000. Overwrites and deletes wrote 1 either way, and point reads, range reads
+and a paged walk read the same number of rows either way. New tables are now
+created without the second index. A table that already has it keeps it and keeps
+working; `DROP INDEX "idx_<table>_uri"` gives the same saving there and is the
+operator's to run. The Postgres store creates the same pair and is left as it is
+here; that one was not measured.
+
 ### Fixed — a paged listing keeps its rows and its cursor through `SaveClient`
 
 A listing asked for with `limit=` ends in a cursor slot,
