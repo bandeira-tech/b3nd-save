@@ -202,6 +202,8 @@ await memory.provisionEntity(memory.entitySupport(BYTES_ENTITY));
 const store = new SaveClient(mapToBytes, BYTES_ENTITY, memory);
 const search = neo4jSearch({
   executor,
+  space: "measure",
+  covers: () => true,
   textOf: jsonText,
   timeOf,
   store,

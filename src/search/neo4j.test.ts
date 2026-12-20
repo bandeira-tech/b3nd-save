@@ -23,8 +23,10 @@ import { MemoryStore } from "../memory/mod.ts";
 import { neo4jHttp } from "../../tests/helpers/neo4j-http.ts";
 import { searchConformance, type SearchSubject } from "./conformance.ts";
 import { compareUris } from "./locator.ts";
+import { backfillReach, coversReach } from "./reach.ts";
 import {
   backfillNeo4j,
+  dropNeo4jSpace,
   foldersOf,
   type Neo4jExecutor,
   neo4jSearch,
@@ -45,7 +47,12 @@ const asBytes = (outputs: Output[]): Output[] =>
   ]);
 
 /** The knobs every node here is made with: the page the measures ran. */
-const KNOBS = { page: 256, deadlineMs: 30_000 };
+const KNOBS = {
+  page: 256,
+  deadlineMs: 30_000,
+  space: "t",
+  covers: () => true,
+};
 
 /** An executor that records what it is asked and answers nothing. */
 function recording() {
@@ -124,6 +131,8 @@ Deno.test("neo4j - receive sends folded words, the last write of a URI, and dele
   const node = neo4jSearch({
     ...KNOBS,
     executor,
+    space: "t",
+    covers: () => true,
     textOf: (uri, payload) =>
       uri.endsWith("sealed") ? null : (payload as { t: string }).t,
   });
@@ -159,6 +168,8 @@ Deno.test("neo4j - a write the graph refuses is answered as not accepted", async
   const node = neo4jSearch({
     ...KNOBS,
     executor: { run: () => Promise.reject(new Error("down")) },
+    space: "t",
+    covers: () => true,
     textOf: jsonText,
   });
   const results = await node.receive([["mutable://a/1", { t: "x" }]]);
@@ -223,12 +234,44 @@ Deno.test("neo4j - a batch of searches is one statement per round, answers in in
   assertThrows(() => neo4jSearch({} as Neo4jSearchOptions));
 });
 
+Deno.test("neo4j - a write the index does not cover sends nothing; space and covers are required", async () => {
+  const { calls, executor } = recording();
+  const node = neo4jSearch({
+    ...KNOBS,
+    executor,
+    space: "app.notes@1",
+    covers: (uri) => uri.startsWith("mutable://a/n/"),
+    textOf: jsonText,
+  });
+  const results = await node.receive([
+    ["mutable://a/links/1", { t: "x" }],
+    ["mutable://a/links/2", null],
+  ]);
+  assertEquals(results.every((r) => r.accepted), true);
+  assertEquals(calls.length, 0);
+  await node.receive([["mutable://a/n/1", { t: "x" }]]);
+  assertEquals(calls.length, 1);
+  assertEquals(calls[0].params!.space, "app.notes@1");
+  const [row] = calls[0].params!.rows as { dir: string }[];
+  assertEquals(row.dir, "mutable://a/n/");
+  for (
+    const missing of [
+      { ...KNOBS, executor, textOf: jsonText, space: undefined },
+      { ...KNOBS, executor, textOf: jsonText, space: "" },
+      { ...KNOBS, executor, textOf: jsonText, covers: undefined },
+    ]
+  ) {
+    assertThrows(() => neo4jSearch(missing as unknown as Neo4jSearchOptions));
+  }
+});
+
 Deno.test("neo4j - page and deadlineMs are required, with no default", () => {
   const { executor } = recording();
-  const base = { executor, textOf: jsonText };
+  const base = { executor, space: "t", covers: () => true, textOf: jsonText };
   const refused = (options: Record<string, unknown>, says: string) =>
     assertThrows(
-      () => neo4jSearch({ ...base, ...options } as Neo4jSearchOptions),
+      () =>
+        neo4jSearch({ ...base, ...options } as unknown as Neo4jSearchOptions),
       Error,
       says,
     );
@@ -368,6 +411,8 @@ Deno.test("neo4j - a paused graph refuses each search in its slot within the dea
   const { executor, signals } = pausedGraph();
   const node = neo4jSearch({
     executor,
+    space: "t",
+    covers: () => true,
     textOf: jsonText,
     page: 256,
     deadlineMs: 100,
@@ -413,6 +458,8 @@ Deno.test("neo4j - an executor that ignores the signal is not waited for, and no
   };
   const node = neo4jSearch({
     executor,
+    space: "t",
+    covers: () => true,
     textOf: jsonText,
     page: 2,
     deadlineMs: 50,
@@ -449,9 +496,49 @@ const BATCH = [
   "mutable://app/a/{id}?search=x",
 ];
 
+Deno.test("neo4j - a round's shared statement that fails is asked again per search, and refuses only the search whose own statement fails", async () => {
+  const graph = scriptedGraph([
+    "mutable://app/a/1",
+    "mutable://app/b/1",
+    "mutable://app/c/1",
+  ]);
+  const asked: number[] = [];
+  const executor: Neo4jExecutor = {
+    run(cypher, params, options) {
+      const asks = params!.asks as { from: string }[];
+      asked.push(asks.length);
+      // The statement for several searches fails, as does any for b.
+      if (
+        asks.length > 1 ||
+        asks.some((a) => a.from.startsWith("mutable://app/b/"))
+      ) {
+        return Promise.reject(
+          new Error("Neo.TransientError.General.OutOfMemory"),
+        );
+      }
+      return graph.executor.run(cypher, params, options);
+    },
+  };
+  const node = neo4jSearch({ ...KNOBS, executor, textOf: jsonText });
+  const answers = await node.read([
+    "mutable://app/a/{id}?search=x",
+    "mutable://app/b/{id}?search=x",
+    "mutable://app/c/{id}?search=x&limit=1",
+  ]);
+  assertEquals(answers[0][1], ["mutable://app/a/1"]);
+  const refused = refusalIn(answers[1][1]);
+  assertEquals(refused.code, "engine");
+  assert(refused.message.includes("OutOfMemory"), refused.message);
+  assertEquals((answers[2][1] as unknown[])[0], "mutable://app/c/1");
+  // One shared statement, then one for each search alone.
+  assertEquals(asked, [3, 1, 1, 1]);
+});
+
 Deno.test("neo4j - one search stalls: the others in the read answer, and it alone is refused at the deadline", async () => {
   const node = neo4jSearch({
     executor: halfGraph(["mutable://app/a/1", "mutable://app/a/2"], "stall"),
+    space: "t",
+    covers: () => true,
     textOf: jsonText,
     page: 256,
     deadlineMs: 150,
@@ -478,6 +565,8 @@ Deno.test("neo4j - one search stalls: the others in the read answer, and it alon
 Deno.test("neo4j - one search's statement fails: it alone is refused, naming the engine's error", async () => {
   const node = neo4jSearch({
     executor: halfGraph(["mutable://app/a/1"], "fail"),
+    space: "t",
+    covers: () => true,
     textOf: jsonText,
     page: 256,
     deadlineMs: 5_000,
@@ -501,6 +590,8 @@ Deno.test("neo4j - a store that stalls for rows refuses the searches that want r
   const graph = scriptedGraph(["mutable://app/n/1"]);
   const node = neo4jSearch({
     executor: graph.executor,
+    space: "t",
+    covers: () => true,
     textOf: jsonText,
     store: { read: () => new Promise(() => {}) },
     page: 256,
@@ -520,6 +611,8 @@ Deno.test("neo4j - a store that fails refuses the searches that want rows, with 
   const graph = scriptedGraph(["mutable://app/n/1"]);
   const node = neo4jSearch({
     executor: graph.executor,
+    space: "t",
+    covers: () => true,
     textOf: jsonText,
     store: { read: () => Promise.reject(new Error("disk full")) },
     page: 256,
@@ -574,7 +667,14 @@ async function memoryStore(): Promise<ProtocolInterfaceNode> {
  * store.
  */
 /** How often each way of answering was taken, and how often a walk gave way. */
-const ways = { none: 0, words: 0, walk: 0, fromWords: 0, ranked: 0 };
+const ways = {
+  none: 0,
+  words: 0,
+  rest: 0,
+  walk: 0,
+  afterWalk: 0,
+  ranked: 0,
+};
 
 async function subject(
   textOf: TextOf,
@@ -584,10 +684,10 @@ async function subject(
   const executor: Neo4jExecutor = {
     async run(cypher, params) {
       const rows = await http.run(cypher, params);
-      const asks = params?.asks as { i: number; words: boolean }[] | undefined;
+      const asks = params?.asks as { i: number; walked: number }[] | undefined;
       for (const row of asks ? rows : []) {
-        ways[row.mode as "none" | "words" | "walk" | "ranked"]++;
-        if (asks![Number(row.i)].words) ways.fromWords++;
+        ways[row.mode as "none" | "words" | "rest" | "walk" | "ranked"]++;
+        if (asks![Number(row.i)].walked > 0) ways.afterWalk++;
       }
       return rows;
     },
@@ -677,7 +777,7 @@ Deno.test({
     // search of the check starts some word, so none finds no edges.)
     console.log(`rounds by way: ${JSON.stringify(ways)}`);
     assert(ways.words > 0 && ways.walk > 0);
-    assert(ways.fromWords > 0);
+    assert(ways.afterWalk > 0);
   },
 });
 
@@ -831,5 +931,92 @@ Deno.test({
     const records4 = together[4][1] as unknown[];
     assert(records4.length > 1);
     assert((records4[0] as Output)[1] instanceof Uint8Array);
+  },
+});
+
+Deno.test({
+  name:
+    "neo4j - two spaces over the same records answer apart; filling or dropping one leaves the other alone",
+  ignore,
+  sanitizeResources: false,
+  async fn() {
+    const http = await connect();
+    const store = await memoryStore();
+    const decoder = new TextDecoder();
+    const field = (name: string): TextOf => (_uri, payload) =>
+      (JSON.parse(decoder.decode(payload as Uint8Array)) as Record<
+        string,
+        string
+      >)[name] ?? null;
+    const NOTES = "mutable://app/orgs/{org}/{space}/notes/{id}";
+    const titles = neo4jSearch({
+      ...KNOBS,
+      executor: http,
+      space: "app.titles@1",
+      covers: () => true,
+      textOf: field("title"),
+      store,
+    });
+    const bodies = neo4jSearch({
+      ...KNOBS,
+      executor: http,
+      space: "app.bodies@1",
+      covers: (uri) => /\/notes\/[^/]+$/.test(uri),
+      textOf: field("body"),
+      store,
+    });
+    const records: Output[] = [];
+    for (let i = 0; i < 30; i++) {
+      const app = i % 3 === 0 ? "notes" : "links";
+      records.push([`mutable://app/orgs/o${i % 2}/s/${app}/${i}`, {
+        title: "alpha",
+        body: "beta",
+      }]);
+    }
+    await store.receive(asBytes(records));
+    const docs = async (space: string) =>
+      Number(
+        (await http.run(
+          "MATCH (d:Doc) WHERE d.space = $space RETURN count(d) AS n",
+          { space },
+        ))[0].n,
+      );
+    // Titles over the whole prefix; bodies over the reach of its covers.
+    await backfillNeo4j(store, titles, { prefix: "mutable://app/" });
+    assertEquals(await docs("app.titles@1"), 30);
+    const listed: string[] = [];
+    let mark: string | null = null;
+    do {
+      const run: { mark: string | null } = await backfillReach(
+        coversReach([NOTES]),
+        { from: mark ?? undefined, budget: 4 },
+        (r, run) => {
+          listed.push(r.glob);
+          return backfillNeo4j(store, bodies, { ...r, ...run });
+        },
+      );
+      mark = run.mark;
+    } while (mark !== null);
+    assertEquals(listed.every((g) => g === "*/*/notes/**"), true);
+    assertEquals(await docs("app.bodies@1"), 10);
+    assertEquals(await docs("app.titles@1"), 30);
+
+    const ask = async (node: ProtocolInterfaceNode, q: string) =>
+      ((await node.read([`${NOTES}?search=${q}`]))[0][1] as string[]).length;
+    assertEquals(await ask(titles, "alpha"), 10);
+    assertEquals(await ask(titles, "beta"), 0);
+    assertEquals(await ask(bodies, "beta"), 10);
+    assertEquals(await ask(bodies, "alpha"), 0);
+
+    // Dropped, one space is gone and the other answers as before.
+    await dropNeo4jSpace(http, "app.bodies@1", 7);
+    assertEquals(await docs("app.bodies@1"), 0);
+    assertEquals(await ask(bodies, "beta"), 0);
+    assertEquals(await ask(titles, "alpha"), 10);
+    const words = await http.run(
+      "MATCH (w:Word) WHERE w.space = $space RETURN count(w) AS n",
+      { space: "app.bodies@1" },
+    );
+    assertEquals(Number(words[0].n), 0);
   },
 });

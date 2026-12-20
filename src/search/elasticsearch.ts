@@ -7,8 +7,8 @@
  *
  *     await provisionElasticsearchSearch(executor, "notes-search");
  *     const search = elasticsearchSearch({
- *       executor, index: "notes-search", textOf: jsonText, store,
- *       refresh: false, page: 256, deadlineMs: 2_000,
+ *       executor, index: "notes-search", textOf: jsonText, covers: () => true,
+ *       store, refresh: false, page: 256, deadlineMs: 2_000,
  *     });
  *     await search.receive(outputs); // beside store.receive(outputs)
  *     await search.read(["mutable://app/orgs/acme/{account}/notes/{id}?search=dent&limit=20"]);
@@ -212,6 +212,14 @@ export interface ElasticsearchSearchOptions {
   /** What a record says, as its protocol reads it. Required. */
   textOf: TextOf;
   /**
+   * The URIs this index holds. A write to any other URI is accepted and
+   * sends nothing to the engine (not even a delete: Elasticsearch keeps a
+   * tombstone for each), and a backfill takes none of them in. Required: a
+   * declaration's `covers`, or `() => true` for every URI the node is
+   * given.
+   */
+  covers: (uri: string) => boolean;
+  /**
    * Where rows come from: any node that reads URIs. Without it, a search
    * that asks for rows (`format=records`, or a glob listing's default) is
    * refused; searches for URIs are answered.
@@ -376,6 +384,11 @@ function settle(options: ElasticsearchSearchOptions, who: string) {
   if (typeof textOf !== "function") {
     throw new Error(`${who}: textOf is required`);
   }
+  if (typeof options.covers !== "function") {
+    throw new Error(
+      `${who}: covers is required, the URIs this index holds (() => true for all)`,
+    );
+  }
   if (options.refresh === undefined) {
     throw new Error(`${who}: refresh is required`);
   }
@@ -395,6 +408,7 @@ function settle(options: ElasticsearchSearchOptions, who: string) {
     executor,
     index: options.index,
     textOf,
+    covers: options.covers,
     store: options.store,
     page,
     deadlineMs,
@@ -410,10 +424,17 @@ function describe(error: unknown): string {
   return typeof error === "string" ? error : JSON.stringify(error);
 }
 
-/** Index or take out each record; one `_bulk` for all of them. */
+/**
+ * Index or take out each record; one `_bulk` for all of them. A URI the
+ * index does not cover sends nothing, unless it is in `held` (what a
+ * backfill saw the index hold), and then it is taken out. A covered record
+ * of no words is taken out whether or not it was seen held: with
+ * `refresh: false` a doc just written is not seen yet.
+ */
 async function write(
   s: Settled,
   outputs: Output[],
+  held?: Set<string>,
 ): Promise<ReceiveResult[]> {
   const results: ReceiveResult[] = new Array(outputs.length);
   const ops: ElasticsearchBulkOp[] = [];
@@ -431,10 +452,15 @@ async function write(
       };
       continue;
     }
+    const covered = s.covers(uri);
+    if (!covered && !(held?.has(uri) ?? false)) {
+      results[i] = { accepted: true };
+      continue;
+    }
     let said: string[];
     let time: number | null = null;
     try {
-      const text = payload === null || payload === undefined
+      const text = payload === null || payload === undefined || !covered
         ? null
         : s.textOf(uri, payload);
       said = text === null ? [] : words(text);
@@ -810,8 +836,16 @@ export function elasticsearchSearch(
 const BACKFILL_PAGE = 200;
 
 export interface ElasticsearchBackfillRun {
-  /** What to replay: a URI prefix the store lists as `{prefix}**`. */
+  /** What to replay: a URI prefix the store lists as `{prefix}{glob}`. */
   prefix: string;
+  /**
+   * Below `prefix`, the URIs to list: a glob of `src/url.ts`. Absent: `**`,
+   * every URI under it. The index is brought in step over each stretch
+   * listed, documents the listing leaves out taken out with the rest, so a
+   * glob must match every URI the index covers under `prefix`: the reach
+   * of its declaration (`coversReach`) does.
+   */
+  glob?: string;
   /** Go on after this URI: the mark a run before this one returned. */
   from?: string;
   /**
@@ -841,12 +875,15 @@ export interface ElasticsearchBackfillResult {
  *       }));
  *     } while (mark !== null);
  *
- * It lists `{prefix}**` from the store a page at a time, which must come in
- * code-point order of URI (as the memory and SQLite stores list), and
- * indexes each record as `receive` does. Beside each page it asks the index
- * which URIs it holds over the same stretch, and takes out those the store
- * did not list. A run stops after about `budget` records and returns the
- * last URI it did; a run given that mark goes on from there.
+ * It lists `{prefix}{glob}` from the store a page at a time, which must
+ * come in code-point order of URI (as the memory and SQLite stores list),
+ * and asks the index which URIs it holds over the same stretch. Then one
+ * `_bulk` writes each record the index covers, as `receive` does, and
+ * another takes out what the index holds that the store did not list. A
+ * record the index does not cover sends nothing, unless the index held it
+ * (it was indexed under other covers), and then it is taken out. A run stops
+ * after about `budget` records and returns the last URI it did; a run
+ * given that mark goes on from there.
  */
 export async function backfillElasticsearchSearch(
   store: ProtocolRead,
@@ -863,6 +900,10 @@ export async function backfillElasticsearchSearch(
     throw new Error(
       `${who}: ${prefix} holds a character a listing reads as a wildcard`,
     );
+  }
+  const glob = run.glob ?? "**";
+  if (typeof glob !== "string" || glob === "" || /[?#]/.test(glob)) {
+    throw new Error(`${who}: glob must be a glob below the prefix`);
   }
   const budget = run.budget ?? Infinity;
   if (budget !== Infinity && (!Number.isInteger(budget) || budget < 1)) {
@@ -886,7 +927,7 @@ export async function backfillElasticsearchSearch(
       limit: String(Math.min(BACKFILL_PAGE, budget - records)),
     });
     if (after !== null) params.set("cursor", after);
-    const listing = `${prefix}**?${params}`;
+    const listing = `${prefix}${glob}?${params}`;
     const [[, page]] = await store.read([listing]);
     if (!Array.isArray(page) || page.length === 0) {
       throw new Error(`${who}: ${listing} was not answered with a page`);
@@ -898,25 +939,16 @@ export async function backfillElasticsearchSearch(
     );
     const done = rows.length === 0 || slot?.[1]?.next === null;
 
-    const results = await write(s, rows);
-    const failed = results.findIndex((r) => !r.accepted);
-    if (failed >= 0) {
-      throw new Error(
-        `${who}: ${rows[failed][0]} was not indexed: ${results[failed].error}`,
-      );
-    }
-
-    // What the index holds over this page's stretch that the store did not
-    // list: from where the page starts to its last row, or to the end.
-    const listed = new Set(rows.map(([uri]) => uri));
+    // What the index holds over this page's stretch: from where the page
+    // starts to its last row, or to the end.
     const range: Record<string, string> = {};
     if (after !== null) range.gt = after;
     if (!done) range.lte = rows[rows.length - 1][0];
     const filter = Object.keys(range).length > 0
       ? [...scope, { range: { uri: range } }]
       : scope;
-    let held: string | undefined;
-    const stale: ElasticsearchBulkOp[] = [];
+    const held = new Map<string, string>();
+    let last: string | undefined;
     for (;;) {
       const body: Record<string, unknown> = {
         size: s.page,
@@ -925,15 +957,30 @@ export async function backfillElasticsearchSearch(
         track_total_hits: false,
         query: { bool: { filter } },
       };
-      if (held !== undefined) body.search_after = [held];
+      if (last !== undefined) body.search_after = [last];
       const [response] = await msearch(s, [body]);
       const hits = response.hits!.hits;
       for (const hit of hits) {
-        const uri = uriOf(hit);
-        held = uri;
-        if (!listed.has(uri)) stale.push({ delete: { id: hit._id } });
+        last = uriOf(hit);
+        held.set(last, hit._id);
       }
       if (hits.length < s.page) break;
+    }
+
+    const listed = new Set(rows.map(([uri]) => uri));
+    const results = await write(s, rows, new Set(held.keys()));
+    const failed = results.findIndex((r) => !r.accepted);
+    if (failed >= 0) {
+      throw new Error(
+        `${who}: ${rows[failed][0]} was not indexed: ${results[failed].error}`,
+      );
+    }
+    for (const [uri] of rows) {
+      if (held.has(uri) && !s.covers(uri)) removed++;
+    }
+    const stale: ElasticsearchBulkOp[] = [];
+    for (const [uri, id] of held) {
+      if (!listed.has(uri)) stale.push({ delete: { id } });
     }
     if (stale.length > 0) {
       const items = await s.executor.bulk(s.index, stale, {

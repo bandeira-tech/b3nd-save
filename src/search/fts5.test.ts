@@ -17,6 +17,7 @@ import {
   ftsSearchSchema,
   matchExpression,
   provisionFtsSearch,
+  scopeToken,
 } from "./fts5.ts";
 import { jsonText, SearchError, type TextOf, words } from "./text.ts";
 
@@ -638,7 +639,8 @@ Deno.test("fts5 - the engine is asked only about records under the search's own 
   const executor: SqliteExecutor = {
     query(sql, args) {
       const result = plain.query(sql, args);
-      if (sql.includes(" MATCH ")) {
+      // A candidate is a row with its URI (a word's lookup reads none).
+      if (sql.includes(" MATCH ") && sql.includes("d.uri")) {
         for (const row of result.rows) offered.push(row.uri as string);
       }
       return result;
@@ -857,6 +859,50 @@ Deno.test("fts5 - a search the node behind or the engine fails is refused in its
         ]),
       SearchError,
     );
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("fts5 - a batch's shared statement that fails is asked again per search, and refuses only the search whose own statement fails", async () => {
+  const { db, executor, inner, options } = await setup(jsonText);
+  try {
+    await ftsSearch(inner, options).receive([
+      ["mutable://app/a/1", { title: "Ana dentist" }],
+      ["mutable://app/b/1", { title: "Ana dentist" }],
+      ["mutable://app/c/1", { title: "Ana dentist" }],
+    ]);
+    const statements: string[] = [];
+    // Every statement of more than one search fails, and so does any
+    // statement that asks about the folder b.
+    const b = scopeToken("mutable://app/b/");
+    const engine: SqliteExecutor = {
+      ...executor,
+      query(sql, args) {
+        statements.push(sql);
+        if (
+          sql.includes("UNION ALL") ||
+          (args ?? []).some((a) => String(a).includes(b))
+        ) {
+          throw new Error("fts5: out of memory");
+        }
+        return executor.query(sql, args);
+      },
+    };
+    const node = ftsSearch(inner, { ...options, executor: engine });
+    const answers = await node.read([
+      "mutable://app/a/{id}?search=dent",
+      "mutable://app/b/{id}?search=dent",
+      "mutable://app/c/{id}?search=dent&format=records&limit=1",
+    ]);
+    assertEquals(answers[0][1], ["mutable://app/a/1"]);
+    const refused = answers[1][1];
+    assert(isSearchRefusal(refused), JSON.stringify(refused));
+    assertEquals(refused.refused.code, "engine");
+    assert(refused.refused.message.includes("out of memory"));
+    assertEquals((answers[2][1] as Output[])[0][0], "mutable://app/c/1");
+    // The shared statement was tried first.
+    assert(statements.some((sql) => sql.includes("UNION ALL")));
   } finally {
     db.close();
   }

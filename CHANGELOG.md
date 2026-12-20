@@ -2,6 +2,51 @@
 
 ## Unreleased
 
+### Changed — search: batches share their work, fills read what they cover
+
+What the search arena measured: FTS5 answered an omnibar's batch locator by
+locator, Neo4j read a word's edges once per locator that went from them, a
+declaration's fill read every record in the store, and Neo4j held every
+declaration in one graph.
+
+- `ftsSearch` answers a batch with shared work. Each search word is looked up
+  once per batch in the index's vocabulary (`{table}_vocab`, FTS5's `fts5vocab`,
+  which `provisionFtsSearch` now makes) and asked by name when it starts at most
+  `EXPANSION` words, so FTS5 no longer merges a prefix's lists in memory once
+  per locator. Each round is one statement for every locator, and the rows of
+  every page are one read of the node behind. An index provisioned before is
+  refused until `provisionFtsSearch` runs again.
+- `neo4jSearch` reads each word's edges once per round for every locator that
+  goes from them, handing each doc to the locators of its folder (`dir`, kept on
+  each doc). A locator whose walk gave way weighs its share of that read against
+  the docs left in its range: it walks the rest when they are fewer, and a long
+  range walks twice as far each round before it turns to the words. Walks order
+  by `space`, then `key`, the order of the index they seek.
+- `neo4jSearch` takes `space` (required): every doc, word and folder carries it,
+  so one Neo4j holds an index per declaration, and `dropNeo4jSpace` takes one
+  out. The constraints are now per space; `provisionNeo4jSearch` drops the old
+  ones. A graph written before holds docs no search reads: wipe it and fill
+  again.
+- `elasticsearchSearch` and `neo4jSearch` take `covers` (required): a write to a
+  URI outside it sends nothing to the engine. Their backfills take a `glob`
+  below the prefix, send nothing for what they list and do not cover unless the
+  index held it, and Neo4j's writes only what changed.
+- `coversReach(covers)` and `scopeReach(scope)` name what a fill lists: each
+  template from its literal prefix, through a glob of its holes. `backfillReach`
+  walks several of them with one mark, as a follower's runs. `backfillFts` reads
+  its scope that way.
+- **Refusals in a shared batch.** A failure is refused only in the slots it
+  belongs to (`engine`, `store`, `deadline`). FTS5: a word whose vocabulary
+  lookup fails refuses the searches that hold it; a shared statement that fails
+  is asked again for each search alone, since SQLite does not say which part
+  failed; a failed read of every page's rows is read again page by page. Neo4j:
+  a round's statement holds every search still going and the shared word reads
+  with them, and Neo4j does not say whose part failed, so on a failure each
+  search goes on alone and is refused only if its own statement fails, inside
+  the same deadline. The deadline covers the shared rounds.
+- `searchConformance` also asks batches (`batches`, 12 by default): several
+  searches in one read, each paged on its own.
+
 ### Changed — search: one locator's failure is that locator's
 
 b3nd-core's `read` answers one slot per locator and leaves what a slot holds to

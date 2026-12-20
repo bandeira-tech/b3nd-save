@@ -211,6 +211,7 @@ async function setup(
     executor,
     index,
     textOf,
+    covers: () => true,
     store,
     refresh: "wait_for",
     page: 256,
@@ -342,6 +343,7 @@ Deno.test("elasticsearch search: rows need a store; URIs do not", async () => {
     executor: fake,
     index: "t",
     textOf: jsonText,
+    covers: () => true,
     refresh: "wait_for",
     page: 256,
     deadlineMs: 30_000,
@@ -440,6 +442,7 @@ Deno.test("elasticsearch search: page and deadlineMs are required, with no defau
     executor: fake,
     index: "t",
     textOf: jsonText,
+    covers: () => true,
     refresh: "wait_for" as const,
   };
   const refused = (options: Record<string, unknown>, says: string) =>
@@ -688,6 +691,82 @@ Deno.test("elasticsearch search: backfill repairs what the node missed, a budget
       .removed,
     0,
   );
+});
+
+Deno.test("elasticsearch search: what the index does not cover sends nothing, unless it held it", async () => {
+  const fake = fakeExecutor();
+  const ops: string[] = [];
+  const bulk = fake.bulk;
+  fake.bulk = (index, list, options) => {
+    for (const op of list) {
+      ops.push("index" in op ? `index ${op.index.doc.uri}` : "delete");
+    }
+    return bulk(index, list, options);
+  };
+  const store = await memoryNode();
+  const LINKS = "mutable://app/orgs/acme/u1/links/";
+  // An index made before over everything holds a link.
+  const wide = elasticsearchSearch({
+    executor: fake,
+    index: "t",
+    textOf: jsonText,
+    covers: () => true,
+    refresh: "wait_for",
+    page: 256,
+    deadlineMs: 30_000,
+  });
+  await wide.receive([[`${LINKS}old`, { t: "ana" }]]);
+  ops.length = 0;
+
+  const options: ElasticsearchSearchOptions = {
+    executor: fake,
+    index: "t",
+    textOf: jsonText,
+    covers: (uri) => uri.startsWith(NOTES),
+    store,
+    refresh: "wait_for",
+    page: 256,
+    deadlineMs: 30_000,
+  };
+  const search = elasticsearchSearch(options);
+  // A live write it does not cover: accepted, nothing sent.
+  const results = await search.receive([
+    [`${LINKS}1`, { t: "ana" }],
+    [`${LINKS}2`, null],
+    [`${NOTES}1`, { t: "ana" }],
+  ]);
+  assertEquals(results.every((r) => r.accepted), true);
+  assertEquals(ops, [`index ${NOTES}1`]);
+
+  // The store holds notes and links; a backfill of the whole prefix sends
+  // the notes, takes out the link it held, and sends nothing for the rest.
+  await store.receive(asBytes([
+    [`${NOTES}1`, { t: "ana" }],
+    [`${NOTES}2`, { t: "bia" }],
+    [`${LINKS}old`, { t: "ana" }],
+    ...Array.from({ length: 20 }, (_, i): Output => [`${LINKS}${i}`, {
+      t: "ana",
+    }]),
+  ]));
+  ops.length = 0;
+  const done = await backfillElasticsearchSearch(store, options, {
+    prefix: "mutable://app/orgs/acme/",
+  });
+  assertEquals(done, { mark: null, records: 23, removed: 1 });
+  assertEquals(ops.sort(), ["delete", `index ${NOTES}1`, `index ${NOTES}2`]);
+  const [[, uris]] = await search.read([
+    "mutable://app/orgs/acme/**?fn=find&format=uris&search=ana",
+  ]);
+  assertEquals(uris, [`${NOTES}1`]);
+
+  // With the glob of its reach, only the notes are listed.
+  ops.length = 0;
+  const glob = await backfillElasticsearchSearch(store, options, {
+    prefix: "mutable://app/orgs/acme/",
+    glob: "*/notes/**",
+  });
+  assertEquals(glob, { mark: null, records: 2, removed: 0 });
+  assertEquals(ops.length, 2);
 });
 
 Deno.test("elasticsearch search: observe yields nothing and ends when aborted", async () => {

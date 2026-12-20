@@ -875,6 +875,7 @@ Deno.test({
         executor,
         index,
         textOf,
+        covers: () => true,
         store,
         // A search right after a catch-up must see what was handed on, so
         // each `_bulk` refreshes before it answers. `"wait_for"` would also
@@ -928,6 +929,8 @@ Deno.test({
       const store = await memoryStore();
       const search = neo4jSearch({
         executor,
+        space: "follow",
+        covers: () => true,
         textOf,
         store,
         page: 256,
