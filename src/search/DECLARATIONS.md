@@ -59,7 +59,7 @@ codec that writes notes and the declaration that says how notes are found.
 | `name`    | yes      | Lower case letters, digits, `.`, `_`, `-`, `/`. Put the app's own prefix first (`app-a.notes`), since one node may serve several apps.                                                                                                                                                                                                                                                              |
 | `version` | yes      | A whole number above 0. Any change to what is indexed is a new version. A version names a contract, not a release, so there is no "compatible" bump: any change can change answers.                                                                                                                                                                                                                 |
 | `covers`  | yes      | URI templates of the records indexed. Each is matched whole: `{var}` is one segment, `{+var}` is any text. So `…/events/{id}` does not cover `…/events/{id}/status` or `…/events/{id}/links/{to}`.                                                                                                                                                                                                  |
-| `except`  | no       | Templates of URIs inside `covers` that are not records, for leaves that sit at the record's own level (`…/events/{id}.draft`).                                                                                                                                                                                                                                                                      |
+| `except`  | no       | Templates of URIs inside `covers` that are not records, for leaves that sit at the record's own level. A dotted sibling (`…/events/{id}.status`, `…/events/{id}.draft`) is one segment, so `{id}` covers it unless `except` names it.                                                                                                                                                               |
 | `decode`  | no       | The name of a decoder the operator registers (`app-b/event@1`). Without it, a payload is JSON: an object as the node hands it over, or UTF-8 JSON bytes.                                                                                                                                                                                                                                            |
 | `text`    | yes      | JSON pointers (RFC 6901). A string or number is taken as it is. An array or object gives every string and number inside it, keys left out. `""` is the whole payload.                                                                                                                                                                                                                               |
 | `time`    | no       | One pointer to an instant, or two pointers to a date and a time of day. An instant is milliseconds since the epoch or an ISO 8601 date or date-time. The pair is a date (`2026-12-21`) and a time of day (`09:15`). A date-time with no offset is read as UTC, so every node reads it the same. A note uses `["/updatedAt"]`; an event uses `["/date", "/start"]`, which is when the event happens. |
@@ -195,6 +195,11 @@ index, and a reader who may read the records may read their fields anyway.
 Whether app-a must agree before a node serves app-b's index over app-a's records
 is a workflow question; see the open questions.
 
+A door that grants a key a pair (a template and an index) rather than a template
+alone reads the index a locator asks for with `indexAsked(locator)` (null when
+it names none) and `parseIndexKey` for its parts, so it never parses the param
+itself.
+
 ## Sealed records
 
 The app that seals a record holds its key, so the app decides what leaves the
@@ -272,9 +277,11 @@ filled (a known window, the same as `backfillFts` today) or complete.
 
 - **No exported adapter for nodes beside the store.** Elasticsearch is tested
   live through a test-local one; Neo4j is not tested as a layer.
-- **Declarations do not update while running.** The node takes them when it is
-  mounted. A new declaration means a new mount and a backfill, by choice: that
-  is when its index is filled.
-- **`timeOf` is produced but not consumed.** It waits for the ranking seam.
+- **Declarations are taken at mount (a limit of this prototype, not of the
+  contract).** A node that serves many tenants takes declarations as apps are
+  installed, at run time. The shape that fits: a declaration added while running
+  gets an index in a filling state until its backfill completes, and while
+  filling a search naming it is refused, or answered with the filling state
+  visible, never quietly partial. Not built.
 - **Postings.** `indexing` takes a `TextOf` and would take `declared.textOf`,
   but it is not shown as a layer.

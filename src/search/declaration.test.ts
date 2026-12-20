@@ -131,6 +131,40 @@ Deno.test("interpret: siblings of an event are not records", () => {
   );
 });
 
+Deno.test("interpret: scheme-less covers, and dotted siblings left out by except", () => {
+  const declaration = parseDeclaration({
+    name: "app-b.events",
+    version: 1,
+    covers: [
+      "orgs/{org}/{account}/notes/{id}",
+      "orgs/{org}/apps/app-b/events/{id}",
+    ],
+    except: ["orgs/{org}/apps/app-b/events/{id}.status"],
+    text: ["/title"],
+  });
+  const { covers, textOf } = interpret(declaration, { decoders: {} });
+  assert(covers("orgs/o1/ana/notes/1"));
+  assert(covers("orgs/o1/apps/app-b/events/7"));
+  assert(!covers("orgs/o1/apps/app-b/events/7.status"));
+  assert(!covers("orgs/o1/apps/app-b/events/7/links/8"));
+  assertEquals(
+    textOf("orgs/o1/apps/app-b/events/7", { title: "Roof" }),
+    "Roof",
+  );
+  assertEquals(
+    textOf("orgs/o1/apps/app-b/events/7.status", { title: "done" }),
+    null,
+  );
+  assertThrows(() =>
+    parseDeclaration({
+      name: "app-b.events",
+      version: 1,
+      covers: ["{org}/notes/{id}"],
+      text: ["/title"],
+    })
+  );
+});
+
 Deno.test("interpret: a decoder the operator did not register is refused at mount", () => {
   assertThrows(
     () => interpret(events, { decoders: {} }),

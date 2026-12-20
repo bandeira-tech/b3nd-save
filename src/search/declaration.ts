@@ -147,7 +147,7 @@ function templates(value: unknown, where: string, empty: boolean): string[] {
     }
     if (!spellsOutRoute(p.prefix)) {
       throw new Error(
-        `${where}: a template must spell out scheme and host before its first variable: ${template}`,
+        `${where}: a template must spell out scheme and host (or, with no scheme, a first segment) before its first variable: ${template}`,
       );
     }
   }
