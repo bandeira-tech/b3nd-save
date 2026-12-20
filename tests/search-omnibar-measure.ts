@@ -513,6 +513,7 @@ for (
     textOf,
     scope: [ORG],
     table,
+    deadlineMs: 60_000,
   });
   // Indexed as `receive` would: the store already holds the records, so
   // the node behind takes them again unchanged.

@@ -71,8 +71,10 @@ Each of these answers searches and nothing else, all held to the same check
   whole-segment holes; a search wider than one scope entry is refused. A batch
   of search locators shares its work: each search word is looked up once in the
   index's vocabulary and asked by name, and each round is one statement for
-  every locator. `backfillFts` fills an index from what the node already holds,
-  a budget at a time, reading only what its scope's templates can name. An index
+  every locator. `deadlineMs` is required, and is kept between statements (the
+  SQLite seam is synchronous: a statement running is not stopped, none starts
+  past it). `backfillFts` fills an index from what the node already holds, a
+  budget at a time, reading only what its scope's templates can name. An index
   made by another layout is refused, not searched.
 - **postings** (`indexing` + `postingSearch`, `postings.ts`,
   `posting-search.ts`): an index kept as plain outputs under a root of its own,
@@ -695,8 +697,10 @@ served or still filling (`unserved`, `filling`). The slot holds
 answer always is; `isSearchRefusal(payload)` tells them apart. A node that talks
 to an engine outside the process (`elasticsearchSearch`, `neo4jSearch`) takes a
 required `deadlineMs`, and aborts the engine's request in flight when it passes.
-See [PROTOCOLS](PROTOCOLS.md#a-searchs-answer-or-its-refusal) for the convention
-and [OPERATING](OPERATING.md#a-stalled-engine) for what each node refuses.
+`ftsSearch` takes one too, and keeps it between SQLite statements, which cannot
+be stopped once started. See
+[PROTOCOLS](PROTOCOLS.md#a-searchs-answer-or-its-refusal) for the convention and
+[OPERATING](OPERATING.md#a-stalled-engine) for what each node refuses.
 
 ## Where an index lives
 

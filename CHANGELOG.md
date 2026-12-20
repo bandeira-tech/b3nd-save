@@ -4,6 +4,17 @@
 
 ### Changed — search: the last defaults and unbounded waits
 
+- **`deadlineMs` is required on `ftsSearch`** (in `FtsSearchOptions`), as on
+  `elasticsearchSearch` and `neo4jSearch`, with the same refusals: searches
+  answered keep their answers, the rest are refused with `code: "deadline"`,
+  `waitingOn` `FTS5` or `the node behind`. The SQLite seam is synchronous and
+  offers no progress handler or interrupt, so the deadline is kept between
+  statements: the clock is read before each one and none starts past it, so a
+  read overruns by the statement in flight at most. The read of rows from the
+  node behind is cut at the deadline itself. A batch keeps what it found in
+  early rounds when a dense search is cut. `backfillFts` does not read it.
+  `Slots` (`deadline.ts`) gains `overdue()` and `expire(what)` for work a timer
+  cannot interrupt.
 - **`page` is required** on `searchable` (records asked of the node behind per
   read) and `postingSearch` (keys asked per question), as it already was on
   `elasticsearchSearch` and `neo4jSearch`. Both defaulted to 256; a missing or

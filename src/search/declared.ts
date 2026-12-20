@@ -10,7 +10,7 @@
  *       unnamed: "refuse",
  *       ledger,                        // where content hashes are kept
  *       layer: (below, d) =>
- *         ftsSearch(below, { executor, textOf: d.textOf, scope, table: tableFor(d.key) }),
+ *         ftsSearch(below, { executor, textOf: d.textOf, scope, table: tableFor(d.key), deadlineMs: 2_000 }),
  *     });
  *
  *     // An app is installed: its declaration gets an index of its own,

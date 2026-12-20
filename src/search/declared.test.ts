@@ -128,6 +128,7 @@ function ftsOptions(
     textOf: d.textOf,
     scope: ["mutable://app/accounts/{account}/notes/"],
     table: tableFor(d.key),
+    deadlineMs: 30_000,
   };
 }
 
@@ -492,6 +493,7 @@ Deno.test("a search node that serves no declarations refuses one that names an i
       textOf: jsonText,
       scope: [NOTES],
       table: "plain",
+      deadlineMs: 30_000,
     }),
   ];
   for (const node of nodes) {
@@ -1044,6 +1046,7 @@ Deno.test("declaredSearch (fts5): declared while writes go on, refused while fil
         textOf: d.textOf,
         scope: [CORPUS_ROOT, "mutable://app/accounts/"],
         table: tableFor(d.key),
+        deadlineMs: 30_000,
       });
       // A node already serving another app's index.
       const node = await declaredSearch(records, {

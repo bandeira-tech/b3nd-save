@@ -795,7 +795,13 @@ const fts5Rig: MakeRig = async (textOf) => {
   await sqlite.provisionEntity(sqlite.entitySupport(BYTES_ENTITY));
   provisionFtsSearch(executor, "t_search", { prefixes: [] });
   const store = new SaveClient(mapToBytes, BYTES_ENTITY, sqlite);
-  const options = { executor, textOf, scope: [APP], table: "t_search" };
+  const options = {
+    executor,
+    textOf,
+    scope: [APP],
+    table: "t_search",
+    deadlineMs: 30_000,
+  };
   return {
     store,
     search: ftsSearch(store, options),

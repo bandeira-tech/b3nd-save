@@ -262,6 +262,7 @@ if (ONLY.includes("fts5")) {
     textOf: d.textOf,
     scope: scopeOf(d),
     table: `fill_${d.declaration.name.replace(/\W/g, "_")}`,
+    deadlineMs: 60_000,
   });
   for (const d of declared) {
     provisionFtsSearch(executor, opts(d).table, { prefixes: [1, 2, 3] });

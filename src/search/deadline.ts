@@ -4,14 +4,18 @@
  *
  * Each locator of a read is answered in its own slot, or refused there
  * (`refusal.ts`), and one locator's failure leaves the others' answers as
- * they are. The engines outside the process (Elasticsearch, Neo4j) take a
- * deadline, set by the caller with no default: when it passes, every slot
- * already answered keeps its answer, every other slot is refused with
- * `code: "deadline"`, naming what the read was waiting on, and the
- * engine's request in flight is handed an aborted `AbortSignal`. An
- * executor that passes the signal on (to `fetch`) stops the request there;
- * one that ignores it is not waited for, and what it answers later is
- * dropped.
+ * they are. Every engine takes a deadline, set by the caller with no
+ * default: when it passes, every slot already answered keeps its answer,
+ * every other slot is refused with `code: "deadline"`, naming what the
+ * read was waiting on, and the engine's request in flight is handed an
+ * aborted `AbortSignal`. An executor that passes the signal on (to
+ * `fetch`) stops the request there; one that ignores it is not waited for,
+ * and what it answers later is dropped.
+ *
+ * Work in the process that a timer cannot interrupt (a synchronous SQLite
+ * statement: FTS5) asks `overdue()` before each step and, once it is,
+ * `expire`s the read itself; it overruns the deadline by the step in
+ * flight at most.
  */
 
 import {
@@ -92,6 +96,18 @@ export interface Slots {
    * once when the deadline has passed, so a loop of rounds stops.
    */
   wait<T>(what: string, work: (signal: AbortSignal) => Promise<T>): Promise<T>;
+  /**
+   * True once the deadline has passed, by the clock, whether or not its
+   * timer has fired yet. Synchronous work, which no timer interrupts, asks
+   * it before each step.
+   */
+  overdue(): boolean;
+  /**
+   * What the timer does at the deadline, done now: refuse every open slot
+   * with `code: "deadline"`, waiting on `what`, abort `signal`, and change
+   * nothing after. For work that found itself `overdue`.
+   */
+  expire(what: string): void;
 }
 
 const OPEN = Symbol("open");
@@ -110,8 +126,21 @@ export async function answerEach(
 ): Promise<unknown[]> {
   const out: unknown[] = new Array(count).fill(OPEN);
   const controller = new AbortController();
+  const due = deadlineMs === null ? Infinity : performance.now() + deadlineMs;
   let frozen = false;
   let waitingOn = "the search node";
+  /** Refuse every open slot for the deadline, waiting on `what`; freeze. */
+  const lapse = (what: string) => {
+    if (frozen) return;
+    const refusal = searchRefusal(
+      "deadline",
+      `${who}: ${what} did not answer within the deadline of ${deadlineMs} ms`,
+      what,
+    );
+    for (let i = 0; i < count; i++) slots.refuse(i, refusal);
+    frozen = true;
+    controller.abort(new Error(refusal.refused.message));
+  };
   const slots: Slots = {
     signal: controller.signal,
     open: (i) => out[i] === OPEN,
@@ -136,6 +165,8 @@ export async function answerEach(
       waitingOn = what;
       return work(controller.signal);
     },
+    overdue: () => frozen || performance.now() >= due,
+    expire: (what) => lapse(what),
   };
   let timer: number | undefined;
   const late = deadlineMs === null ? null : new Promise<"late">((resolve) => {
@@ -147,14 +178,7 @@ export async function answerEach(
       ? await running
       : await Promise.race([running, late]);
     if (first === "late") {
-      const refusal = searchRefusal(
-        "deadline",
-        `${who}: ${waitingOn} did not answer within the deadline of ${deadlineMs} ms`,
-        waitingOn,
-      );
-      for (let i = 0; i < count; i++) slots.refuse(i, refusal);
-      frozen = true;
-      controller.abort(new Error(refusal.refused.message));
+      lapse(waitingOn);
       // What the read does after the deadline is nobody's.
       running.catch(() => {});
       return out;
