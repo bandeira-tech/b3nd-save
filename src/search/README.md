@@ -101,13 +101,14 @@ store); scan adds none, FTS5 adds 3, and postings write 69 in all. The broad
 scope column is FTS5 with one scope entry for the whole node and no scope
 tokens: the engine hands back every tenant's candidates, which is the cost of
 sharing one index among tenants. Scope tokens live in the same FTS row, so they
-add no rows written; the storage figure was measured without them.
+add no rows written, and the index measured the same size with them as without
+(16.4 MB, ×1.47).
 
-Every answer in every column was exact. With `limit=20` a page was about 12 KB
-or less on the wire in every column. Filling an FTS5 index from the fixture with
-`backfillFts` at a budget of 500 took 33 runs of at most 36 ms each. For a node
-on SQLite with FTS5, the engine with scope tokens is the one to use; scan is the
-floor any node can offer.
+Every answer in every column was exact. With `limit=20` a scan's page was at
+most 11.8 KB on the wire; the other columns were counted in rows, not bytes.
+Filling an FTS5 index from the fixture with `backfillFts` at a budget of 500
+took 33 runs of at most 36 ms each. For a node on SQLite with FTS5, the engine
+with scope tokens is the one to use; scan is the floor any node can offer.
 
 The same fixture showed why b3nd-move needed nested frames. A listing's rows
 travelled over HTTP as one JSON slot, so each payload's bytes went out as
