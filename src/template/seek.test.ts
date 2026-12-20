@@ -14,6 +14,7 @@ import { type BindValue, Database } from "@db/sqlite";
 import { mapToBytes, SaveClient } from "../clients/mod.ts";
 import { BYTES_ENTITY } from "../entity.ts";
 import { SqliteStore } from "../sqlite/store.ts";
+import { MemoryStore } from "../memory/mod.ts";
 import type { SqliteExecutor, SqliteExecutorResult } from "../sqlite/mod.ts";
 import {
   arrayKeys,
@@ -643,4 +644,41 @@ Deno.test("toSeekSql and toSeekRedis — one stretch, in each store's words", ()
     max: "+",
     count: 1,
   });
+});
+
+Deno.test("nodeKeys - a key equal to the prefix asked under is found", async () => {
+  // A listing never answers its own prefix; the memory store leaves it
+  // out. A template with no hole names exactly that key.
+  const keys = [
+    "mutable://a/1/meta",
+    "mutable://a/1/metax",
+    "mutable://a/2/meta",
+    "mutable://a/2/x/meta",
+    "mutable://a/3",
+    "mutable://a/4/meta",
+  ];
+  const store = new MemoryStore();
+  await store.provisionEntity(store.entitySupport(BYTES_ENTITY));
+  const node = new SaveClient(mapToBytes, BYTES_ENTITY, store);
+  await node.receive(keys.map((k) => [k, new Uint8Array([1])] as const));
+  for (
+    const template of [
+      "mutable://a/2/meta",
+      "mutable://a/3",
+      "mutable://a/9",
+      "mutable://a/{x}/meta",
+      "mutable://a/{x}",
+      "mutable://a/{+rest}",
+      "mutable://a/{x}/{y}/meta",
+    ]
+  ) {
+    const p = plan(template);
+    for (const page of [1, 2, 256]) {
+      assertEquals(
+        await seekAll(p, nodeKeys(node), { page }),
+        await seekAll(p, arrayKeys(sortKeys(keys)), { page }),
+        `${template} page ${page}`,
+      );
+    }
+  }
 });
