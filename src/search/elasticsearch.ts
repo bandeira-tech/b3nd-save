@@ -93,14 +93,22 @@
  * follow. A search for URIs reads no rows, so it can still name such a URI
  * until the index takes the delete.
  *
- * ## Deadline
+ * ## Failures and the deadline
+ *
+ * Each locator is answered in its own slot, or refused there with a
+ * refusal payload (`refusal.ts`); a failure touches only the slots it
+ * reached. An `_msearch` that fails refuses every search still going
+ * (`code: "engine"`); an error in one of its responses refuses that search
+ * alone; a store read that fails refuses the searches that wanted rows
+ * (`code: "store"`).
  *
  * A read takes at most `deadlineMs`, its `_msearch` rounds and its rows
- * together. Past it the read is refused with `SearchDeadlineError`, naming
- * what it waited on (Elasticsearch, or the store), and the `_msearch` in
- * flight is handed an aborted signal. The whole read is refused, every
- * locator: b3nd-core's `read` has no per-locator failure (see
- * `deadline.ts`).
+ * together. At the deadline every search already answered keeps its
+ * answer, every other is refused with `code: "deadline"`, naming what the
+ * read waited on (Elasticsearch, or the store), and the `_msearch` in
+ * flight is handed an aborted signal. A locator this node could never
+ * answer (not a search, no words, an order it does not declare, rows with
+ * no store) still throws, before anything is asked.
  */
 
 import type {
@@ -123,7 +131,7 @@ import {
   RELEVANCE_WORDS,
   timeKey,
 } from "./rank.ts";
-import { checkDeadline, type Deadlined, underDeadline } from "./deadline.ts";
+import { answerEach, checkDeadline, type Slots } from "./deadline.ts";
 import {
   matches,
   SearchError,
@@ -217,9 +225,9 @@ export interface ElasticsearchSearchOptions {
   page: number;
   /**
    * The most milliseconds a read may take, `_msearch` rounds and rows
-   * together. Required. Past it the read is refused with
-   * `SearchDeadlineError`, naming Elasticsearch or the store as what it
-   * waited on, and the `_msearch` in flight is aborted (see
+   * together. Required. Past it each search not yet answered is refused in
+   * its slot (`code: "deadline"`, `waitingOn` Elasticsearch or the store),
+   * and the `_msearch` in flight is aborted (see
    * `ElasticsearchSearchExecutor.msearch`).
    */
   deadlineMs: number;
@@ -476,19 +484,12 @@ async function write(
   return results;
 }
 
-/** Ask the engine; refuse an answer that holds an error. */
+/** Ask the engine, for a backfill run; throw on an answer that holds an error. */
 async function msearch(
   s: Settled,
   bodies: Record<string, unknown>[],
-  /** A read's deadline; a backfill run has none. */
-  d?: Deadlined,
 ): Promise<ElasticsearchSearchResponse[]> {
-  const responses = d === undefined
-    ? await s.executor.msearch(s.index, bodies)
-    : await d.wait(
-      `Elasticsearch (index ${s.index})`,
-      (signal) => s.executor.msearch(s.index, bodies, { signal }),
-    );
+  const responses = await s.executor.msearch(s.index, bodies);
   if (responses.length !== bodies.length) {
     throw new Error(
       `_msearch answered ${responses.length} searches for ${bodies.length}`,
@@ -542,8 +543,12 @@ class Job {
   /** Hits of this round that are in scope, before a rows check. */
   candidates: { uri: string; key: RankKey }[] = [];
 
-  constructor(asked: SearchLocator, page: number) {
+  /** The slot of the read it answers. */
+  readonly slot: number;
+
+  constructor(asked: SearchLocator, page: number, slot: number) {
     this.asked = asked;
+    this.slot = slot;
     this.enough = asked.limit === undefined ? Infinity : asked.limit + 1;
     this.size = Math.min(page, this.enough);
     const cursor = asked.cursor;
@@ -625,14 +630,9 @@ class Job {
   }
 }
 
-/** Answer a batch of searches: one `_msearch` and one store read per round. */
-async function answer(
-  s: Settled,
-  locators: string[],
-  d: Deadlined,
-): Promise<unknown[]> {
-  // A refused locator refuses the whole read, before anything is asked.
-  const jobs = locators.map((locator) => {
+/** A batch's searches, refused before anything is asked when one is wrong. */
+function jobsOf(s: Settled, locators: string[]): Job[] {
+  return locators.map((locator, slot) => {
     if (!isSearch(locator)) {
       throw new SearchError(
         `This node answers ?search= locators only; ask the store for ${locator}`,
@@ -649,36 +649,94 @@ async function answer(
         `${locator} asks for rows, and this search node has no store to read them from; ask with format=uris`,
       );
     }
-    return new Job(asked, s.page);
+    return new Job(asked, s.page, slot);
   });
+}
 
+/**
+ * Answer a batch of searches, each in its own slot: one `_msearch` and one
+ * store read per round. A failure refuses the slots it touched and no
+ * others: a failed `_msearch` every search still going, an error in one of
+ * its responses that search alone, a failed store read the searches that
+ * wanted rows. A slot is answered as soon as its search is done.
+ */
+async function answer(s: Settled, jobs: Job[], slots: Slots): Promise<void> {
+  const engine = `Elasticsearch (index ${s.index})`;
   for (;;) {
-    const live = jobs.filter((job) => !job.done);
+    let live = jobs.filter((job) => !job.done && slots.open(job.slot));
     if (live.length === 0) break;
-    const responses = await msearch(s, live.map((job) => job.body()), d);
-    const exhausted = live.map((job, i) => job.take(responses[i]));
+    let responses: ElasticsearchSearchResponse[];
+    try {
+      responses = await slots.wait(
+        engine,
+        (signal) =>
+          s.executor.msearch(s.index, live.map((job) => job.body()), {
+            signal,
+          }),
+      );
+      if (responses.length !== live.length) {
+        throw new Error(
+          `_msearch answered ${responses.length} searches for ${live.length}`,
+        );
+      }
+    } catch (e) {
+      slots.fail(live.map((job) => job.slot), "engine", engine, e);
+      break;
+    }
+    const exhausted = new Map<Job, boolean>();
+    live.forEach((job, i) => {
+      const r = responses[i];
+      if (r.error !== undefined || r.hits === undefined) {
+        slots.fail(
+          [job.slot],
+          "engine",
+          engine,
+          `_msearch: ${describe(r.error ?? "no hits")}`,
+        );
+      } else exhausted.set(job, job.take(r));
+    });
+    live = live.filter((job) => exhausted.has(job));
+
+    // URIs need no rows: kept now, and answered once done, before any
+    // store read.
+    const done = (job: Job) => {
+      job.next(exhausted.get(job)!, s.page);
+      if (job.done) {
+        slots.answer(
+          job.slot,
+          answerPage(job.asked, job.kept, false, job.keys),
+        );
+      }
+    };
+    for (const job of live) {
+      if (job.asked.rows !== "uris") continue;
+      for (const { uri, key } of job.candidates) job.keep(uri, key);
+      done(job);
+    }
 
     // Rows are read from the store, all of this round's at once, and each
     // is checked again: a record the store changed since it was indexed is
     // answered as it is now, or not at all.
+    const reading = live.filter((job) => job.asked.rows === "records");
     const wanted = new Set<string>();
-    for (const job of live) {
-      if (job.asked.rows === "records") {
-        for (const { uri } of job.candidates) wanted.add(uri);
-      }
+    for (const job of reading) {
+      for (const { uri } of job.candidates) wanted.add(uri);
     }
     const current = new Map<string, unknown>();
     if (wanted.size > 0) {
-      const read = await d.wait("the store", () => s.store!.read([...wanted]));
-      for (const [uri, payload] of read) current.set(uri, payload);
+      try {
+        const read = await slots.wait(
+          "the store",
+          () => s.store!.read([...wanted]),
+        );
+        for (const [uri, payload] of read) current.set(uri, payload);
+      } catch (e) {
+        slots.fail(reading.map((job) => job.slot), "store", "the store", e);
+        continue;
+      }
     }
-
-    live.forEach((job, i) => {
+    for (const job of reading) {
       for (const { uri, key } of job.candidates) {
-        if (job.asked.rows === "uris") {
-          job.keep(uri, key);
-          continue;
-        }
         const payload = current.get(uri);
         // A delete the index has not taken yet: skipped, and the round
         // goes on to fill the page.
@@ -688,10 +746,9 @@ async function answer(
           job.keep([uri, payload], key);
         }
       }
-      job.next(exhausted[i], s.page);
-    });
+      done(job);
+    }
   }
-  return jobs.map((job) => answerPage(job.asked, job.kept, false, job.keys));
 }
 
 /**
@@ -709,11 +766,13 @@ export function elasticsearchSearch(
     receive: (outputs) => write(s, outputs),
 
     async read<T = unknown>(locators: string[]): Promise<Output<T>[]> {
-      const answers = await underDeadline(
+      // A wrong locator refuses the whole read, before anything is asked.
+      const jobs = jobsOf(s, locators);
+      const answers = await answerEach(
         "elasticsearchSearch",
+        jobs.length,
         s.deadlineMs,
-        locators,
-        (d) => answer(s, locators, d),
+        (slots) => answer(s, jobs, slots),
       );
       return locators.map((locator, i): Output<T> => [
         locator,

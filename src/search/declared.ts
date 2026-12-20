@@ -86,6 +86,12 @@ import {
 import type { FollowBackfillResult } from "./follow.ts";
 import { INDEX_PARAM, isSearch } from "./locator.ts";
 import { SearchError } from "./text.ts";
+import {
+  describeError,
+  isSearchRefusal,
+  type SearchRefusal,
+  searchRefusal,
+} from "./refusal.ts";
 
 /**
  * What a search that names no index means. Required: a node that picked
@@ -229,6 +235,18 @@ class Link implements ProtocolInterfaceNode {
   observe: ProtocolInterfaceNode["observe"] = (locators, signal) =>
     this.to.observe(locators, signal);
   status: ProtocolInterfaceNode["status"] = () => this.to.status();
+}
+
+/** Where a locator is sent. */
+interface Route {
+  node: ProtocolInterfaceNode;
+  send: string;
+  key: string | null;
+}
+
+/** A thrown value that says the caller's locator is wrong (a 4xx). */
+function callersMistake(error: unknown): boolean {
+  return (error as { code?: unknown } | null)?.code === "INVALID_URI";
 }
 
 /** A declaration this node holds an index for. */
@@ -379,28 +397,33 @@ export async function declaredSearch(
     await recordServed(entry.declared.key, entry.hash);
   }
 
-  /** The entry a search naming `key` is answered by, or the refusal. */
-  function served(asked: string, key: string): Entry {
+  /**
+   * The entry a search naming `key` is answered by, or its refusal: an
+   * index filling, or one not served (never here, or retired). Both are the
+   * node's state, which changes as apps are installed and removed, so they
+   * are refused in the search's own slot, not for the whole read.
+   */
+  function served(asked: string, key: string): Entry | SearchRefusal {
     const entry = entries.get(key);
     if (entry?.state === "serving") return entry;
     if (entry?.state === "filling") {
-      throw new SearchError(
+      return searchRefusal(
+        "filling",
         `This node does not serve the index ${asked} yet: it is filling (${entry.records} records listed, at ${
           entry.mark ?? "the head"
         }), and is answered once its fill completes, never part-filled; it serves ${servedList()}`,
       );
     }
-    throw new SearchError(
+    return searchRefusal(
+      "unserved",
       `This node does not serve the index ${asked}${
         retired.has(key) ? ", which is retired" : ""
       }; it serves ${servedList()}. It refuses rather than answer under another contract`,
     );
   }
 
-  /** Where a locator goes, and what it is sent as. */
-  function route(
-    locator: string,
-  ): { node: ProtocolInterfaceNode; send: string; key: string | null } {
+  /** Where a locator goes, and what it is sent as; or its refusal. */
+  function route(locator: string): Route | SearchRefusal {
     const asked = indexAsked(locator);
     if (!isSearch(locator)) {
       if (asked !== null) {
@@ -421,19 +444,16 @@ export async function declaredSearch(
       if (unnamed === "pass") {
         return { node: records, send: locator, key: null };
       }
-      return {
-        node: served(unnamed.as, unnamed.as).node,
-        send: locator,
-        key: unnamed.as,
-      };
+      const entry = served(unnamed.as, unnamed.as);
+      if (isSearchRefusal(entry)) return entry;
+      return { node: entry.node, send: locator, key: unnamed.as };
     }
+    // A malformed key is the caller's grammar: it throws.
     const { name, version } = parseIndexKey(asked);
     const key = `${name}@${version}`;
-    return {
-      node: served(asked, key).node,
-      send: withIndex(locator, null),
-      key,
-    };
+    const entry = served(asked, key);
+    if (isSearchRefusal(entry)) return entry;
+    return { node: entry.node, send: withIndex(locator, null), key };
   }
 
   /** Track an operation until it settles. */
@@ -465,8 +485,9 @@ export async function declaredSearch(
     },
 
     read<T = unknown>(locators: string[]): Promise<Output<T>[]> {
-      // A refused locator refuses the whole read, before anything is sent.
-      let routes: ReturnType<typeof route>[];
+      // A locator the caller got wrong refuses the whole read, before
+      // anything is sent. An index not served refuses its own slot.
+      let routes: (Route | SearchRefusal)[];
       try {
         routes = locators.map(route);
       } catch (e) {
@@ -475,29 +496,64 @@ export async function declaredSearch(
       return track(
         reading,
         (async () => {
-          // One read per node, every locator bound for it together.
-          const groups = new Map<ProtocolInterfaceNode, number[]>();
-          routes.forEach((r, i) => {
-            const group = groups.get(r.node);
-            if (group) group.push(i);
-            else groups.set(r.node, [i]);
-          });
           const out = new Array<Output<T>>(locators.length);
-          await Promise.all(
-            [...groups].map(async ([node, indexes]) => {
-              const answers = await node.read<T>(
-                indexes.map((i) => routes[i].send),
-              );
-              indexes.forEach((i, j) => {
-                const { key, send } = routes[i];
-                const answer = answers[j]?.[1];
-                out[i] = [
-                  locators[i],
-                  (key === null ? answer : named(answer, send, key)) as T,
-                ];
-              });
-            }),
+          // One read per node, every locator bound for it together; the
+          // searches sent to `records` apart from its plain reads, so that
+          // a failure of one is not the other's.
+          const groups = new Map<
+            string,
+            { node: ProtocolInterfaceNode; search: boolean; at: number[] }
+          >();
+          const ids = new Map<ProtocolInterfaceNode, number>();
+          routes.forEach((r, i) => {
+            if (isSearchRefusal(r)) {
+              out[i] = [locators[i], r as T];
+              return;
+            }
+            const search = isSearch(locators[i]);
+            if (!ids.has(r.node)) ids.set(r.node, ids.size);
+            const id = `${ids.get(r.node)}:${search}`;
+            const group = groups.get(id);
+            if (group) group.at.push(i);
+            else groups.set(id, { node: r.node, search, at: [i] });
+          });
+          const list = [...groups.values()];
+          const settled = await Promise.allSettled(
+            list.map(({ node, at }) =>
+              node.read<T>(at.map((i) => (routes[i] as Route).send))
+            ),
           );
+          // A plain read's failure, and a locator a layer finds wrong, throw
+          // as they would alone. A layer failing any other way refuses its
+          // own searches, and leaves the other layers' answers as they are.
+          let thrown: { error: unknown } | null = null;
+          list.forEach(({ search, at }, g) => {
+            const result = settled[g];
+            if (result.status === "rejected") {
+              if (!search || callersMistake(result.reason)) {
+                thrown ??= { error: result.reason };
+                return;
+              }
+              const refusal = searchRefusal(
+                "engine",
+                `declaredSearch: the index layer failed: ${
+                  describeError(result.reason)
+                }`,
+                "the index layer",
+              );
+              for (const i of at) out[i] = [locators[i], refusal as T];
+              return;
+            }
+            at.forEach((i, j) => {
+              const { key, send } = routes[i] as Route;
+              const answer = result.value[j]?.[1];
+              out[i] = [
+                locators[i],
+                (key === null ? answer : named(answer, send, key)) as T,
+              ];
+            });
+          });
+          if (thrown !== null) throw (thrown as { error: unknown }).error;
           return out;
         })(),
       );

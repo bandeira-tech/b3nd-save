@@ -1,53 +1,25 @@
 /**
  * @module
- * The deadline of a read answered by an engine outside the process
- * (Elasticsearch, Neo4j). The caller sets it; there is no default.
+ * Answering a batch of search locators slot by slot, under a deadline.
  *
- * A read past its deadline is refused with `SearchDeadlineError`, naming
- * the engine, or the store, it was waiting on. The engine's request in
- * flight is handed an `AbortSignal` that fires at the deadline, so an
- * executor that passes it on (to `fetch`, say) stops the request there.
- * An executor that ignores the signal is not waited for: the read is
- * refused at the deadline all the same, and what the request answers
- * later is dropped.
- *
- * The whole read is refused, every locator of it. b3nd-core's `read`
- * answers one `Output` per locator and has no per-locator failure: a
- * failure throws, and the rig fails the batch (see `ProtocolRead` and
- * `Rig.read` in b3nd-core). Until a grammar says what a failed locator's
- * answer is, a stalled engine fails the read it holds within the
- * deadline, rather than holding it until the caller gives up.
+ * Each locator of a read is answered in its own slot, or refused there
+ * (`refusal.ts`), and one locator's failure leaves the others' answers as
+ * they are. The engines outside the process (Elasticsearch, Neo4j) take a
+ * deadline, set by the caller with no default: when it passes, every slot
+ * already answered keeps its answer, every other slot is refused with
+ * `code: "deadline"`, naming what the read was waiting on, and the
+ * engine's request in flight is handed an aborted `AbortSignal`. An
+ * executor that passes the signal on (to `fetch`) stops the request there;
+ * one that ignores it is not waited for, and what it answers later is
+ * dropped.
  */
 
-/**
- * A read that passed its deadline. Not the caller's mistake, so it carries
- * no `code`: a transport answers it as a failure of the node (5xx), not as
- * a rejected locator (4xx).
- */
-export class SearchDeadlineError extends Error {
-  /** What the read was waiting on: the engine, or the store for rows. */
-  readonly waitingOn: string;
-  /** The deadline, in milliseconds. */
-  readonly deadlineMs: number;
-  /** Every locator of the read refused. */
-  readonly locators: readonly string[];
-  constructor(
-    who: string,
-    waitingOn: string,
-    deadlineMs: number,
-    locators: readonly string[],
-  ) {
-    super(
-      `${who}: ${waitingOn} did not answer within the deadline of ${deadlineMs} ms; the read was refused (${locators.length} locator${
-        locators.length === 1 ? "" : "s"
-      }: ${locators.join(", ")})`,
-    );
-    this.name = "SearchDeadlineError";
-    this.waitingOn = waitingOn;
-    this.deadlineMs = deadlineMs;
-    this.locators = locators;
-  }
-}
+import {
+  describeError,
+  type SearchRefusal,
+  searchRefusal,
+  type SearchRefusalCode,
+} from "./refusal.ts";
 
 /** Refuse a missing or meaningless deadline. */
 export function checkDeadline(value: unknown, who: string): number {
@@ -61,53 +33,103 @@ export function checkDeadline(value: unknown, who: string): number {
   return value;
 }
 
-/** What a read under a deadline is handed. */
-export interface Deadlined {
+/** The slots of a read being answered. */
+export interface Slots {
   /** Fires at the deadline: pass it to the engine's request. */
   signal: AbortSignal;
+  /** True while slot `i` holds neither an answer nor a refusal. */
+  open(i: number): boolean;
+  /** Answer slot `i`. Once the deadline has passed, nothing changes. */
+  answer(i: number, payload: unknown): void;
+  /** Refuse slot `i`. Once the deadline has passed, nothing changes. */
+  refuse(i: number, refusal: SearchRefusal): void;
   /**
-   * Await `work`, recording that the read now waits on `what`. Throws at
-   * once when the deadline has already passed, so a loop of rounds stops
-   * at its next round.
+   * Refuse every slot of `at` still open for a failure of `waitingOn`:
+   * `${who}: ${waitingOn} failed: ${message}`.
+   */
+  fail(
+    at: readonly number[],
+    code: SearchRefusalCode,
+    waitingOn: string,
+    error: unknown,
+  ): void;
+  /**
+   * Await `work`, recording that the read now waits on `what`. Rejects at
+   * once when the deadline has passed, so a loop of rounds stops.
    */
   wait<T>(what: string, work: (signal: AbortSignal) => Promise<T>): Promise<T>;
 }
 
+const OPEN = Symbol("open");
+
 /**
- * Run `read` under a deadline of `ms`. Resolves as `read` does, or rejects
- * with `SearchDeadlineError` at the deadline, whichever comes first.
+ * Answer `count` slots with `run`, under a deadline of `deadlineMs` (none:
+ * `null`). Resolves with one payload per slot, when `run` is done or at the
+ * deadline, whichever comes first. A throw from `run` is a throw of the
+ * read: keep it for the caller's grammar and the operator's mistakes.
  */
-export async function underDeadline<T>(
+export async function answerEach(
   who: string,
-  ms: number,
-  locators: readonly string[],
-  read: (d: Deadlined) => Promise<T>,
-): Promise<T> {
+  count: number,
+  deadlineMs: number | null,
+  run: (slots: Slots) => Promise<void>,
+): Promise<unknown[]> {
+  const out: unknown[] = new Array(count).fill(OPEN);
   const controller = new AbortController();
+  let frozen = false;
   let waitingOn = "the search node";
-  let late: SearchDeadlineError | null = null;
-  let timer: number | undefined;
-  const expired = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      late = new SearchDeadlineError(who, waitingOn, ms, locators);
-      controller.abort(late);
-      reject(late);
-    }, ms);
-  });
-  const d: Deadlined = {
+  const slots: Slots = {
     signal: controller.signal,
+    open: (i) => out[i] === OPEN,
+    answer(i, payload) {
+      if (!frozen && out[i] === OPEN) out[i] = payload;
+    },
+    refuse(i, refusal) {
+      if (!frozen && out[i] === OPEN) out[i] = refusal;
+    },
+    fail(at, code, what, error) {
+      const refusal = searchRefusal(
+        code,
+        `${who}: ${what} failed: ${describeError(error)}`,
+        what,
+      );
+      for (const i of at) slots.refuse(i, refusal);
+    },
     wait(what, work) {
-      if (late !== null) return Promise.reject(late);
+      if (frozen) {
+        return Promise.reject(new Error(`${who}: past the deadline`));
+      }
       waitingOn = what;
       return work(controller.signal);
     },
   };
-  const running = read(d);
-  // Once the deadline has passed, what the read does next is nobody's.
-  running.catch(() => {});
+  let timer: number | undefined;
+  const late = deadlineMs === null ? null : new Promise<"late">((resolve) => {
+    timer = setTimeout(() => resolve("late"), deadlineMs);
+  });
+  const running = run(slots);
   try {
-    return await Promise.race([running, expired]);
+    const first = late === null
+      ? await running
+      : await Promise.race([running, late]);
+    if (first === "late") {
+      const refusal = searchRefusal(
+        "deadline",
+        `${who}: ${waitingOn} did not answer within the deadline of ${deadlineMs} ms`,
+        waitingOn,
+      );
+      for (let i = 0; i < count; i++) slots.refuse(i, refusal);
+      frozen = true;
+      controller.abort(new Error(refusal.refused.message));
+      // What the read does after the deadline is nobody's.
+      running.catch(() => {});
+      return out;
+    }
   } finally {
     clearTimeout(timer);
   }
+  frozen = true;
+  const left = out.findIndex((payload) => payload === OPEN);
+  if (left >= 0) throw new Error(`${who}: slot ${left} was left unanswered`);
+  return out;
 }

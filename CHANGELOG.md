@@ -2,6 +2,43 @@
 
 ## Unreleased
 
+### Changed — search: one locator's failure is that locator's
+
+b3nd-core's `read` answers one slot per locator and leaves what a slot holds to
+the client: "anything else … is encoded in the payload per the client's
+convention" (`ProtocolRead`). Search now has that convention.
+
+- **A refusal payload.** A search the node cannot answer now is answered in its
+  own slot with `{ refused: { code, message, waitingOn? } }`, never an array,
+  where an answer always is. Codes: `deadline`, `engine`, `store`, `unserved`,
+  `filling`. `isSearchRefusal`, `searchRefusal`, `SearchRefusal`,
+  `SearchRefusalCode` and `SEARCH_REFUSAL_CODES` are exported. Documented in
+  `PROTOCOLS.md`.
+- **What still throws.** A locator the node could never answer as configured:
+  the caller's grammar (`SearchError`, `INVALID_URI`: no words, an undeclared
+  `x-order`, a malformed `name@version`, `unnamed: "refuse"`, outside an FTS5
+  scope, rows with no store) and the operator's mistakes. A plain locator's
+  failure throws as before. A refusal is a search slot's convention only.
+- **Every node, and `declaredSearch`.** `neo4jSearch` (plain and ranked
+  statements apart; URIs answered before rows are read), `elasticsearchSearch`
+  (an error in one `_msearch` response refuses that search alone; URIs answered
+  before the round's store read), `ftsSearch`, `postingSearch` and `searchable`
+  refuse a failing search in its slot. `declaredSearch` refuses an index filling
+  (`filling`) or not served, never or retired (`unserved`), in its slot, where
+  it threw `SearchError` for the whole read; it reads each layer apart, and a
+  layer that throws has its own searches refused (`engine`) unless what it threw
+  is `INVALID_URI`.
+- **The deadline refuses slots, not the read.** At `deadlineMs`, searches
+  already answered keep their answers and the rest are refused with
+  `code: "deadline"` and `waitingOn`. `SearchDeadlineError`, added on this
+  branch and never released, is gone.
+- `searchable` sends the locators it passes through in a read of their own,
+  beside the searches' first round, where it sent them in the same read.
+- Over b3nd-move HTTP (0.21.0, checked) a refusal is that slot's JSON payload in
+  a `200`.
+- Not covered: behind a b3nd-core `Rig`, a route whose node throws (cannot be
+  reached) still rejects the whole read (`Promise.all`); that is a core change.
+
 ### Changed — search: a deadline on engine reads, deleted rows skipped
 
 Measured in the search arena: with Neo4j paused, a read of many locators hung

@@ -542,20 +542,24 @@ A paged search's cursor is the URI of the last row it returned, inside the same
 prefix, so a door that checks cursors as URIs under the root admits it. A ranked
 cursor is the same URI; the key it carries (`x-after`) is a number.
 
-A search that finds nothing answers an empty page. A search refused (outside an
-index's scope, no words, too many words) throws `SearchError`, which carries
-`code: "INVALID_URI"` and goes back over b3nd-move as a `400`. The two read
-differently on purpose: a caller learns its locator was wrong. A node that wants
-a miss and a wall to read the same, so that a refusal says nothing about what
-lies behind it, maps that refusal to an empty answer at its own door.
+A search that finds nothing answers an empty page. A search the caller got wrong
+(outside an index's scope, no words, too many words) throws `SearchError`, which
+carries `code: "INVALID_URI"`, and refuses the whole read: b3nd-core calls those
+programmer errors. The two read differently on purpose: a caller learns its
+locator was wrong. A node that wants a miss and a wall to read the same, so that
+a refusal says nothing about what lies behind it, maps that refusal to an empty
+answer at its own door.
 
-A node that talks to an engine outside the process (`elasticsearchSearch`,
-`neo4jSearch`) takes a required `deadlineMs`. A read the engine, or the store
-for rows, does not answer within it is refused with `SearchDeadlineError`, which
-names what it waited on and carries no `code` (a node failing, a 5xx), and the
-engine's request in flight is aborted. Like any failure of a read, it refuses
-every locator of the read: b3nd-core's `read` has no per-locator failure. See
-[OPERATING](OPERATING.md#a-stalled-engine).
+A search the node cannot answer now is refused in its own slot instead, and the
+other locators of the read answer: an engine that failed (`engine`), the store
+that failed to give rows (`store`), a deadline passed (`deadline`), an index not
+served or still filling (`unserved`, `filling`). The slot holds
+`{ refused: { code, message, waitingOn? } }`, which is never an array, where an
+answer always is; `isSearchRefusal(payload)` tells them apart. A node that talks
+to an engine outside the process (`elasticsearchSearch`, `neo4jSearch`) takes a
+required `deadlineMs`, and aborts the engine's request in flight when it passes.
+See [PROTOCOLS](PROTOCOLS.md#a-searchs-answer-or-its-refusal) for the convention
+and [OPERATING](OPERATING.md#a-stalled-engine) for what each node refuses.
 
 ## Where an index lives
 
