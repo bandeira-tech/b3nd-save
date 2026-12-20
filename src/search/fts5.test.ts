@@ -463,3 +463,122 @@ Deno.test("fts5 - backfill refuses what it cannot do as asked", async () => {
     db.close();
   }
 });
+
+Deno.test("fts5 - a scope template covers its holes' values, and a search under one of them", async () => {
+  const { db, inner, options, node } = await setup(jsonText, [
+    "mutable://app/orgs/{org}/{account}/notes/",
+  ]);
+  const ask = async (locator: string) =>
+    (await node.read<string[]>([locator]))[0][1];
+  try {
+    await node.receive([
+      ["mutable://app/orgs/o/u1/notes/1", { title: "cliente" }],
+      ["mutable://app/orgs/o/u2/notes/1", { title: "cliente" }],
+      ["mutable://app/orgs/o/u1/bookings/1", { title: "cliente" }],
+    ]);
+    assertEquals(
+      await ask("mutable://app/orgs/o/u1/notes/{id}?search=cli"),
+      ["mutable://app/orgs/o/u1/notes/1"],
+    );
+    assertEquals(
+      await ask(
+        "mutable://app/orgs/o/u2/notes/**?fn=find&format=uris&search=cli",
+      ),
+      ["mutable://app/orgs/o/u2/notes/1"],
+    );
+    // A hole where the account goes names records of every account.
+    await assertRejects(
+      () => ask("mutable://app/orgs/o/{account}/notes/{id}?search=cli"),
+      SearchError,
+    );
+    await assertRejects(
+      () => ask("mutable://app/orgs/o/u1/bookings/{id}?search=cli"),
+      SearchError,
+    );
+    const held = () =>
+      (db.prepare("SELECT uri FROM t_search_docs ORDER BY uri").all() as {
+        uri: string;
+      }[]).map(({ uri }) => uri);
+    assertEquals(held(), [
+      "mutable://app/orgs/o/u1/notes/1",
+      "mutable://app/orgs/o/u2/notes/1",
+    ]);
+
+    // Backfill lists from the template's head and keeps to what it covers.
+    await inner.receive([
+      ["mutable://app/orgs/p/u9/notes/7", { title: "cliente" }],
+      ["mutable://app/orgs/p/u9/bookings/7", { title: "cliente" }],
+    ]);
+    await backfillAll(inner, options, 2);
+    assertEquals(held(), [
+      "mutable://app/orgs/o/u1/notes/1",
+      "mutable://app/orgs/o/u2/notes/1",
+      "mutable://app/orgs/p/u9/notes/7",
+    ]);
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("fts5 - the engine is asked only about records under the search's own prefix", async () => {
+  const db = new Database(":memory:");
+  const plain = executorOf(db);
+  // Note every candidate the engine hands back.
+  const offered: string[] = [];
+  const executor: SqliteExecutor = {
+    query(sql, args) {
+      const result = plain.query(sql, args);
+      if (sql.includes(" MATCH ")) {
+        for (const row of result.rows) offered.push(row.uri as string);
+      }
+      return result;
+    },
+    transaction: (fn) => plain.transaction(() => fn(executor)),
+  };
+  provisionFtsSearch(executor, "t_search");
+  const kept = new Map<string, unknown>();
+  const node = ftsSearch({
+    receive: (outputs) =>
+      Promise.resolve(outputs.map(([uri, payload]) => {
+        kept.set(uri, payload);
+        return { accepted: true };
+      })),
+    read: <T = unknown>(locators: string[]) =>
+      Promise.resolve(
+        locators.map((l): Output<T> => [l, kept.get(l) as T]),
+      ),
+    observe: () => {
+      throw new Error("not here");
+    },
+    status: () => Promise.resolve({ status: "healthy" }),
+  }, {
+    executor,
+    textOf: jsonText,
+    scope: ["mutable://app/"],
+    table: "t_search",
+  });
+  try {
+    const records: Output[] = [];
+    for (let i = 0; i < 400; i++) {
+      // Common in every other account, in two of hers.
+      const mine = i % 20 === 0;
+      const title = mine ? (i % 40 === 0 ? "cliente" : "other") : "cliente";
+      records.push([
+        `mutable://app/orgs/o/${mine ? "her" : `u${i % 7}`}/notes/${i}`,
+        { title },
+      ]);
+    }
+    await node.receive(records);
+    const [[, got]] = await node.read<string[]>([
+      "mutable://app/orgs/o/her/notes/{id}?search=cliente",
+    ]);
+    assertEquals(got.length, 10);
+    assertEquals(offered.length > 0, true);
+    assertEquals(
+      offered.every((uri) => uri.startsWith("mutable://app/orgs/o/her/notes/")),
+      true,
+    );
+  } finally {
+    db.close();
+  }
+});

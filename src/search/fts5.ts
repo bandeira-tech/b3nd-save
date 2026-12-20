@@ -37,6 +37,15 @@
  *     before; `detail=none`, because a search asks for words, never for
  *     where they stand.
  *
+ * Beside its words, each record's FTS row holds a scope token for every
+ * "/"-ended prefix of its URI from the scope's prefix down (`scopeToken`),
+ * and a search asks for the token of its own literal prefix as well as for
+ * its words. One index serves every account of a Durable Object; without
+ * the token, a word rare in one account and common in the others had the
+ * engine read every other account's candidates (7,138 rows for 5 matches
+ * on a 16,000-record fixture; 10 with the token). The tokens live in the
+ * one FTS row, so they add no rows written.
+ *
  * The URI does not live in the FTS table as an `UNINDEXED` column. Nothing
  * can find a row of an FTS table by such a column without reading all of
  * them, so every rewrite and every delete read the whole index (10,000 rows
@@ -216,15 +225,91 @@ export function matchExpression(terms: string[]): string {
     .join(" AND ");
 }
 
+/** Written in front of every scope token; no indexed word starts with it. */
+export const SCOPE_MARK = "s";
+
+/**
+ * The token that stands for a "/"-ended prefix of URIs. A hash, so that a
+ * long prefix is one short token of letters and digits; two prefixes that
+ * share one only widen the candidates, which the range check narrows again.
+ */
+export function scopeToken(prefix: string): string {
+  // cyrb53: 53 bits, spread well enough that a clash is rare and harmless.
+  let h1 = 0xdeadbeef;
+  let h2 = 0x41c6ce57;
+  for (let i = 0; i < prefix.length; i++) {
+    const ch = prefix.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^
+    Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^
+    Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return SCOPE_MARK + (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
+}
+
+/** The text up to and with its last "/", or "" when it holds none. */
+function directory(uri: string): string {
+  return uri.slice(0, uri.lastIndexOf("/") + 1);
+}
+
+/**
+ * One entry of `scope`: a URI prefix, or a template whose holes are whole
+ * segments (`mutable://app/orgs/{org}/{account}/notes/`), which names one
+ * prefix per value of its holes.
+ */
+interface Root {
+  entry: string;
+  /** The literal text before the first hole: where a listing starts. */
+  head: string;
+  /** The prefix of this root that `uri` is under, or null. */
+  under(uri: string): string | null;
+}
+
+const HOLE = /^\{[A-Za-z_][A-Za-z0-9_]*\}$/;
+
+function root(entry: string, who: string): Root {
+  if (typeof entry !== "string") {
+    throw new Error(`${who}: a scope entry must be a string`);
+  }
+  if (!entry.includes("{")) {
+    return {
+      entry,
+      head: entry,
+      under: (uri) => uri.startsWith(entry) ? entry : null,
+    };
+  }
+  const segments = entry.split("/");
+  let pattern = "^";
+  segments.forEach((segment, i) => {
+    if (i > 0) pattern += "/";
+    if (HOLE.test(segment)) pattern += "[^/]+";
+    else if (segment.includes("{") || segment.includes("}")) {
+      throw new Error(
+        `${who}: a hole in a scope template must be a whole segment, like {account}: ${entry}`,
+      );
+    } else pattern += segment.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  });
+  const regex = new RegExp(pattern);
+  return {
+    entry,
+    head: entry.slice(0, entry.indexOf("{")),
+    under: (uri) => regex.exec(uri)?.[0] ?? null,
+  };
+}
+
 export interface FtsSearchOptions {
   /** The database the index lives in; it may be the one the records live in. */
   executor: SqliteExecutor;
   /** What a record says, as its protocol reads it. */
   textOf: TextOf;
   /**
-   * URI prefixes the index covers. Records under them are indexed; a search
-   * is answered only when everything it names is under one of them, and
-   * refused otherwise, since what is outside was never indexed.
+   * What the index covers: URI prefixes, or templates whose holes are whole
+   * segments (`mutable://app/orgs/{org}/{account}/notes/`). Records under
+   * them are indexed. A search is answered only when its literal prefix is
+   * under one of them, and refused otherwise, since what is outside was
+   * never indexed.
    */
   scope: string[];
   /** Name the index's tables start with (see `ftsSearchSchema`). */
@@ -257,6 +342,42 @@ function openIndex(options: FtsSearchOptions, who: string) {
     throw new Error(`${who}: scope must name at least one URI prefix`);
   }
   const t = tables(options.table);
+  const roots = scope.map((entry) => root(entry, who));
+
+  /**
+   * The prefix of the scope a URI is under, cut back to a "/": the
+   * shallowest one, when it is under more than one. Null when it is under
+   * none.
+   */
+  function base(uri: string): string | null {
+    let out: string | null = null;
+    for (const r of roots) {
+      const prefix = r.under(uri);
+      if (prefix === null) continue;
+      const dir = directory(prefix);
+      if (out === null || dir.length < out.length) out = dir;
+    }
+    return out;
+  }
+
+  /**
+   * The scope tokens of a record: one for each "/"-ended prefix of its URI
+   * from the scope's own prefix down, so a search can ask for the records
+   * under its literal prefix only.
+   */
+  function scopeTokens(uri: string): string[] {
+    const from = base(uri);
+    if (from === null) return [];
+    const out: string[] = [];
+    let at = from.length > 0 ? from.length : uri.indexOf("/") + 1;
+    while (at > 0) {
+      out.push(scopeToken(uri.slice(0, at)));
+      const next = uri.indexOf("/", at);
+      if (next < 0) break;
+      at = next + 1;
+    }
+    return out;
+  }
 
   /** What the index should hold for a record, as `receive` reads it. */
   function changeFor(uri: string, payload: unknown): Change {
@@ -301,7 +422,7 @@ function openIndex(options: FtsSearchOptions, who: string) {
           // hand back what an INSERT made.
           tx.query(
             `INSERT INTO "${t.fts}" (rowid, words) SELECT id, ? FROM "${t.docs}" WHERE uri = ?`,
-            [next.map(indexed).join(" "), uri],
+            [[...next.map(indexed), ...scopeTokens(uri)].join(" "), uri],
           );
         }
       }
@@ -330,8 +451,10 @@ function openIndex(options: FtsSearchOptions, who: string) {
   return {
     executor,
     scope,
+    roots,
     t,
-    covers: (uri: string) => scope.some((prefix) => uri.startsWith(prefix)),
+    covers: (uri: string) => base(uri) !== null,
+    base,
     changeFor,
     apply,
     ordersByCodePoint,
@@ -353,7 +476,12 @@ export function ftsSearch(
    */
   function find(asked: SearchLocator): string[] {
     const want = asked.limit === undefined ? Infinity : asked.limit + 1;
-    const match = matchExpression(asked.search.terms);
+    // The engine is asked only about records under the search's own
+    // prefix, cut back to a "/": every one of them holds that token, since
+    // the prefix is under the scope (see `answer`).
+    const dir = directory(asked.lower);
+    const match = matchExpression(asked.search.terms) +
+      (dir === "" ? "" : ` AND "${scopeToken(dir)}"`);
     const after = asked.cursor !== undefined &&
       compareUris(asked.cursor, asked.lower) >= 0;
     const start = after ? asked.cursor! : asked.lower;
@@ -417,7 +545,7 @@ export function ftsSearch(
 
   async function answer(locator: string): Promise<unknown> {
     const asked = parseSearchLocator(locator);
-    if (!scope.some((prefix) => asked.lower.startsWith(prefix))) {
+    if (index.base(asked.lower) === null) {
       throw new SearchError(
         `This index covers ${
           scope.join(", ")
@@ -538,7 +666,7 @@ export async function backfillFts(
   run: BackfillRun = {},
 ): Promise<BackfillResult> {
   const index = openIndex(options, "backfillFts");
-  const { executor, scope, t } = index;
+  const { executor, roots, t } = index;
   const budget = run.budget ?? Infinity;
   if (budget !== Infinity && (!Number.isInteger(budget) || budget < 1)) {
     throw new Error(
@@ -551,9 +679,12 @@ export async function backfillFts(
     );
   }
   // Each prefix once, none inside another, in order: then every record in
-  // scope is under exactly one of them, and they follow one another.
-  const prefixes = [...new Set(scope)]
-    .filter((p) => !scope.some((q) => q !== p && p.startsWith(q)))
+  // scope is under exactly one of them, and they follow one another. A
+  // template is listed from its literal head, and what is listed is indexed
+  // only where the scope covers it.
+  const heads = [...new Set(roots.map((r) => r.head))];
+  const prefixes = heads
+    .filter((p) => !heads.some((q) => q !== p && p.startsWith(q)))
     .sort(compareUris);
   for (const prefix of prefixes) {
     if (/[*?#{]/.test(prefix)) {
@@ -616,7 +747,11 @@ export async function backfillFts(
       for (const [uri, payload] of rows) {
         listed.add(uri);
         if (!held.has(uri)) held.set(uri, null);
-        changes.push(index.changeFor(uri, payload));
+        changes.push(
+          index.covers(uri)
+            ? index.changeFor(uri, payload)
+            : { uri, words: null },
+        );
       }
       for (const { uri } of heldRows) {
         if (!listed.has(uri)) changes.push({ uri, words: null });
