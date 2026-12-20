@@ -1,7 +1,7 @@
 /**
  * @module
  * One check every way of answering `?search=` must pass: a random corpus,
- * written and partly rewritten, then random searches under random
+ * written, partly rewritten and partly deleted, then random searches under random
  * templates, paged with random limits, each compared with what `matches`
  * says the answer is. The answer must be exact: nothing missing, nothing
  * extra, nothing twice, in ascending code-point order of URI.
@@ -37,6 +37,11 @@ export interface ConformanceOptions {
   globs?: boolean;
   /** Rewrite part of the corpus with new text before searching. */
   rewrite?: boolean;
+  /**
+   * Delete part of the corpus before searching, by writing `[uri, null]`,
+   * the delete of `receive`. What was deleted must stop being found.
+   */
+  deletes?: boolean;
 }
 
 /** The template every record of the corpus is written under. */
@@ -186,6 +191,17 @@ export async function searchConformance(
       }
     }
     await subject.write(again);
+  }
+
+  if (options.deletes ?? true) {
+    const gone: Output[] = [];
+    for (const uri of [...truth.keys()]) {
+      if (random() < 0.1) {
+        gone.push([uri, null]);
+        truth.delete(uri);
+      }
+    }
+    await subject.write(gone);
   }
 
   let found = 0;

@@ -74,13 +74,18 @@ Deno.test("jsonText - strings and numbers of a JSON payload, keys left out", () 
 
 function naive(
   textOf: Parameters<Parameters<typeof searchConformance>[0]>[0],
-  flaw?: "stale" | "unordered" | "sealed" | "noRefusal",
+  flaw?: "stale" | "unordered" | "sealed" | "noRefusal" | "undeleted",
 ) {
   const rows = new Map<string, unknown>();
   const history = new Map<string, unknown[]>();
   return Promise.resolve({
     write(outputs: Output[]) {
       for (const [uri, payload] of outputs) {
+        if (payload === null && flaw !== "undeleted") {
+          rows.delete(uri);
+          continue;
+        }
+        if (payload === null) continue;
         rows.set(uri, payload);
         history.set(uri, [...(history.get(uri) ?? []), payload]);
       }
@@ -144,7 +149,15 @@ Deno.test("searchConformance - the obvious subject passes", async () => {
   }
 });
 
-for (const flaw of ["stale", "unordered", "sealed", "noRefusal"] as const) {
+for (
+  const flaw of [
+    "stale",
+    "unordered",
+    "sealed",
+    "noRefusal",
+    "undeleted",
+  ] as const
+) {
   Deno.test(`searchConformance - a subject that is ${flaw} fails`, async () => {
     let failed = "";
     try {
@@ -161,6 +174,8 @@ for (const flaw of ["stale", "unordered", "sealed", "noRefusal"] as const) {
       unordered: /out of order|missing \["/,
       sealed: /extra \["/,
       noRefusal: /must be refused/,
+      // What was deleted is still found.
+      undeleted: /extra \["/,
     }[flaw];
     assertEquals(failed.startsWith("search conformance"), true, failed);
     assertEquals(why.test(failed), true, failed);
