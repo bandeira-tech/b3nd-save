@@ -1,0 +1,55 @@
+/**
+ * @module
+ * Search as a locator: `<template or listing>?search=<words>`, answered by
+ * a node placed in front of the node that keeps the records. See
+ * `./README.md` for what a match is, who knows a record's text, and how a
+ * door judges a search.
+ *
+ * Ways to answer, all held to `searchConformance`:
+ *
+ *   - `searchable`: scan what the locator names inside the node that
+ *     holds it. Writes nothing; reads the region; sends only matches.
+ *   - `ftsSearch`: an SQLite FTS5 index beside the store (D1, Durable
+ *     Objects, any SQLite with FTS5), filled on `receive` and by
+ *     `backfillFts`.
+ */
+
+export {
+  fold,
+  jsonText,
+  matches,
+  matchesWords,
+  MAX_TERMS,
+  MAX_WORD,
+  parseSearch,
+  type Search,
+  SEARCH_PARAM,
+  SearchError,
+  type TextOf,
+  words,
+} from "./text.ts";
+export {
+  answerPage,
+  compareUris,
+  isSearch,
+  literalScope,
+  parseSearchLocator,
+  type SearchLocator,
+} from "./locator.ts";
+export { searchable, type SearchableOptions } from "./scan.ts";
+export {
+  backfillFts,
+  type BackfillResult,
+  type BackfillRun,
+  FTS_LAYOUT,
+  ftsSearch,
+  type FtsSearchOptions,
+  ftsSearchSchema,
+  provisionFtsSearch,
+} from "./fts5.ts";
+export {
+  type ConformanceOptions,
+  CORPUS_TEMPLATE,
+  searchConformance,
+  type SearchSubject,
+} from "./conformance.ts";

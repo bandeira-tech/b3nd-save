@@ -19,6 +19,7 @@
     "./postgres": "./src/postgres/mod.ts",
     "./mongo": "./src/mongo/mod.ts",
     "./sqlite": "./src/sqlite/mod.ts",
+    "./search": "./src/search/mod.ts",
     "./fs": "./src/fs/mod.ts",
     "./ipfs": "./src/ipfs/mod.ts",
     "./s3": "./src/s3/mod.ts",

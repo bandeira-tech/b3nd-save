@@ -1,7 +1,7 @@
 # Search as a locator
 
-Status: work in progress on `feat/search`, built on the URI Template spike.
-Nothing outside `src/search/` imports it and it is not exported yet.
+Status: proposal on `feat/search`, built on the URI Template spike. Exported as
+`@bandeira-tech/b3nd-save/search` on this branch only; nothing is released.
 
 ## The ask
 
@@ -46,23 +46,52 @@ being there.
 search refuses the locator (`Unknown read param: search`) rather than ignoring
 the param and answering the whole listing. A search is answered only by a node
 that was put there to answer it, in front of the node that keeps the records.
-Three are being built, all to the same check:
+Each of these answers searches and nothing else, all held to the same check
+(`conformance.ts`):
 
-- **scan**: walk what the locator names inside the node that holds it, keep what
-  matches. Nothing new is written. Only matches cross the wire, but every record
-  in scope is still read where it is kept.
-- **postings**: an index kept as outputs: for each word of a record, an output
-  under an index root whose URI is the word and then the record's URI. A search
-  seeks through the posting lists of its words together, over ordered keys,
-  inside the range its template names, so it reads about as many keys as it
-  finds. Works on any store that lists in order. Whoever can read a record's
-  text writes its postings, so a client can index sealed records under blinded
-  words the node cannot read.
-- **engine**: the full-text index a backend already has (SQLite FTS5 on D1 and
-  Durable Objects), used to find candidates, checked against `text.ts`.
+- **scan** (`searchable`, `scan.ts`): walk what the locator names inside the
+  node that holds it and keep what matches. Nothing new is written. Only matches
+  cross the wire, but every record in scope is still read where it is kept,
+  unless the word is dense and a `limit` stops the walk early. Behind a node
+  that lists in code-point order (`ordered: true`) the walk starts at the cursor
+  and stops at `limit + 1` matches.
+- **engine** (`ftsSearch`, `fts5.ts`): an SQLite FTS5 index beside the store, in
+  the same database (D1, Durable Objects, any SQLite with FTS5). It holds words
+  already folded by `text.ts`, so the engine and the contract agree, and every
+  candidate is checked against `text.ts` before it is answered. Each record also
+  carries a token per `/`-ended prefix of its URI, and a search asks for its own
+  prefix's token, so a node shared by many members reads only the asking
+  member's matches. `scope` names what is indexed, as prefixes or templates with
+  whole-segment holes; a search wider than one scope entry is refused.
+  `backfillFts` fills an index from what the node already holds, a budget at a
+  time. An index made by another layout is refused, not searched.
+- **postings** (branch `feat/search-postings`): an index kept as plain outputs
+  under a root of its own, read by seeking through posting lists over ordered
+  keys. It runs on any store that lists in order, and a client that alone can
+  read a record's text can write its postings under blinded words. Its reads are
+  the cheapest of the three; its writes are not yet small enough for a store
+  that bills them.
 
-`locator.ts` reads a search locator and composes its pages, so each of the three
-answers searches and nothing else.
+## Measured
+
+On a fixture shaped like a production node: 16,302 records in one SQLite Durable
+Object (run locally), many members, one of them holding 2,000 notes and 3,000
+other records. Today, without search, every query reads both regions whole:
+8,305 rows and about 3.8 MB on the wire, whatever was asked. Rows read per
+search over that member's two regions, `limit=20`:
+
+| search                                   | scan  | engine | postings |
+| ---------------------------------------- | ----- | ------ | -------- |
+| no match                                 | 5,301 | 0      | 2        |
+| rare (4 matches)                         | 5,301 | 12     | 21       |
+| dense for her (800 matches)              | 3,363 | 124    | 75       |
+| rare for her, dense for other members    | 5,301 | 0      | 1        |
+| index rows written per new record        | 0     | 3      | ≈ 60     |
+| database size (11.2 MB without an index) | —     | 16.4   | 349.5    |
+
+Every answer in every column was exact. Wire bytes with `limit=20` were about 12
+KB or less in all three. For a node on SQLite with FTS5, the engine is the one
+to use; scan is the floor any node can offer.
 
 ## Doors
 
