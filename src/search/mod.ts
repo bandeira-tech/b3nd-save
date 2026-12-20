@@ -57,6 +57,9 @@ export {
   provisionFtsSearch,
 } from "./fts5.ts";
 export {
+  backfillPostings,
+  type BackfillPostingsResult,
+  type BackfillPostingsRun,
   compileLayout,
   decodeLeaf,
   encodeLeaf,
