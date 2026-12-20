@@ -190,7 +190,13 @@ async function measure(sorted: boolean) {
   };
   if (!sorted) body.settings = {};
   await executor.createIndex(index, body);
-  const search = elasticsearchSearch({ executor, index, store: client });
+  const search = elasticsearchSearch({
+    executor,
+    index,
+    store: client,
+    textOf: jsonText,
+    refresh: "wait_for",
+  });
 
   // ── writes ──
   const batch = 500;
@@ -203,7 +209,12 @@ async function measure(sorted: boolean) {
 
   // The same records again, in bulk, not waiting to be searchable: what
   // indexing costs without the refresh wait.
-  const quick = elasticsearchSearch({ executor, index, refresh: false });
+  const quick = elasticsearchSearch({
+    executor,
+    index,
+    textOf: jsonText,
+    refresh: false,
+  });
   let t = performance.now();
   for (let i = 0; i < corpus.length; i += batch) {
     await quick.receive(bytes(corpus.slice(i, i + batch)));

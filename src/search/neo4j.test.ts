@@ -153,6 +153,7 @@ Deno.test("neo4j - receive sends folded words, the last write of a URI, and dele
 Deno.test("neo4j - a write the graph refuses is answered as not accepted", async () => {
   const node = neo4jSearch({
     executor: { run: () => Promise.reject(new Error("down")) },
+    textOf: jsonText,
   });
   const results = await node.receive([["mutable://a/1", { t: "x" }]]);
   assertEquals(results[0].accepted, false);
@@ -161,7 +162,7 @@ Deno.test("neo4j - a write the graph refuses is answered as not accepted", async
 
 Deno.test("neo4j - read refuses before it asks the graph anything", async () => {
   const { calls, executor } = recording();
-  const node = neo4jSearch({ executor });
+  const node = neo4jSearch({ executor, textOf: jsonText });
   const refused = async (locators: string[]) => {
     const e = await assertRejects(() => node.read(locators), SearchError);
     assertEquals((e as SearchError).code, "INVALID_URI");
@@ -199,7 +200,7 @@ Deno.test("neo4j - a batch of searches is one statement per round, answers in in
       })));
     },
   };
-  const node = neo4jSearch({ executor });
+  const node = neo4jSearch({ executor, textOf: jsonText });
   const answers = await node.read([
     "mutable://r1/{id}?search=a",
     "mutable://r2/{id}?search=b&limit=1",
@@ -361,9 +362,9 @@ Deno.test({
             let runs = 0;
             do {
               ({ mark } = await backfillNeo4j(s.store, s.search, {
-                head: "mutable://app/",
+                prefix: "mutable://app/",
                 budget: 50,
-                mark,
+                from: mark,
               }));
               if (++runs > 1000) throw new Error("backfill does not finish");
             } while (mark !== null);
@@ -398,17 +399,17 @@ Deno.test({
     assertEquals(await ask("missed"), []);
     assertEquals(await ask("dropped"), ["mutable://app/n/2"]);
     const first = await backfillNeo4j(s.store, s.search, {
-      head: "mutable://app/",
+      prefix: "mutable://app/",
     });
     assertEquals(first, { mark: null, records: 2, removed: 1 });
     assertEquals(await ask("missed"), ["mutable://app/n/3"]);
     assertEquals(await ask("dropped"), []);
     const again = await backfillNeo4j(s.store, s.search, {
-      head: "mutable://app/",
+      prefix: "mutable://app/",
     });
     assertEquals(again.removed, 0);
     await assertRejects(() =>
-      backfillNeo4j(s.store, s.store, { head: "mutable://app/" })
+      backfillNeo4j(s.store, s.store, { prefix: "mutable://app/" })
     );
   },
 });

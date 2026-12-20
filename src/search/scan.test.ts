@@ -1,6 +1,6 @@
 /// <reference lib="deno.ns" />
 /**
- * `searchable(node)`: `?search=` answered by scanning, over the memory
+ * `searchable(node, { textOf: jsonText })`: `?search=` answered by scanning, over the memory
  * store and the SQLite store, through the four operations and nothing else.
  */
 
@@ -17,7 +17,7 @@ import { SqliteStore } from "../sqlite/store.ts";
 import type { SqliteExecutor } from "../sqlite/mod.ts";
 import { searchConformance, type SearchSubject } from "./conformance.ts";
 import { searchable, type SearchableOptions } from "./scan.ts";
-import type { TextOf } from "./text.ts";
+import { jsonText, type TextOf } from "./text.ts";
 
 const encoder = new TextEncoder();
 
@@ -70,7 +70,7 @@ async function memoryNode() {
 function subject(
   inner: ProtocolInterfaceNode,
   textOf: TextOf,
-  options: SearchableOptions = {},
+  options: Omit<SearchableOptions, "textOf"> = {},
 ): SearchSubject {
   const node = searchable(inner, { ...options, textOf });
   return {
@@ -147,7 +147,10 @@ function swapping(inner: ProtocolInterfaceNode): ProtocolInterfaceNode {
 }
 
 Deno.test("searchable: a node that does not list in code-point order is refused, not trusted", async () => {
-  const node = searchable(swapping(await memoryNode()), { ordered: true });
+  const node = searchable(swapping(await memoryNode()), {
+    ordered: true,
+    textOf: jsonText,
+  });
   await node.receive(asBytes([
     ["mutable://m/u1/a", { t: "ana" }],
     ["mutable://m/u2/a", { t: "ana" }],
@@ -187,7 +190,7 @@ function recording(inner: ProtocolInterfaceNode) {
 
 Deno.test("searchable: plain locators pass through, in one read per round with the searches", async () => {
   const { node: inner, rounds } = recording(await memoryNode());
-  const node = searchable(inner, { page: 2 });
+  const node = searchable(inner, { page: 2, textOf: jsonText });
   await node.receive(asBytes([
     ["mutable://m/notes/1", { t: "Ana dentist" }],
     ["mutable://m/notes/2", { t: "José" }],
@@ -243,7 +246,7 @@ Deno.test("searchable: plain locators pass through, in one read per round with t
 });
 
 Deno.test("searchable: a template answers rows with format=records, a listing URIs with format=uris", async () => {
-  const node = searchable(await memoryNode());
+  const node = searchable(await memoryNode(), { textOf: jsonText });
   await node.receive(asBytes([
     ["mutable://m/a/1", { t: "dentist" }],
     ["mutable://m/a/2", { t: "café" }],
@@ -279,7 +282,7 @@ Deno.test("searchable: sealed records are never found", async () => {
 });
 
 Deno.test("searchable: a refused search rejects the read", async () => {
-  const node = searchable(await memoryNode());
+  const node = searchable(await memoryNode(), { textOf: jsonText });
   for (
     const locator of [
       "mutable://m/{id}?search=",
@@ -294,7 +297,8 @@ Deno.test("searchable: a refused search rejects the read", async () => {
 });
 
 Deno.test("searchable: status says it answers searches", async () => {
-  const status = await searchable(await memoryNode()).status();
+  const status = await searchable(await memoryNode(), { textOf: jsonText })
+    .status();
   assert(typeof status.details?.search === "string");
 });
 
@@ -307,7 +311,7 @@ Deno.test("searchable: a page of a dense search reads far less than its region",
       `mutable://m/notes/${String(i).padStart(5, "0")}`,
       { t: i % 3 === 0 ? "nothing here" : "Ana dentist" },
     ]);
-    const node = searchable(inner, { ordered: true });
+    const node = searchable(inner, { ordered: true, textOf: jsonText });
     await node.receive(asBytes(records));
     await node.read(["mutable://m/notes/x"]); // the store's own questions
     const page = async (locator: string) => {
@@ -335,7 +339,7 @@ Deno.test("searchable: a page of a dense search reads far less than its region",
     assert(second.rows < 50, `read ${second.rows} rows for the second page`);
 
     // For scale: in any order, nothing can be ruled out unread.
-    const anyOrder = searchable(inner);
+    const anyOrder = searchable(inner, { textOf: jsonText });
     meter.rows = 0;
     await anyOrder.read(["mutable://m/notes/{id}?search=dent&limit=5"]);
     assert(meter.rows >= 5000, `read ${meter.rows}`);

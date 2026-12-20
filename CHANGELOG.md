@@ -14,12 +14,13 @@ rows (`format=uris` for URIs).
 A record matches when every word of the search starts some word of its text,
 compared without case, accents or compatibility forms (`text.ts`). A search with
 no words, or more than eight, is refused. What a record's text is comes from its
-protocol, as a `TextOf`; `jsonText` (the strings and numbers of a JSON payload)
-is the default.
+protocol, as a `TextOf`, which every way of answering requires; `jsonText` (the
+strings and numbers of a JSON payload) is offered, never assumed.
 
 `search` is not a read param of `./url`, so a store still refuses it
 (`Unknown read param: search`, `INVALID_URI`) instead of answering a whole
-region. It is answered by a node put in front of the store, one of three:
+region. It is answered by a node put in front of the store, or by a search node
+beside it:
 
 - `searchable`: scans the region the locator names, inside the node that holds
   it. Writes nothing. Behind a store that lists in code-point order
@@ -34,6 +35,21 @@ region. It is answered by a node put in front of the store, one of three:
 - `indexing` + `postingSearch`: postings kept as plain outputs under a root of
   their own, read by seeking. Any store that lists in order; a client can write
   them under blinded words. Cheapest to read, dearest to write.
+- `elasticsearchSearch`: a search node beside the store, over an Elasticsearch
+  index (injected executor: `createIndex`, `bulk`, `msearch`). Words are folded
+  by `text.ts`, not by an analyzer, so it answers the same rows. A batch of
+  searches is one `_msearch` per round. `refresh` is required: read your own
+  writes (`"wait_for"`) or write fast (`false`). `provisionElasticsearchSearch`,
+  `backfillElasticsearchSearch`.
+- `neo4jSearch`: a search node beside the store, over a Neo4j graph of the URI
+  tree and its words (injected executor: `run(cypher, params)`). Ordered by
+  `orderKey(uri)`, because Neo4j compares strings by UTF-16 unit. A batch of
+  searches is one statement per round. `provisionNeo4jSearch`, `backfillNeo4j`.
+
+A search node answers which URIs match and reads rows from the store it is
+given, so a row is never a stale copy. It has no auth: only the rig should reach
+it. A write it missed is found again after a backfill
+(`{ prefix, from, budget }`, resumable by the mark it returns).
 
 Every one is held to `searchConformance`, a seeded check that writes a random
 corpus, rewrites and deletes part of it, and asks random searches over random

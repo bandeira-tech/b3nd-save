@@ -29,6 +29,10 @@ over one tenant's two regions (see [`README.md`](README.md#measured)):
   early. Behind a store that lists in code-point order, pass `ordered: true`.
 - Use postings when the store is not SQLite, or when only the client can read a
   record's text. Its reads are the cheapest; its writes are dear.
+- Use a search node (Elasticsearch, Neo4j) when search should run as a service
+  of its own beside the store: to compare engines on the same data, to search
+  across stores, or to keep search load off the store. See
+  [Search nodes beside the store](#search-nodes-beside-the-store).
 
 ## Scan
 
@@ -314,13 +318,120 @@ const [[, uris]] = await reader.read([
   checked against the record's leaf, so answers stay exact, but stale postings
   stay too. `indexRecord` reports them as `stale`; nothing compacts them yet.
 
+## Search nodes beside the store
+
+`elasticsearchSearch` and `neo4jSearch` are not wrappers in front of a store;
+each is a node of its own that keeps a projection of the store's records. A rig
+gives every write to both, and gives `?search=` reads to the search node. Rows
+come from the store: a search node answers which URIs match, then reads those
+records from the store it was given, so a row is never a stale copy.
+
+```ts
+import type { Output } from "@bandeira-tech/b3nd-core/types";
+import { MemoryStore } from "@bandeira-tech/b3nd-save/memory";
+import { mapToBytes, SaveClient } from "@bandeira-tech/b3nd-save/clients";
+import { BYTES_ENTITY } from "@bandeira-tech/b3nd-save/entity";
+import {
+  backfillElasticsearchSearch,
+  elasticsearchSearch,
+  type ElasticsearchSearchExecutor,
+  isSearch,
+  jsonText,
+  provisionElasticsearchSearch,
+} from "@bandeira-tech/b3nd-save/search";
+
+// Yours to write: three calls against the Elasticsearch REST API
+// (createIndex, bulk, msearch). tests/helpers/ has one over fetch.
+declare const executor: ElasticsearchSearchExecutor;
+
+const store = new MemoryStore();
+await store.provisionEntity(store.entitySupport(BYTES_ENTITY));
+const records = new SaveClient(mapToBytes, BYTES_ENTITY, store);
+
+await provisionElasticsearchSearch(executor, "notes-search");
+const options = {
+  executor,
+  index: "notes-search",
+  textOf: jsonText, // the protocol's TextOf; see PROTOCOLS.md
+  store: records, // where rows are read from
+  refresh: "wait_for" as const, // or false: faster writes, later answers
+};
+const search = elasticsearchSearch(options);
+
+// The store first: a record the store refused is never indexed.
+async function receive(outputs: Parameters<typeof records.receive>[0]) {
+  const kept = await records.receive(outputs);
+  await search.receive(outputs.filter((_, i) => kept[i].accepted));
+  return kept;
+}
+
+// One read may mix searches and plain locators: split, ask, put back in order.
+async function read(locators: string[]): Promise<Output[]> {
+  const asks = locators.filter(isSearch);
+  const plain = locators.filter((l) => !isSearch(l));
+  const found = asks.length ? await search.read(asks) : [];
+  const kept = plain.length ? await records.read(plain) : [];
+  let s = 0;
+  let p = 0;
+  return locators.map((l) => isSearch(l) ? found[s++] : kept[p++]);
+}
+
+// Records written before the node was there, or writes it missed.
+let mark: string | null = null;
+do {
+  ({ mark } = await backfillElasticsearchSearch(records, options, {
+    prefix: "mutable://app/",
+    from: mark ?? undefined,
+    budget: 1000,
+  }));
+} while (mark !== null);
+
+const note = new TextEncoder().encode(
+  JSON.stringify({ t: "dentist on friday" }),
+);
+await receive([["mutable://app/orgs/o/u1/notes/1", note]]);
+const [[, uris]] = await read([
+  "mutable://app/orgs/o/u1/notes/{id}?search=dent&limit=20",
+]);
+```
+
+`neo4jSearch({ executor, textOf, store })` mounts the same way, with a
+`Neo4jExecutor` (`run(cypher, params)`, for example over the Query API at
+`/db/neo4j/query/v2`), `provisionNeo4jSearch(executor)` for its constraints, and
+`backfillNeo4j(records, search, { prefix, from, budget })` to repair it.
+
+What to know before running one:
+
+- **It has no auth, and it holds every record's words.** A search node trusts
+  whoever reaches it. Put it where only the rig reaches it: no public route, no
+  port open beyond the rig's network. Owner isolation is the door's, in front of
+  the rig; the search node never sees a key.
+- **A write the search node missed is not findable** until a backfill repairs
+  it. The store keeps the record and the node does not; `receive` above returns
+  what the store kept, so the caller does not learn of the miss. Run the
+  backfill after an outage of the node, or on a schedule. A record the node
+  still holds after the store dropped it is not answered as a row (rows come
+  from the store) and is taken out by the next backfill; a URIs-only answer can
+  still name it until then.
+- **A batch is one round trip.** An omnibar's read of one search locator per
+  root (each checked by the door) is one `_msearch` or one Cypher statement per
+  round, and each locator keeps its own `limit` and `cursor`.
+- **`refresh` (Elasticsearch) is a choice, not a default.** `"wait_for"` reads
+  its own writes and waits out the index's refresh interval (about a second for
+  a single write); `false` costs 0.07 ms a record in bulk and answers late.
+- **Neo4j's weak case** is a word rare under the asker's prefix and common
+  elsewhere: it keeps no word list per owner (measured: 8,771 db hits, 12 ms
+  p50). Elasticsearch filters by scope first and answers it in 21 docs.
+- Measured numbers for both: [`README.md`](README.md#measured).
+
 ## Where the index lives
 
 Never under a root a client lists: every listing of that root (a page, a count,
 an export) would carry the index too. FTS5 keeps its index in tables beside the
-store's, outside every URI. Postings go under a root of their own, beside the
-scope and inside the same walls (`<account>/.search/notes` for
-`<account>/notes/`), so a door that admits `<account>/` admits both.
+store's, outside every URI. A search node keeps its index in another service,
+outside every URI too, reachable only from the rig. Postings go under a root of
+their own, beside the scope and inside the same walls (`<account>/.search/notes`
+for `<account>/notes/`), so a door that admits `<account>/` admits both.
 
 ## Doors
 
@@ -369,6 +480,9 @@ its own refusals to an empty answer.
 
 ## Not covered yet
 
+- Ranking. Answers come in URI order. A ranked order (relevance, recency) would
+  be a declared extension whose rows equal the floor's in any order, with a
+  cursor that stays stable while writes land; nothing here builds it.
 - D1 is untested. FTS5 there should behave as in a Durable Object; nothing has
   checked it.
 - A finished backfill cannot skip the listing: a rerun reads the whole scope. A

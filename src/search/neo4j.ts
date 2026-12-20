@@ -89,7 +89,7 @@ import {
   parseSearchLocator,
   type SearchLocator,
 } from "./locator.ts";
-import { jsonText, SearchError, type TextOf, words } from "./text.ts";
+import { SearchError, type TextOf, words } from "./text.ts";
 
 /** Runs one Cypher statement and hands back its rows as objects. */
 export interface Neo4jExecutor {
@@ -106,8 +106,8 @@ export interface Neo4jRecordSource {
 
 export interface Neo4jSearchOptions {
   executor: Neo4jExecutor;
-  /** What a record says, as its protocol reads it. Default `jsonText`. */
-  textOf?: TextOf;
+  /** What a record says, as its protocol reads it. Required. */
+  textOf: TextOf;
   /** Where rows are read from when a search asks for rows. */
   store?: Neo4jRecordSource;
   /**
@@ -339,7 +339,10 @@ export function neo4jSearch(
   if (!executor || typeof executor.run !== "function") {
     throw new Error("neo4jSearch: executor is required");
   }
-  const textOf = options.textOf ?? jsonText;
+  const textOf = options.textOf;
+  if (typeof textOf !== "function") {
+    throw new Error("neo4jSearch: textOf is required");
+  }
   const page = Math.max(1, Math.floor(options.page ?? 256));
 
   /** Run every pending search to its page, one statement per round. */
@@ -529,15 +532,15 @@ export function neo4jSearch(
 }
 
 export interface BackfillNeo4jRun {
-  /** The literal prefix to replay, listed as `<head>**`. */
-  head: string;
+  /** The literal prefix to replay, listed as `<prefix>**`. */
+  prefix: string;
   /**
    * Stop at the first page boundary after this many records have been
-   * listed. Without it, the run goes to the end of `head`.
+   * listed. Without it, the run goes to the end of `prefix`.
    */
   budget?: number;
   /** Go on after this URI: the mark a run before this one returned. */
-  mark?: string | null;
+  from?: string | null;
 }
 
 export interface BackfillNeo4jResult {
@@ -553,16 +556,20 @@ export interface BackfillNeo4jResult {
 const BACKFILL_PAGE = 200;
 
 /**
- * Bring a search node in step with what `store` holds under `head`: after
+ * Bring a search node in step with what `store` holds under `prefix`: after
  * a write the store kept and the node missed, or for records written
  * before the node was there.
  *
  *     let mark: string | null = null;
  *     do {
- *       ({ mark } = await backfillNeo4j(store, search, { head, budget: 1000, mark }));
+ *       ({ mark } = await backfillNeo4j(store, search, {
+ *         prefix,
+ *         budget: 1000,
+ *         from: mark,
+ *       }));
  *     } while (mark !== null);
  *
- * It lists `<head>**` from the store a page at a time, in code-point order
+ * It lists `<prefix>**` from the store a page at a time, in code-point order
  * (the order a store's listing and cursor use), and gives each page to
  * the node's `receive`, which writes the same words a live write would.
  * Over the same stretch of URIs it reads what the graph holds, and takes
@@ -577,10 +584,10 @@ export async function backfillNeo4j(
   if (inner === undefined) {
     throw new Error("backfillNeo4j: node must be made by neo4jSearch");
   }
-  const { head } = run;
+  const head = run.prefix;
   if (typeof head !== "string" || /[*?#{]/.test(head)) {
     throw new Error(
-      `backfillNeo4j: head must be a literal prefix, with no wildcard: ${head}`,
+      `backfillNeo4j: prefix must be literal, with no wildcard: ${head}`,
     );
   }
   const budget = run.budget ?? Infinity;
@@ -589,9 +596,9 @@ export async function backfillNeo4j(
       `backfillNeo4j: budget must be a whole number above 0: ${budget}`,
     );
   }
-  let mark = run.mark ?? null;
+  let mark = run.from ?? null;
   if (mark !== null && !mark.startsWith(head)) {
-    throw new Error(`backfillNeo4j: mark ${mark} is not under ${head}`);
+    throw new Error(`backfillNeo4j: from ${mark} is not under ${head}`);
   }
   const end = upperBound(head);
   let records = 0;

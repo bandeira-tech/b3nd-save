@@ -35,10 +35,10 @@ partly rewritten, searched under random templates with random pages.
 
 The protocol, never the store. A store keeps payloads it does not read. A
 protocol says what a record's text is with a `TextOf`
-(`(uri, payload) => string | null`); `jsonText`, the default, takes the strings
-and numbers of a JSON payload. `null` means a search cannot reach the record (a
-sealed payload): such a record is never found, which is not the same as it not
-being there.
+(`(uri, payload) => string | null`), and every strategy requires one; none
+assumes it. `jsonText` takes the strings and numbers of a JSON payload. `null`
+means a search cannot reach the record (a sealed payload): such a record is
+never found, which is not the same as it not being there.
 
 ## Who answers
 
@@ -77,6 +77,19 @@ Each of these answers searches and nothing else, all held to the same check
   Each output is a store row, and the SQLite store keeps a second index on `uri`
   that triples what a row costs to write (dropped for new tables on
   `perf/sqlite-one-index`).
+- **elasticsearch** (`elasticsearchSearch`, `elasticsearch.ts`): a projection
+  beside the store. One document per URI (id: a hash of it) with the record's
+  words as keywords, folded by `text.ts` (no Elasticsearch analyzer is used),
+  and a keyword per "/"-ended ancestor for the scope. Each search word is a
+  `prefix` query on the words; the scope is a `term` filter; pages follow
+  `search_after` on `uri`, whose keyword order is code-point order. A batch of
+  search locators is one `_msearch` per round. Rows are read from the store and
+  checked again there, so a row is never a stale copy. `refresh` is the caller's
+  choice: `"wait_for"` reads its own writes and costs up to the refresh interval
+  per write; `false` is fast and answers late. A lone surrogate in a URI is
+  refused (Elasticsearch would store it as U+FFFD).
+  `backfillElasticsearchSearch` repairs what the index missed. It has no auth
+  and holds every record's words: the rig reaches it, nothing public does.
 - **graph** (`neo4jSearch`, `neo4j.ts`): a projection beside the store, not in
   front of it. The URI tree is the graph (`(:Folder)-[:HOLDS]->(:Folder|:Doc)`)
   and each doc says its words (`(:Doc)-[:SAYS]->(:Word)`), folded by `text.ts`
@@ -147,6 +160,27 @@ rare under one owner and common under the others is the graph's weak case: it
 keeps no word list per owner, so after a walk of `page` docs it reads the word's
 every edge. The scope tokens of FTS5 are what answer that case.
 
+The Elasticsearch node was measured the same way, against Elasticsearch 8.15
+single-node in a local container (`tests/search-es-measure.ts`): 10,000 records
+under many owners, one holding 2,000; 100 runs each. The index is sorted on
+`uri`, so a page in URI order stops early.
+
+| search                     | matches here / all | docs iterated | p50 ms | p95 ms |
+| -------------------------- | ------------------ | ------------- | ------ | ------ |
+| absent                     | 0 / 0              | 5             | 0.76   | 1.14   |
+| rare                       | 3 / 20             | 23            | 0.84   | 2.97   |
+| dense, `limit=20`          | 1,740 / 8,685      | 138           | 0.90   | 1.27   |
+| rare here, dense elsewhere | 3 / 3,262          | 21            | 0.79   | 3.19   |
+
+Each search filters on the locator's scope as a keyword term before it matches
+words, so the case the graph finds hard costs no more than a rare word. Without
+the index sort the dense search iterated 7,356 docs instead of 138. The index
+took 4.1 MB (about 414 bytes a record). Writing 500 records at a time cost 2.1
+ms a record with `refresh: "wait_for"` and 0.07 ms with `refresh: false`; one
+record at a time with `"wait_for"` waits out the refresh interval, about a
+second. The two containers shared one virtual machine, so p95 is noisy, and the
+timings are a local network hop, not a deployed one.
+
 ## Doors
 
 A search answers inside its locator's literal prefix and nowhere else:
@@ -198,11 +232,11 @@ regions is the protocol's to choose.
 
 ## What a protocol's text is
 
-`jsonText` is a default, not a recommendation. Measured on a real app it also
-takes ids and timestamps, so a one-letter search found every note. An app says
-what its records' text is, and returns `""` or `null` for the leaves that are
-not records (a status sibling, a link, an aggregate that repeats its children's
-text and would match every search).
+`jsonText` is offered, never assumed, and it is not a recommendation. Measured
+on a real app it also takes ids and timestamps, so a one-letter search found
+every note. An app says what its records' text is, and returns `""` or `null`
+for the leaves that are not records (a status sibling, a link, an aggregate that
+repeats its children's text and would match every search).
 
 ## More
 

@@ -74,7 +74,7 @@ import {
   parseSearchLocator,
   type SearchLocator,
 } from "./locator.ts";
-import { jsonText, matches, SearchError, type TextOf, words } from "./text.ts";
+import { matches, SearchError, type TextOf, words } from "./text.ts";
 
 /** When a write becomes visible to searches. `"wait_for"`: before it returns. */
 export type ElasticsearchRefresh = boolean | "wait_for";
@@ -135,8 +135,8 @@ export interface ElasticsearchSearchOptions {
   executor: ElasticsearchSearchExecutor;
   /** The index, made by `provisionElasticsearchSearch`. */
   index: string;
-  /** What a record says, as its protocol reads it. Default `jsonText`. */
-  textOf?: TextOf;
+  /** What a record says, as its protocol reads it. Required. */
+  textOf: TextOf;
   /**
    * Where rows come from: any node that reads URIs. Without it, a search
    * that asks for rows (`format=records`, or a glob listing's default) is
@@ -145,8 +145,12 @@ export interface ElasticsearchSearchOptions {
   store?: ProtocolRead;
   /** The most hits asked of the engine per search per round. Default 256. */
   page?: number;
-  /** When a `receive` becomes visible to searches. Default `"wait_for"`. */
-  refresh?: ElasticsearchRefresh;
+  /**
+   * When a `receive` becomes visible to searches. Required: `"wait_for"`
+   * reads its own writes and costs up to the index's refresh interval per
+   * write (about a second); `false` is fast and answers late.
+   */
+  refresh: ElasticsearchRefresh;
 }
 
 /** The mapping and settings `provisionElasticsearchSearch` creates. */
@@ -240,9 +244,12 @@ function settle(options: ElasticsearchSearchOptions, who: string) {
   const { executor } = options;
   if (!executor) throw new Error(`${who}: executor is required`);
   checkIndex(options.index, who);
-  const textOf = options.textOf ?? jsonText;
+  const textOf = options.textOf;
   if (typeof textOf !== "function") {
-    throw new Error(`${who}: textOf must be a function`);
+    throw new Error(`${who}: textOf is required`);
+  }
+  if (options.refresh === undefined) {
+    throw new Error(`${who}: refresh is required`);
   }
   const page = Math.min(
     10_000,
@@ -254,7 +261,7 @@ function settle(options: ElasticsearchSearchOptions, who: string) {
     textOf,
     store: options.store,
     page,
-    refresh: options.refresh ?? "wait_for" as ElasticsearchRefresh,
+    refresh: options.refresh,
   };
 }
 

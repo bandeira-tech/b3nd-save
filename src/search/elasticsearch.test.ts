@@ -39,7 +39,7 @@ import {
   searchScopes,
 } from "./elasticsearch.ts";
 import { compareUris, isSearch } from "./locator.ts";
-import { SearchError, type TextOf } from "./text.ts";
+import { jsonText, SearchError, type TextOf } from "./text.ts";
 
 const encoder = new TextEncoder();
 
@@ -170,7 +170,7 @@ function subjectOf(
 async function setup(
   executor: ElasticsearchSearchExecutor,
   index: string,
-  textOf?: TextOf,
+  textOf: TextOf = jsonText,
   extra: Partial<ElasticsearchSearchOptions> = {},
 ) {
   const store = await memoryNode();
@@ -180,6 +180,7 @@ async function setup(
     index,
     textOf,
     store,
+    refresh: "wait_for",
     ...extra,
   };
   const search = elasticsearchSearch(options);
@@ -296,7 +297,12 @@ Deno.test("elasticsearch search: anything but a search is refused", async () => 
 
 Deno.test("elasticsearch search: rows need a store; URIs do not", async () => {
   const fake = fakeExecutor();
-  const search = elasticsearchSearch({ executor: fake, index: "t" });
+  const search = elasticsearchSearch({
+    executor: fake,
+    index: "t",
+    textOf: jsonText,
+    refresh: "wait_for",
+  });
   await search.receive([[`${NOTES}1`, { t: "ana" }]]);
   const [[, uris]] = await search.read([`${NOTES}{id}?search=an`]);
   assertEquals(uris, [`${NOTES}1`]);

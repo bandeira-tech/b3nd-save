@@ -47,11 +47,14 @@ import {
   parseSearchLocator,
   type SearchLocator,
 } from "./locator.ts";
-import { jsonText, matches, type TextOf } from "./text.ts";
+import { matches, type TextOf } from "./text.ts";
 
 export interface SearchableOptions {
-  /** What a record's text is. Default `jsonText`. */
-  textOf?: TextOf;
+  /**
+   * What a record's text is, as its protocol reads it. Required: no text
+   * is right for every protocol (`jsonText` is one choice among others).
+   */
+  textOf: TextOf;
   /** The most records asked of the node behind in one read. Default 256. */
   page?: number;
   /**
@@ -287,10 +290,13 @@ function scanning(
 /** Wrap a node so it also answers `?search=` locators, by scanning. */
 export function searchable(
   inner: ProtocolInterfaceNode,
-  options: SearchableOptions = {},
+  options: SearchableOptions,
 ): ProtocolInterfaceNode {
+  if (typeof options?.textOf !== "function") {
+    throw new Error("searchable: textOf is required");
+  }
   const settled: Required<SearchableOptions> = {
-    textOf: options.textOf ?? jsonText,
+    textOf: options.textOf,
     page: Math.max(1, Math.floor(options.page ?? 256)),
     ordered: options.ordered ?? false,
   };

@@ -186,7 +186,7 @@ const store = new SaveClient(mapToBytes, BYTES_ENTITY, memory);
 const search = neo4jSearch({ executor, textOf: jsonText, store });
 
 const encoder = new TextEncoder();
-const bytes = (o: Output[]): Output[] =>
+const bytes = (o: Output[]): Output<Uint8Array>[] =>
   o.map(([u, p]) => [u, encoder.encode(JSON.stringify(p))]);
 const BATCH = 500;
 let storeMs = 0;
