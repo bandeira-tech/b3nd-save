@@ -69,11 +69,12 @@ const fanout = new AsyncLocalStorage<{ nodes: Set<string> }>();
 await route();
 
 /**
- * A `Rig`'s `receive` answers at the pipeline stage: the write to the app's
- * node goes on in the background, and a node that is down only fires a
- * `route:error`. Answered as is, a write to a dead node would be lost and
- * acknowledged. So the rig waits for `settled` and refuses what a route
- * refused, and the writer tries again.
+ * `await rig.receive(...)` is an unsettled ack, by design in b3nd-core: it
+ * resolves at the pipeline stage, and the routes to the nodes settle in the
+ * background, reported as events on the operation handle. Taken as is, a
+ * write to a dead node would be acknowledged and lost. So this waits for
+ * `op.settled`, collects `route:error` from the handle, and refuses what a
+ * route refused, and the writer tries again.
  */
 async function receive(
   outputs: Parameters<ProtocolInterfaceNode["receive"]>[0],

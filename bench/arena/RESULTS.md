@@ -367,10 +367,14 @@ keystrokes still answered in full. A rig that answered per locator, as
 `fix/search-partial` does for a node, would turn "nothing" into "everything but
 notes", as A shows. Two more things the rig taught:
 
-- `Rig.receive` acknowledges at its pipeline stage and writes to the nodes in
-  the background, so a write to a dead node was acknowledged and lost (52
-  targets came out wrong in a first run). The arena's rig waits for `op.settled`
-  and refuses what a route refused (`b/rig.ts`).
+- `await rig.receive(...)` is an unsettled ack, by design in b3nd-core: it
+  resolves when the rig's pipeline has accepted the write, and the routes to the
+  nodes settle in the background, their outcomes reported as events on the
+  operation handle. A writer that takes that ack as "stored" loses a write to a
+  dead node without knowing (52 targets came out wrong in a first run that did).
+  The arena's rig uses the core API for the settled outcome: it awaits
+  `op.settled`, listens for `route:error` on the handle, and refuses what a
+  route refused, so the writer tries again (`b/rig.ts`).
 - A stalled node holds every read that reaches it until the client's 10 s
   timeout, on A as on B; A still shows the other apps when the timeout fires.
 
