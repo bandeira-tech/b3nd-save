@@ -56,8 +56,8 @@ a read's wait on Elasticsearch or Neo4j), `--timeout-ms` (10000),
 `--failures=on|off`, `--fifth=on|off`, `--hold=on` (keep it up after the run),
 `--suite=engines|strategies|reshard`, `--move=released|nested|nested-large`,
 `--move-mode=dual|catchup`, `--around-ms` (30000, the checker's window before
-and after each move), `--move-page` (500 rows per page), `--cleanup=on` (remove the run's own
-`/tmp/arena/<run>` once its results are written). A run writes
+and after each move), `--move-page` (500 rows per page), `--cleanup=on` (remove
+the run's own `/tmp/arena/<run>` once its results are written). A run writes
 `results/<run>.json`; the run drops its Elasticsearch indexes when it ends.
 
 ## The world
@@ -106,6 +106,220 @@ agents' work.
   driver's own record of every write, read through each declaration and
   `matches` (the b3nd definition: every search word starts a word of the record,
   folded).
+
+## Round 4: moving data between live nodes
+
+Rounds 1 to 3 measured fixed layouts. Round 4 moves a URI prefix from one live
+node to another under the arena's full read and write load, so a layout can
+change while it serves. **`receive` is fire-and-forget; settlement is confirmed
+by `read` or `observe`.** Every step below confirms what it sent by reading it
+back.
+
+The move (`b/reshard.ts`, driven by `--suite=reshard` in `driver/arena.ts`),
+with node operations only:
+
+1. **Start** the new node, empty but for the declarations.
+2. **Dual-write.** The new node's patterns join the rig's routes after the old
+   node's. Reads still go to the old node (first match), every write goes to
+   both (every match), and a removal goes to both.
+3. **Copy.** The prefix is read from the old node in pages
+   (`<prefix>**?fn=find&limit=500`, following each page's cursor slot). Each
+   page is sent to the new node (`receive`, through a one-route b3nd-core
+   `Rig`), then its URIs are read back from the new node before the next page
+   goes. A row still absent after 2 s is read again at the source and sent
+   again, unless the source no longer holds it. `op.settled` is timed but never
+   waited on.
+4. **Reconcile.** Both nodes are paged, and every URI where they differ is read
+   again on both and set to the old node's version (a send, or a removal in the
+   new node's process). Passes repeat until one reads both sides equal.
+5. **In step and findable.** The new node's followers have nothing pending, and
+   every moved record is found by searching the new node directly: each record
+   is searched by a word of its own text, about 400 to 2,300 searches at 1×.
+6. **Flip.** The old node's patterns lose the prefix (b3nd patterns have no
+   "except", so the shared node now lists the apps it keeps). The rig rereads
+   its routes.
+7. **Retire.** The old copy is paged and removed in the old node's own process
+   (its in-process worker). It never goes over HTTP. A second pass takes any
+   write sent under the old routes.
+
+Two moves per run. **Notes off the shared node** (S-shared → a notes node: every
+place's `notes/` prefix, 82 places at 1×). **Two shards grow to four**
+(S-shard2: places whose hash mod 4 is 2 or 3 move to shard3 and shard4, half of
+each shard's places, whole places with every app, leaf and fold). A2 runs beside
+them as the machine's control. Each move has 30 s of checking before, the move
+itself, then 30 s after.
+
+**Why dual-write and not a catch-up pass after the flip.** Mutable URIs carry no
+version. A catch-up from the old node after the flip cannot tell an old write
+from a newer one that landed on the new node since, and cannot tell a removal on
+the old node from a record written to the new one. With dual-write, the old node
+stays a complete source until the flip, and the new node is read against it
+until the two are equal, before anything depends on the new node alone. The
+arena also runs the catch-up design as a control (`--move-mode=catchup`: copy
+with writes on the old node only, flip, then one pass that copies whatever
+differs), and measures what it loses.
+
+**What "lost" is.** After each move, and again after the run with writers
+stopped, the new owner's whole store under the moved scope is read back and
+compared with the driver's truth (every write the apps made). Every record must
+be there with the bytes of its last write and every leaf must be present. No
+record the truth removed may be there, and the old node must hold no row under
+the moved prefixes. This is read-back, not acks. Right after the move, records a
+write was still touching are left out (2 to 7 per move); at the end nothing is
+left out.
+
+Runs: `results/round4/reshard-dual-s1-r{1,2,3}.json`,
+`reshard-catchup-s1-r{1,2,3}.json`, `reshard-dual-s5-r{1,2,3}.json`, on
+b3nd-move `fix/nested-bytes-large-lists` (575811f). Load (1-minute average): the
+1× runs had medians of 9.5 to 14.6 and peaks of 15 to 19 (another agent was
+measuring Elasticsearch and Neo4j). The 5× runs had medians of 12.6, 6.0 and
+8.0. Medians over 3 runs, with the range in brackets.
+
+### The moves
+
+|                                    | outputs moved | copy s         | outputs/s           | move start → every record findable on the new node, s | copy end → index in step ms | whole move s  | retire s       | writes during the move (in the moved scope), 3 runs | lost | left on the old node |
+| ---------------------------------- | ------------- | -------------- | ------------------- | ----------------------------------------------------- | --------------------------- | ------------- | -------------- | --------------------------------------------------- | ---- | -------------------- |
+| 1×, notes off the shared node      | 9,513         | 14 (6.0 – 22)  | 690 (441 – 1,598)   | 17 (8.0 – 25)                                         | 530 (215 – 567)             | 22 (14 – 38)  | 5.3 (4.4 – 12) | 1,003 (250)                                         | 0    | 0                    |
+| 1×, two shards grow to four        | 28,332        | 17 (12 – 40)   | 1,635 (716 – 2,439) | 20 (13 – 43)                                          | 681 (165 – 801)             | 32 (22 – 60)  | 11 (7.6 – 16)  | 1,464 (753)                                         | 0    | 0                    |
+| 5×, notes off the shared node      | 47,257        | 21 (18 – 45)   | 2,294 (1,049–2,614) | 27 (24 – 56)                                          | 570 (563 – 1,048)           | 39 (39 – 71)  | 14 (11 – 15)   | 2,042 (510)                                         | 0    | 0                    |
+| 5×, two shards grow to four        | 95,886        | 62 (31 – 85)   | 1,542 (1,128–3,062) | 71 (39 – 106)                                         | 2,138 (506 – 10,857)        | 92 (55 – 147) | 20 (16 – 38)   | 3,984 (1,997)                                       | 0    | 0                    |
+| 1×, notes, catch-up control        | 9,514         | 8.0 (7.9 – 10) | 1,187 (952 – 1,200) | 16 (15 – 17)                                          | 2 (2 – 7)                   | 21 (20 – 22)  | 9.2 (8.1 – 12) | 768 (192)                                           | 13   | 0                    |
+| 1×, grow to four, catch-up control | 28,431        | 15 (8.1 – 16)  | 1,856 (1,755–3,478) | 23 (14 – 24)                                          | 5 (4 – 17)                  | 31 (19 – 31)  | 10 (8.9 – 13)  | 1,036 (552)                                         | 25   | 0                    |
+
+- **No write was lost with dual-write**: 0 in 9 runs and 18 moves, read back at
+  the end from the new owner. That covers 9,642 to 67,667 records and up to
+  27,889 leaves per move, after 3,510 writes into the moved scopes while they
+  moved (8,493 in all). The old nodes kept 0 rows.
+- **Reconcile did real work at 5×.** In 2 of the 3 grow runs its first pass
+  found one URI where a copied page had raced a live write, and set it before
+  the flip; the next pass read both sides equal. At 1× every first pass was
+  already equal.
+- **The catch-up control lost writes every time**: 13 records over 3 runs for
+  notes (5 edits overwritten by an older version, 8 removed records brought
+  back) and 25 for the grow (11 overwritten, 14 brought back, plus 6 orphaned
+  leaves). They stay wrong: the end-of-run correctness check found S-shared
+  exact on 5,404 to 5,427 of 5,432 targets and S-shard2 on 5,401 to 5,417. With
+  dual-write every architecture was exact, 5,432 of 5,432, in every run.
+- **Findable lag.** The new node's index was in step 0.2 to 0.8 s after the
+  copy's last page at 1× (0.5 to 2.1 s at 5×; 10.9 s in the most loaded run).
+  The check that every moved record is findable on the new node passed on its
+  first pass in every dual run. "Move start → findable" is the copy, the
+  reconcile, the follow and that one pass.
+- **The read-back paces the copy.** No row was ever sent twice in these runs. A
+  first version sent page after page without reading back, and flooded the new
+  node: `op.settled` p95 13 s, the 1× grow copy 62 s instead of about 11 s, 527
+  rows resent. With the read-back, `op.settled` (timed only) was 17 to 54 ms p50
+  and 158 to 492 ms p95 for the notes moves, and 269 to 296 ms p50 and 671 to
+  1,063 ms p95 for the grows.
+- **Rate.** 690 to 2,300 outputs/s per move, from one node to another, while
+  both serve the omnibar. The quieter 5× runs (load 6 to 8) reached 2,600 to
+  3,100 outputs/s; the 1× runs at load 10 to 15 were the slowest.
+
+### Answers during the move
+
+A checker searched through the rig every 200 ms for one of 16 people, every
+match in the moved scope (notes in every place they reach; every app in the
+moving places), and compared the answer with the truth. Records a write was
+touching are left out. Targets answered exactly, every run summed:
+
+|                     | before        | during          | after         |
+| ------------------- | ------------- | --------------- | ------------- |
+| 1×, notes, dual     | 2,303 / 2,303 | 1,538 / 1,538   | 2,181 / 2,181 |
+| 1×, grow, dual      | 4,116 / 4,116 | 3,868 / 3,868   | 4,156 / 4,156 |
+| 5×, notes, dual     | 2,409 / 2,409 | 3,339 / 3,339   | 2,501 / 2,501 |
+| 5×, grow, dual      | 4,280 / 4,280 | 11,524 / 11,524 | 4,916 / 4,916 |
+| 1×, notes, catch-up | 2,020 / 2,020 | 1,281 / 1,283   | 2,302 / 2,302 |
+| 1×, grow, catch-up  | 4,304 / 4,304 | 3,214 / 3,216   | 4,612 / 4,616 |
+
+With dual-write no answer was wrong, missing a row, or held a row twice, before,
+during or after: the rig reads each locator from one node, the old one until the
+flip. Under catch-up, records brought back after removal showed up as extra rows
+from the flip on.
+
+### Latency before, during and after
+
+e2e p50 / p95 ms; node p95 ms. Median over runs of each run's percentile.
+
+|                          | architecture | before        | during          | after         |
+| ------------------------ | ------------ | ------------- | --------------- | ------------- |
+| 1×, notes off the shared | S-shared     | 24 / 124; 116 | 50 / 360; 321   | 45 / 223; 188 |
+|                          | A2 (control) | 6.8 / 46; 11  | 12 / 86; 23     | 9.8 / 66; 13  |
+| 1×, grow to four         | S-shard2     | 35 / 187; 117 | 65 / 1,035; 959 | 32 / 176; 149 |
+|                          | A2 (control) | 11 / 218; 24  | 16 / 284; 42    | 12 / 114; 26  |
+| 5×, notes off the shared | S-shared     | 16 / 64; 50   | 28 / 369; 364   | 19 / 122; 109 |
+|                          | A2 (control) | 6.1 / 35; 5.8 | 6.6 / 136; 23   | 6.8 / 49; 9.9 |
+| 5×, grow to four         | S-shard2     | 18 / 156; 140 | 62 / 430; 428   | 18 / 107; 78  |
+|                          | A2 (control) | 6.7 / 67; 10  | 22 / 157; 28    | 7.2 / 75; 13  |
+
+- **A move costs the tail while it runs.** p95 rose 3 to 6 times (node p95 to
+  320 to 960 ms). The source node pages the copy and the reconcile in the same
+  process that answers searches, and the new node takes the pages and follows
+  them into its index. A2 also slowed (the machine is shared), by much less.
+- **Growing to four shards paid off at once**: p95 187 → 176 ms at 1× and 156 →
+  107 ms at 5× (node p95 140 → 78), as round 3's S-shard4 showed.
+- **Notes off the shared node did not make its readers faster**: p95 124 → 223
+  ms at 1×, 64 → 122 ms at 5×. Every read now goes to two nodes instead of one,
+  and the rig fails or waits on both. Splitting an app out buys isolation or an
+  engine of its own, not speed.
+
+### B0 with large listings nested
+
+B0 is a client that fans out unpaged finds and matches locally. On b3nd-move
+`fix/nested-bytes-large-lists` (575811f) an unpaged find of any length crosses
+as nested frames; on `fix/nested-bytes-all-transports` (round 3) one past 1,000
+rows still crossed as JSON. Both were run in the same session, alternating, 3
+runs each: `results/round4/b0-s{1,5}-nested{,-large}-r{1,2,3}.json`,
+`--engines=fts5`, no failures and no fifth app, 150 s, load medians 2.9 to 7.5.
+Round 3's numbers come from its full engines runs (Elasticsearch, Neo4j,
+failures, fifth app, load median 7), so the same-session `nested` column is the
+fair control.
+
+|                     | round 3, nested | round 4, nested (control) | round 4, nested-large |
+| ------------------- | --------------- | ------------------------- | --------------------- |
+| 1× received mean    | 8.0 MB          | 8.23 MB                   | 1.57 MB               |
+| 1× received p95     | –               | 16.40 MB                  | 3.33 MB               |
+| 1× e2e p50 / p95 ms | 219 / 2,132     | 171 / 468                 | 28 / 75               |
+| 1× node p95 ms      | 758             | 186                       | 43                    |
+| 1× heavy e2e p95 ms | 2,648           | 552                       | 112                   |
+| 5× received mean    | 8.1 MB          | 7.86 MB                   | 1.56 MB               |
+| 5× received p95     | –               | 16.36 MB                  | 3.28 MB               |
+| 5× e2e p50 / p95 ms | 213 / 1,388     | 131 / 355                 | 28 / 77               |
+| 5× node p95 ms      | 476             | 135                       | 46                    |
+| 5× heavy e2e p95 ms | 1,454           | 466                       | 85                    |
+
+- **B0's bytes fell by 81 %** (8.2 → 1.57 MB per keystroke), and the wire is now
+  within 3 % of the rows it carries (1.53 MB of URIs and payloads). Its latency
+  fell 4 to 6 times against the same-session control.
+- B0 still reads every record, leaf and listing fold of every place (1.5 MB of
+  rows per keystroke against 7 KB for B-FTS5), and its substring match is still
+  wrong where it was. The fix makes a full listing cheap to carry, not cheap to
+  read.
+
+### Resharding: recommendations
+
+- **Move with dual-write, a read-confirmed copy, reconcile until equal, then
+  flip and retire in-process.** It lost nothing in 18 moves, and every answer
+  through the rig stayed exact throughout. A catch-up after the flip lost 3 to
+  12 records per move and left wrong answers behind; do not use it while b3nd's
+  mutable URIs carry no version.
+- **Budget about 1.5 to 2.5 thousand outputs per second per leg** on this
+  laptop, under load. One app at 1× (9.5 thousand outputs) moves in 15 to 40 s
+  end to end, at 5× (47 thousand) in about 40 s. Half of a 5× world (96 thousand
+  over two legs) takes 1 to 2.5 min. Retire adds 5 to 20 s.
+- **Expect the tail of readers on the moving nodes to rise 3 to 6 times for the
+  length of the move.** If the omnibar's budget matters more than the move's
+  length, throttle the copy (smaller pages, a pause between them). The read-back
+  already keeps it from outrunning the new node.
+- **Grow by splitting shards.** With a hash mod 2^k, each shard gives exactly
+  half its places to one new shard and keeps the rest. Every move is from one
+  node to one node, and the tail improved right after. Split an app out only
+  when it needs isolation or its own engine.
+- **What a move needs that b3nd does not have yet.** A version on mutable URIs
+  would let a catch-up be safe. A change feed that another process can observe
+  (`followStore` follows only writes made in its own process) would let a tail
+  replace the dual-write window. Patterns with an "except" would mean the shared
+  node does not need to list the apps it keeps. The rig rereads its routes
+  through an arena endpoint, not a b3nd one.
 
 ## Round 3: after the merge (before → after)
 
@@ -530,13 +744,14 @@ keystrokes still answered in full. A rig that answered per locator, as
 `fix/search-partial` does for a node, would turn "nothing" into "everything but
 notes", as A shows. Two more things the rig taught:
 
-- `receive` is fire-and-forget, and that is the contract: `await
-  rig.receive(...)` resolves when the rig's pipeline has accepted the write and
-  promises nothing about settlement; the routes to the nodes settle in the
-  background, reported as events on the operation handle. A sender that needs
-  to know confirms with `read` or `observe`. The arena's first run took the
-  pipeline ack as "stored", which it never claimed to be, and 52 targets came
-  out wrong after a node was killed. The arena's writers now wait for the
+- `receive` is fire-and-forget, and that is the contract:
+  `await
+  rig.receive(...)` resolves when the rig's pipeline has accepted the
+  write and promises nothing about settlement; the routes to the nodes settle in
+  the background, reported as events on the operation handle. A sender that
+  needs to know confirms with `read` or `observe`. The arena's first run took
+  the pipeline ack as "stored", which it never claimed to be, and 52 targets
+  came out wrong after a node was killed. The arena's writers now wait for the
   handle's events and resend what a route refused (`b/rig.ts`): a shortcut of
   the arena's, not something `receive` owes. Round 4's moves confirm by reading
   the destination back.
@@ -600,7 +815,9 @@ changed.
    rows as 13.2 MB (28.9 MB p95). Part of B's e2e above its node time is this
    decoding. The fix (nested frames) is on b3nd-move branches
    (`fix/listing-bytes-over-http`), not released. Round 3, on the nested branch:
-   15 to 18 KB per keystroke; unpaged finds past 1,000 rows still JSON.
+   15 to 18 KB per keystroke; unpaged finds past 1,000 rows still JSON. Round 4,
+   on `fix/nested-bytes-large-lists`: they nest too, and B0 falls from 8.2 to
+   1.57 MB.
 2. **One node is one failure.** Kill it and the omnibar shows nothing for every
    app; A shows four apps of five. Coming back means declaring and filling every
    index again, a sweep of every record (2.1 s at 1×, 4.2 s at 5× for FTS5),

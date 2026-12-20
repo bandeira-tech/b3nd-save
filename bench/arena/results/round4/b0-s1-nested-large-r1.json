@@ -1,0 +1,1368 @@
+{
+ "run": "scale1-2026-12-20T23-09-44-987Z",
+ "knobs": {
+  "scale": 1,
+  "duration": 150,
+  "typists": 8,
+  "seed": 7,
+  "keyMs": 120,
+  "debounceMs": 250,
+  "writeMs": 250,
+  "probeMs": 2500,
+  "foldMs": 5000,
+  "failMs": 15000,
+  "timeoutMs": 10000,
+  "deadlineMs": 2000,
+  "port": 0,
+  "engines": [
+   "fts5"
+  ],
+  "failures": false,
+  "fifth": false,
+  "hold": false,
+  "cleanup": true,
+  "b0": true,
+  "suite": "engines",
+  "aroundMs": 30000,
+  "movePage": 500,
+  "moveMode": "dual",
+  "move": "nested-large",
+  "esUrl": "http://127.0.0.1:9200",
+  "neo4jUrl": "http://127.0.0.1:7478",
+  "esRefresh": "true",
+  "neo4jContainer": "b3nd-search-neo4j-arena",
+  "esContainer": "b3nd-search-es",
+  "out": "/tmp/r4/b0-s1-nested-large-r1"
+ },
+ "world": {
+  "orgs": 2,
+  "people": 82,
+  "records": 26700,
+  "outputs": 37787,
+  "typists": [
+   "o01/u01 (typical, 4 places)",
+   "o01/u02 (typical, 2 places)",
+   "o01/u03 (typical, 6 places)",
+   "o01/u04 (heavy, 20 places)",
+   "o02/u01 (typical, 4 places)",
+   "o02/u02 (typical, 2 places)",
+   "o02/u03 (typical, 6 places)",
+   "o02/u04 (heavy, 20 places)"
+  ]
+ },
+ "setupMs": {
+  "A1 contacts": 340.371208,
+  "A1 tasks": 339.46112500000004,
+  "A1 notes": 450.479875,
+  "A2 contacts": 442.598333,
+  "A2 tasks": 440.52758399999993,
+  "A1 events": 547.4165419999999,
+  "A2 notes": 548.681959,
+  "A2 events": 653.943458,
+  "B0": 727.4098329999998,
+  "B-FTS5": 2373.2823750000002
+ },
+ "keystrokes": {
+  "typed": 2533,
+  "settled": 927
+ },
+ "steady": {
+  "A1": {
+   "settles": 232,
+   "ok": 232,
+   "failed": 0,
+   "stale": 0,
+   "e2eP50": 3.9689999999973224,
+   "e2eP95": 22.203083000000333,
+   "nodeP50": 0.63,
+   "nodeP95": 4.29,
+   "nodeSumP95": 18.789999999999992,
+   "requests": 32.06896551724138,
+   "fanout": 0,
+   "targets": 32.06896551724138,
+   "upBytes": 4582.3448275862065,
+   "downBytes": 12356.913793103447,
+   "downP95": 38006,
+   "rows": 44.89224137931034,
+   "rawBytes": 8009.297413793103,
+   "over50": 2,
+   "partial": 0,
+   "blank": 0,
+   "over150": 5
+  },
+  "A2": {
+   "settles": 231,
+   "ok": 231,
+   "failed": 0,
+   "stale": 0,
+   "e2eP50": 5.234874999994645,
+   "e2eP95": 24.775875000006636,
+   "nodeP50": 0.78,
+   "nodeP95": 5.5,
+   "nodeSumP95": 32.41,
+   "requests": 31.826839826839826,
+   "fanout": 0,
+   "targets": 31.826839826839826,
+   "upBytes": 4540.363636363636,
+   "downBytes": 12482.48051948052,
+   "downP95": 46366,
+   "rows": 45.82251082251082,
+   "rawBytes": 8165.393939393939,
+   "over50": 1,
+   "partial": 0,
+   "blank": 0,
+   "over150": 1
+  },
+  "B0": {
+   "settles": 232,
+   "ok": 232,
+   "failed": 0,
+   "stale": 1,
+   "e2eP50": 28.34412499999962,
+   "e2eP95": 92.58925000000454,
+   "nodeP50": 15.23,
+   "nodeP95": 48.55,
+   "nodeSumP95": 48.55,
+   "requests": 1,
+   "fanout": 0,
+   "targets": 31.551724137931036,
+   "upBytes": 2158.25,
+   "downBytes": 1564039.9956896552,
+   "downP95": 3336769,
+   "rows": 6651.185344827586,
+   "rawBytes": 1515675.323275862,
+   "over50": 11,
+   "partial": 0,
+   "blank": 0,
+   "over150": 8
+  },
+  "B-FTS5": {
+   "settles": 232,
+   "ok": 232,
+   "failed": 0,
+   "stale": 0,
+   "e2eP50": 8.72058300000208,
+   "e2eP95": 34.0134160000016,
+   "nodeP50": 6.69,
+   "nodeP95": 26.21,
+   "nodeSumP95": 26.21,
+   "requests": 1,
+   "fanout": 0,
+   "targets": 32.13793103448276,
+   "upBytes": 4826.228448275862,
+   "downBytes": 15819.504310344828,
+   "downP95": 49371,
+   "rows": 40.36206896551724,
+   "rawBytes": 6593.568965517241,
+   "over50": 3,
+   "partial": 0,
+   "blank": 0,
+   "over150": 2
+  }
+ },
+ "byKind": {
+  "A1": {
+   "typical": {
+    "settles": 174,
+    "ok": 174,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 2.9205419999925653,
+    "e2eP95": 14.913834000006318,
+    "nodeP50": 0.51,
+    "nodeP95": 3.35,
+    "nodeSumP95": 12.68,
+    "requests": 16.091954022988507,
+    "fanout": 0,
+    "targets": 16.091954022988507,
+    "upBytes": 2291.5862068965516,
+    "downBytes": 6946.114942528736,
+    "downP95": 19794,
+    "rows": 27.14367816091954,
+    "rawBytes": 4762.149425287356,
+    "over50": 1,
+    "partial": 0,
+    "blank": 0,
+    "over150": 3
+   },
+   "heavy": {
+    "settles": 58,
+    "ok": 58,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 9.653209000003699,
+    "e2eP95": 54.922749999997905,
+    "nodeP50": 1.27,
+    "nodeP95": 8.43,
+    "nodeSumP95": 61.05999999999999,
+    "requests": 80,
+    "fanout": 0,
+    "targets": 80,
+    "upBytes": 11454.620689655172,
+    "downBytes": 28589.310344827587,
+    "downP95": 70032,
+    "rows": 98.13793103448276,
+    "rawBytes": 17750.741379310344,
+    "over50": 1,
+    "partial": 0,
+    "blank": 0,
+    "over150": 2
+   }
+  },
+  "A2": {
+   "typical": {
+    "settles": 174,
+    "ok": 174,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 3.883750000000873,
+    "e2eP95": 16.048707999987528,
+    "nodeP50": 0.74,
+    "nodeP95": 5.5,
+    "nodeSumP95": 16.27,
+    "requests": 16.04597701149425,
+    "fanout": 0,
+    "targets": 16.04597701149425,
+    "upBytes": 2293.057471264368,
+    "downBytes": 6638.649425287356,
+    "downP95": 15116,
+    "rows": 24.45402298850575,
+    "rawBytes": 4461.563218390805,
+    "over50": 1,
+    "partial": 0,
+    "blank": 0,
+    "over150": 1
+   },
+   "heavy": {
+    "settles": 57,
+    "ok": 57,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 13.97266700000182,
+    "e2eP95": 44.481749999991735,
+    "nodeP50": 1.14,
+    "nodeP95": 8.25,
+    "nodeSumP95": 40.830000000000005,
+    "requests": 80,
+    "fanout": 0,
+    "targets": 80,
+    "upBytes": 11400.561403508771,
+    "downBytes": 30321.543859649122,
+    "downP95": 70894,
+    "rows": 111.05263157894737,
+    "rawBytes": 19471.824561403508,
+    "over50": 0,
+    "partial": 0,
+    "blank": 0,
+    "over150": 0
+   }
+  },
+  "B0": {
+   "typical": {
+    "settles": 176,
+    "ok": 176,
+    "failed": 0,
+    "stale": 1,
+    "e2eP50": 16.293375000001106,
+    "e2eP95": 63.95245900000009,
+    "nodeP50": 9.77,
+    "nodeP95": 42.84,
+    "nodeSumP95": 42.84,
+    "requests": 1,
+    "fanout": 0,
+    "targets": 16.136363636363637,
+    "upBytes": 1175.5568181818182,
+    "downBytes": 1007586.9375,
+    "downP95": 2314201,
+    "rows": 4287.034090909091,
+    "rawBytes": 976585.7670454546,
+    "over50": 7,
+    "partial": 0,
+    "blank": 0,
+    "over150": 5
+   },
+   "heavy": {
+    "settles": 56,
+    "ok": 56,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 53.204750000004424,
+    "e2eP95": 159.95191700000214,
+    "nodeP50": 31.75,
+    "nodeP95": 102.28,
+    "nodeSumP95": 102.28,
+    "requests": 1,
+    "fanout": 0,
+    "targets": 80,
+    "upBytes": 5246.714285714285,
+    "downBytes": 3312892.464285714,
+    "downP95": 3347719,
+    "rows": 14081.375,
+    "rawBytes": 3209956.785714286,
+    "over50": 4,
+    "partial": 0,
+    "blank": 0,
+    "over150": 3
+   }
+  },
+  "B-FTS5": {
+   "typical": {
+    "settles": 174,
+    "ok": 174,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 7.46341699999175,
+    "e2eP95": 19.2711249999993,
+    "nodeP50": 5.48,
+    "nodeP95": 14.81,
+    "nodeSumP95": 14.81,
+    "requests": 1,
+    "fanout": 0,
+    "targets": 16.183908045977013,
+    "upBytes": 2500.4080459770116,
+    "downBytes": 8966.540229885057,
+    "downP95": 20539,
+    "rows": 23.93103448275862,
+    "rawBytes": 4132.275862068966,
+    "over50": 2,
+    "partial": 0,
+    "blank": 0,
+    "over150": 1
+   },
+   "heavy": {
+    "settles": 58,
+    "ok": 58,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 19.14929200000188,
+    "e2eP95": 48.129750000007334,
+    "nodeP50": 15.66,
+    "nodeP95": 33.11,
+    "nodeSumP95": 33.11,
+    "requests": 1,
+    "fanout": 0,
+    "targets": 80,
+    "upBytes": 11803.689655172413,
+    "downBytes": 36378.39655172414,
+    "downP95": 89396,
+    "rows": 89.65517241379311,
+    "rawBytes": 13977.448275862069,
+    "over50": 1,
+    "partial": 0,
+    "blank": 0,
+    "over150": 1
+   }
+  }
+ },
+ "byLength": {
+  "A1": {
+   "1": {
+    "settles": 25,
+    "ok": 25,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 2.6589999999996508,
+    "e2eP95": 11.88366600000063,
+    "nodeP50": 0.4,
+    "nodeP95": 2.95,
+    "nodeSumP95": 11.68,
+    "requests": 26.56,
+    "fanout": 0,
+    "targets": 26.56,
+    "upBytes": 3646.24,
+    "downBytes": 21940.32,
+    "downP95": 70967,
+    "rows": 125.28,
+    "rawBytes": 18304.76,
+    "over50": 0,
+    "partial": 0,
+    "blank": 0,
+    "over150": 0
+   },
+   "2": {
+    "settles": 18,
+    "ok": 18,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 4.629791999992449,
+    "e2eP95": 38.744249999988824,
+    "nodeP50": 0.53,
+    "nodeP95": 8.43,
+    "nodeSumP95": 54.99999999999997,
+    "requests": 30.666666666666668,
+    "fanout": 0,
+    "targets": 30.666666666666668,
+    "upBytes": 4250.666666666667,
+    "downBytes": 21993.222222222223,
+    "downP95": 62517,
+    "rows": 114.16666666666667,
+    "rawBytes": 17809.555555555555,
+    "over50": 0,
+    "partial": 0,
+    "blank": 0,
+    "over150": 0
+   },
+   "3": {
+    "settles": 17,
+    "ok": 17,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 2.962500000008731,
+    "e2eP95": 14.985457999981008,
+    "nodeP50": 0.54,
+    "nodeP95": 3.62,
+    "nodeSumP95": 21.04,
+    "requests": 26.352941176470587,
+    "fanout": 0,
+    "targets": 26.352941176470587,
+    "upBytes": 3676.235294117647,
+    "downBytes": 14048.176470588236,
+    "downP95": 61695,
+    "rows": 64.23529411764706,
+    "rawBytes": 10466.470588235294,
+    "over50": 0,
+    "partial": 0,
+    "blank": 0,
+    "over150": 0
+   },
+   "4": {
+    "settles": 21,
+    "ok": 21,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 6.839500000001863,
+    "e2eP95": 17.944167000008747,
+    "nodeP50": 0.82,
+    "nodeP95": 4.17,
+    "nodeSumP95": 18.310000000000002,
+    "requests": 43.04761904761905,
+    "fanout": 0,
+    "targets": 43.04761904761905,
+    "upBytes": 6056.380952380952,
+    "downBytes": 14191.333333333334,
+    "downP95": 37704,
+    "rows": 43.80952380952381,
+    "rawBytes": 8362.380952380952,
+    "over50": 0,
+    "partial": 0,
+    "blank": 0,
+    "over150": 1
+   },
+   "5": {
+    "settles": 29,
+    "ok": 29,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 3.5093330000017886,
+    "e2eP95": 227.6790000000001,
+    "nodeP50": 0.67,
+    "nodeP95": 9.41,
+    "nodeSumP95": 61.05999999999999,
+    "requests": 23.724137931034484,
+    "fanout": 0,
+    "targets": 23.724137931034484,
+    "upBytes": 3348.137931034483,
+    "downBytes": 7745.9655172413795,
+    "downP95": 16922,
+    "rows": 20.03448275862069,
+    "rawBytes": 4533.241379310345,
+    "over50": 1,
+    "partial": 0,
+    "blank": 0,
+    "over150": 2
+   },
+   "6+": {
+    "settles": 122,
+    "ok": 122,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 4.313458999997238,
+    "e2eP95": 15.529500000004191,
+    "nodeP50": 0.77,
+    "nodeP95": 3.35,
+    "nodeSumP95": 18.44,
+    "requests": 34.295081967213115,
+    "fanout": 0,
+    "targets": 34.295081967213115,
+    "upBytes": 4989.016393442623,
+    "downBytes": 9515.967213114754,
+    "downP95": 34754,
+    "rows": 21.598360655737704,
+    "rawBytes": 4876.737704918033,
+    "over50": 1,
+    "partial": 0,
+    "blank": 0,
+    "over150": 2
+   }
+  },
+  "A2": {
+   "1": {
+    "settles": 23,
+    "ok": 23,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 6.0127079999947455,
+    "e2eP95": 15.113042000011774,
+    "nodeP50": 0.78,
+    "nodeP95": 2.73,
+    "nodeSumP95": 17.94000000000001,
+    "requests": 32.69565217391305,
+    "fanout": 0,
+    "targets": 32.69565217391305,
+    "upBytes": 4495.130434782609,
+    "downBytes": 25372.91304347826,
+    "downP95": 71663,
+    "rows": 141.2608695652174,
+    "rawBytes": 20903.478260869564,
+    "over50": 0,
+    "partial": 0,
+    "blank": 0,
+    "over150": 0
+   },
+   "2": {
+    "settles": 14,
+    "ok": 14,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 2.975708999991184,
+    "e2eP95": 35.283292000000074,
+    "nodeP50": 0.74,
+    "nodeP95": 4.08,
+    "nodeSumP95": 23.459999999999997,
+    "requests": 41.714285714285715,
+    "fanout": 0,
+    "targets": 41.714285714285715,
+    "upBytes": 5805.714285714285,
+    "downBytes": 29543.071428571428,
+    "downP95": 70894,
+    "rows": 143.85714285714286,
+    "rawBytes": 23843.14285714286,
+    "over50": 0,
+    "partial": 0,
+    "blank": 0,
+    "over150": 0
+   },
+   "3": {
+    "settles": 21,
+    "ok": 21,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 2.8152920000138693,
+    "e2eP95": 23.086709000002884,
+    "nodeP50": 0.54,
+    "nodeP95": 6.78,
+    "nodeSumP95": 19.42000000000001,
+    "requests": 18.666666666666668,
+    "fanout": 0,
+    "targets": 18.666666666666668,
+    "upBytes": 2600,
+    "downBytes": 10145,
+    "downP95": 17677,
+    "rows": 42.57142857142857,
+    "rawBytes": 7604.238095238095,
+    "over50": 0,
+    "partial": 0,
+    "blank": 0,
+    "over150": 0
+   },
+   "4": {
+    "settles": 19,
+    "ok": 19,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 5.1208750000078,
+    "e2eP95": 35.262041999994835,
+    "nodeP50": 0.73,
+    "nodeP95": 21.06,
+    "nodeSumP95": 52.809999999999995,
+    "requests": 28.210526315789473,
+    "fanout": 0,
+    "targets": 28.210526315789473,
+    "upBytes": 3962.9473684210525,
+    "downBytes": 8856.684210526315,
+    "downP95": 23610,
+    "rows": 23.210526315789473,
+    "rawBytes": 5035.263157894737,
+    "over50": 0,
+    "partial": 0,
+    "blank": 0,
+    "over150": 0
+   },
+   "5": {
+    "settles": 25,
+    "ok": 25,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 9.929250000001048,
+    "e2eP95": 25.091667000000598,
+    "nodeP50": 0.66,
+    "nodeP95": 5.63,
+    "nodeSumP95": 35.790000000000006,
+    "requests": 49.28,
+    "fanout": 0,
+    "targets": 49.28,
+    "upBytes": 6978.56,
+    "downBytes": 14369,
+    "downP95": 37695,
+    "rows": 42.48,
+    "rawBytes": 7700.68,
+    "over50": 0,
+    "partial": 0,
+    "blank": 0,
+    "over150": 0
+   },
+   "6+": {
+    "settles": 129,
+    "ok": 129,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 5.417790999999852,
+    "e2eP95": 24.417624999994587,
+    "nodeP50": 0.94,
+    "nodeP95": 5.5,
+    "nodeSumP95": 34.48000000000001,
+    "requests": 29.891472868217054,
+    "fanout": 0,
+    "targets": 29.891472868217054,
+    "upBytes": 4339.503875968992,
+    "downBytes": 8881.596899224805,
+    "downP95": 32884,
+    "rows": 22.674418604651162,
+    "rawBytes": 4835.240310077519,
+    "over50": 1,
+    "partial": 0,
+    "blank": 0,
+    "over150": 1
+   }
+  },
+  "B0": {
+   "1": {
+    "settles": 25,
+    "ok": 25,
+    "failed": 0,
+    "stale": 1,
+    "e2eP50": 28.47745900000001,
+    "e2eP95": 428.54491600000256,
+    "nodeP50": 10,
+    "nodeP95": 280.79,
+    "nodeSumP95": 280.79,
+    "requests": 1,
+    "fanout": 0,
+    "targets": 29.76,
+    "upBytes": 2045.76,
+    "downBytes": 1499110.8,
+    "downP95": 3305145,
+    "rows": 6398.92,
+    "rawBytes": 1452605.24,
+    "over50": 3,
+    "partial": 0,
+    "blank": 0,
+    "over150": 3
+   },
+   "2": {
+    "settles": 28,
+    "ok": 28,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 36.11841700000514,
+    "e2eP95": 63.95245900000009,
+    "nodeP50": 17.96,
+    "nodeP95": 35.42,
+    "nodeSumP95": 35.42,
+    "requests": 1,
+    "fanout": 0,
+    "targets": 35.142857142857146,
+    "upBytes": 2388.75,
+    "downBytes": 1700510.142857143,
+    "downP95": 3345876,
+    "rows": 7246.857142857143,
+    "rawBytes": 1647784.857142857,
+    "over50": 0,
+    "partial": 0,
+    "blank": 0,
+    "over150": 0
+   },
+   "3": {
+    "settles": 14,
+    "ok": 14,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 33.38774999999441,
+    "e2eP95": 56.35199999999895,
+    "nodeP50": 16.1,
+    "nodeP95": 35.72,
+    "nodeSumP95": 35.72,
+    "requests": 1,
+    "fanout": 0,
+    "targets": 32.57142857142857,
+    "upBytes": 2225.4285714285716,
+    "downBytes": 1585520.7142857143,
+    "downP95": 3332013,
+    "rows": 6757.142857142857,
+    "rawBytes": 1536359.0714285714,
+    "over50": 0,
+    "partial": 0,
+    "blank": 0,
+    "over150": 0
+   },
+   "4": {
+    "settles": 23,
+    "ok": 23,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 22.557666000007885,
+    "e2eP95": 73.6397500000021,
+    "nodeP50": 14.83,
+    "nodeP95": 46.63,
+    "nodeSumP95": 46.63,
+    "requests": 1,
+    "fanout": 0,
+    "targets": 26.08695652173913,
+    "upBytes": 1808.1304347826087,
+    "downBytes": 1396133.7826086956,
+    "downP95": 3310753,
+    "rows": 5931.434782608696,
+    "rawBytes": 1353097.2608695652,
+    "over50": 1,
+    "partial": 0,
+    "blank": 0,
+    "over150": 0
+   },
+   "5": {
+    "settles": 22,
+    "ok": 22,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 37.619250000003376,
+    "e2eP95": 68.3470410000009,
+    "nodeP50": 23.79,
+    "nodeP95": 42.45,
+    "nodeSumP95": 42.45,
+    "requests": 1,
+    "fanout": 0,
+    "targets": 33.81818181818182,
+    "upBytes": 2302.409090909091,
+    "downBytes": 1802413.5909090908,
+    "downP95": 3333292,
+    "rows": 7709.181818181818,
+    "rawBytes": 1746523.2272727273,
+    "over50": 1,
+    "partial": 0,
+    "blank": 0,
+    "over150": 1
+   },
+   "6+": {
+    "settles": 120,
+    "ok": 120,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 23.16333300000406,
+    "e2eP95": 92.58925000000454,
+    "nodeP50": 14.82,
+    "nodeP95": 50.16,
+    "nodeSumP95": 50.16,
+    "requests": 1,
+    "fanout": 0,
+    "targets": 31.6,
+    "upBytes": 2160.741666666667,
+    "downBytes": 1531697.9916666667,
+    "downP95": 3331886,
+    "rows": 6496.375,
+    "rawBytes": 1484414.9416666667,
+    "over50": 6,
+    "partial": 0,
+    "blank": 0,
+    "over150": 4
+   }
+  },
+  "B-FTS5": {
+   "1": {
+    "settles": 20,
+    "ok": 20,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 12.836624999996275,
+    "e2eP95": 48.129750000007334,
+    "nodeP50": 10.55,
+    "nodeP95": 44.63,
+    "nodeSumP95": 44.63,
+    "requests": 1,
+    "fanout": 0,
+    "targets": 35.2,
+    "upBytes": 5019.6,
+    "downBytes": 36636.3,
+    "downP95": 93504,
+    "rows": 155.95,
+    "rawBytes": 23901.1,
+    "over50": 0,
+    "partial": 0,
+    "blank": 0,
+    "over150": 0
+   },
+   "2": {
+    "settles": 16,
+    "ok": 16,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 9.995542000004207,
+    "e2eP95": 39.94208400000207,
+    "nodeP50": 8.75,
+    "nodeP95": 38.18,
+    "nodeSumP95": 38.18,
+    "requests": 1,
+    "fanout": 0,
+    "targets": 19.5,
+    "upBytes": 2873,
+    "downBytes": 15219.1875,
+    "downP95": 49371,
+    "rows": 48.1875,
+    "rawBytes": 8952,
+    "over50": 0,
+    "partial": 0,
+    "blank": 0,
+    "over150": 0
+   },
+   "3": {
+    "settles": 20,
+    "ok": 20,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 7.325291999997717,
+    "e2eP95": 26.128625000012107,
+    "nodeP50": 5.81,
+    "nodeP95": 22.75,
+    "nodeSumP95": 22.75,
+    "requests": 1,
+    "fanout": 0,
+    "targets": 28.4,
+    "upBytes": 4154.85,
+    "downBytes": 18426.4,
+    "downP95": 70765,
+    "rows": 60.05,
+    "rawBytes": 9735.1,
+    "over50": 0,
+    "partial": 0,
+    "blank": 0,
+    "over150": 0
+   },
+   "4": {
+    "settles": 32,
+    "ok": 32,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 9.499875000001339,
+    "e2eP95": 35.902625000002445,
+    "nodeP50": 8.17,
+    "nodeP95": 23.1,
+    "nodeSumP95": 23.1,
+    "requests": 1,
+    "fanout": 0,
+    "targets": 36.75,
+    "upBytes": 5382.5,
+    "downBytes": 14932.09375,
+    "downP95": 49153,
+    "rows": 28.46875,
+    "rawBytes": 5011.8125,
+    "over50": 0,
+    "partial": 0,
+    "blank": 0,
+    "over150": 0
+   },
+   "5": {
+    "settles": 26,
+    "ok": 26,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 10.30712499999936,
+    "e2eP95": 56.5523749999993,
+    "nodeP50": 7.92,
+    "nodeP95": 31.64,
+    "nodeSumP95": 31.64,
+    "requests": 1,
+    "fanout": 0,
+    "targets": 32.30769230769231,
+    "upBytes": 4789.653846153846,
+    "downBytes": 14295,
+    "downP95": 49313,
+    "rows": 35.23076923076923,
+    "rawBytes": 5272.653846153846,
+    "over50": 1,
+    "partial": 0,
+    "blank": 0,
+    "over150": 0
+   },
+   "6+": {
+    "settles": 118,
+    "ok": 118,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 8.29749999998603,
+    "e2eP95": 30.881416000018362,
+    "nodeP50": 6.53,
+    "nodeP95": 21.82,
+    "nodeSumP95": 21.82,
+    "requests": 1,
+    "fanout": 0,
+    "targets": 32.67796610169491,
+    "upBytes": 5029.296610169492,
+    "downBytes": 12507.347457627118,
+    "downP95": 43745,
+    "rows": 20.728813559322035,
+    "rawBytes": 3527.8389830508477,
+    "over50": 2,
+    "partial": 0,
+    "blank": 0,
+    "over150": 2
+   }
+  }
+ },
+ "freshness": {
+  "A1": {
+   "probes": 60,
+   "foundP50": 0.4129580000007991,
+   "foundP95": 2.4553329999980633,
+   "foundMax": 18.712749999998778,
+   "notFound": 0,
+   "goneP50": 0.5060000000012224,
+   "goneP95": 3.458708000000115,
+   "ackP50": 0.6152909999946132
+  },
+  "A2": {
+   "probes": 60,
+   "foundP50": 0.8062499999941792,
+   "foundP95": 3.4362919999985024,
+   "foundMax": 12.12354200000118,
+   "notFound": 0,
+   "goneP50": 1.2418330000000424,
+   "goneP95": 7.081791000004159,
+   "ackP50": 1.1676250000018626
+  },
+  "B0": {
+   "probes": 60,
+   "foundP50": 1.6593749999992724,
+   "foundP95": 18.416792000003625,
+   "foundMax": 25.621917000011308,
+   "notFound": 0,
+   "goneP50": 1.740416999993613,
+   "goneP95": 5.585292000003392,
+   "ackP50": 1.4610840000023018
+  },
+  "B-FTS5": {
+   "probes": 59,
+   "foundP50": 1.3077499999926658,
+   "foundP95": 8.417791999992914,
+   "foundMax": 18.89533300000039,
+   "notFound": 0,
+   "goneP50": 1.3671249999970314,
+   "goneP95": 7.468583000001672,
+   "ackP50": 2.0469999999986612
+  }
+ },
+ "writes": {
+  "A1": {
+   "done": 2368,
+   "failures": 0,
+   "ackP50": 0.9487499999959255,
+   "ackP95": 4.2905420000024606
+  },
+  "A2": {
+   "done": 2368,
+   "failures": 0,
+   "ackP50": 1.1781669999909354,
+   "ackP95": 6.024457999999868
+  },
+  "B0": {
+   "done": 4455,
+   "failures": 0,
+   "ackP50": 0.5681669999903534,
+   "ackP95": 3.5337499999986903
+  },
+  "B-FTS5": {
+   "done": 4455,
+   "failures": 0,
+   "ackP50": 0.7037920000002487,
+   "ackP95": 4.773250000000189
+  }
+ },
+ "writers": {
+  "notes": {
+   "puts": 307,
+   "edits": 207,
+   "deletes": 78
+  },
+  "events": {
+   "puts": 269,
+   "edits": 228,
+   "deletes": 95
+  },
+  "contacts": {
+   "puts": 293,
+   "edits": 217,
+   "deletes": 82
+  },
+  "tasks": {
+   "puts": 313,
+   "edits": 184,
+   "deletes": 95
+  }
+ },
+ "resources": {
+  "A1 notes": {
+   "cpuPctMean": 0.6798862815466415,
+   "cpuPctMax": 3.8746396929766798,
+   "mbMax": 82.984375
+  },
+  "A2 notes": {
+   "cpuPctMean": 0.9126068494640519,
+   "cpuPctMax": 3.5517530518952896,
+   "mbMax": 92.515625
+  },
+  "A1 events": {
+   "cpuPctMean": 0.5947463482877791,
+   "cpuPctMax": 3.5517530518952896,
+   "mbMax": 112.890625
+  },
+  "A2 events": {
+   "cpuPctMean": 0.8333916119624343,
+   "cpuPctMax": 2.6108297566197805,
+   "mbMax": 129.6875
+  },
+  "A1 contacts": {
+   "cpuPctMean": 0.4595171981856021,
+   "cpuPctMax": 1.9373198464883399,
+   "mbMax": 63.03125
+  },
+  "A2 contacts": {
+   "cpuPctMean": 0.637073974300442,
+   "cpuPctMax": 1.9581223174648352,
+   "mbMax": 71.78125
+  },
+  "A1 tasks": {
+   "cpuPctMean": 0.48387555720841424,
+   "cpuPctMax": 2.2844760370423076,
+   "mbMax": 66.78125
+  },
+  "A2 tasks": {
+   "cpuPctMean": 0.6982386649457327,
+   "cpuPctMax": 2.2844760370423076,
+   "mbMax": 71
+  },
+  "B0": {
+   "cpuPctMean": 5.775791395104403,
+   "cpuPctMax": 29.045481042395057,
+   "mbMax": 241.640625
+  },
+  "B-FTS5": {
+   "cpuPctMean": 4.074654098197487,
+   "cpuPctMax": 12.269692361092819,
+   "mbMax": 231.6875
+  }
+ },
+ "resourcesByArch": {
+  "A1": {
+   "processes": 4,
+   "cpuPctMean": 2.218025385228437,
+   "rssMbMax": 325.6875
+  },
+  "A2": {
+   "processes": 4,
+   "cpuPctMean": 3.081311100672661,
+   "rssMbMax": 364.984375
+  },
+  "B0": {
+   "processes": 1,
+   "cpuPctMean": 5.775791395104403,
+   "rssMbMax": 241.640625
+  },
+  "B-FTS5": {
+   "processes": 1,
+   "cpuPctMean": 4.074654098197487,
+   "rssMbMax": 231.6875
+  }
+ },
+ "failures": {},
+ "fifth": {},
+ "correctness": {
+  "people": 16,
+  "queries": 224,
+  "diffs": {
+   "A1": {
+    "arch": "A1",
+    "targets": 5432,
+    "equal": 2755,
+    "missing": 158,
+    "extra": 81989,
+    "failed": 0,
+    "examples": [
+     "o01/u01 typed \"f\" in notes @ o01/u01: 0 missing, 869 extra (e.g. {\"title\":\"Roulstul somtral toumomurfum\",\"body\":\"brotun les som brourtrosbro pivou trimrerploum ra brourtrosbro)",
+     "o01/u01 typed \"f\" in notes @ o01/t3: 0 missing, 58 extra (e.g. {\"title\":\"Rairfuncoun plostum chor\",\"body\":\"bous moumgoustraiboun bous chemde painplour raistor bous mobrooun )",
+     "o01/u01 typed \"f\" in notes @ o01/t2: 0 missing, 48 extra (e.g. {\"title\":\"Stastain pofonda lunploubresvu\",\"body\":\"der bous bunaicoutrail gesousol moraicair moumrai mebaiba re)",
+     "o01/u01 typed \"f\" in notes @ o01/t6: 0 missing, 46 extra (e.g. {\"title\":\"Nolplon gubave coum\",\"body\":\"moraicair coulo mel moubrounalstus gonplaisil moraicair erfindan chumtr)",
+     "o01/u01 typed \"farpun\" in notes @ o01/u01: 1 missing (e.g. {\"title\":\"Farpün baifopapes mai\",\"body\":\"taistoulelbam bainide chemde tourur bous stu be mar muntrom gosgascon), 0 extra"
+    ]
+   },
+   "A2": {
+    "arch": "A2",
+    "targets": 5432,
+    "equal": 5432,
+    "missing": 0,
+    "extra": 0,
+    "failed": 0,
+    "examples": []
+   },
+   "B0": {
+    "arch": "B0",
+    "targets": 5432,
+    "equal": 2755,
+    "missing": 158,
+    "extra": 81989,
+    "failed": 0,
+    "examples": [
+     "o01/u01 typed \"f\" in notes @ o01/u01: 0 missing, 869 extra (e.g. {\"title\":\"Roulstul somtral toumomurfum\",\"body\":\"brotun les som brourtrosbro pivou trimrerploum ra brourtrosbro)",
+     "o01/u01 typed \"f\" in notes @ o01/t3: 0 missing, 58 extra (e.g. {\"title\":\"Rairfuncoun plostum chor\",\"body\":\"bous moumgoustraiboun bous chemde painplour raistor bous mobrooun )",
+     "o01/u01 typed \"f\" in notes @ o01/t2: 0 missing, 48 extra (e.g. {\"title\":\"Stastain pofonda lunploubresvu\",\"body\":\"der bous bunaicoutrail gesousol moraicair moumrai mebaiba re)",
+     "o01/u01 typed \"f\" in notes @ o01/t6: 0 missing, 46 extra (e.g. {\"title\":\"Nolplon gubave coum\",\"body\":\"moraicair coulo mel moubrounalstus gonplaisil moraicair erfindan chumtr)",
+     "o01/u01 typed \"farpun\" in notes @ o01/u01: 1 missing (e.g. {\"title\":\"Farpün baifopapes mai\",\"body\":\"taistoulelbam bainide chemde tourur bous stu be mar muntrom gosgascon), 0 extra"
+    ]
+   },
+   "B-FTS5": {
+    "arch": "B-FTS5",
+    "targets": 5432,
+    "equal": 5432,
+    "missing": 0,
+    "extra": 0,
+    "failed": 0,
+    "examples": []
+   }
+  }
+ },
+ "reshard": [],
+ "load": {
+  "uptime": {
+   "start": "0:09  up 34 days, 10 hrs, 4 users, load averages: 7.05 7.13 7.09",
+   "end": "0:12  up 34 days, 10:03, 4 users, load averages: 3.22 5.54 6.45"
+  },
+  "load1": {
+   "median": 4.35009765625,
+   "max": 7.9560546875
+  },
+  "log": [
+   {
+    "t": 0,
+    "load1": 7.05
+   },
+   {
+    "t": 3,
+    "load1": 7.05
+   },
+   {
+    "t": 6,
+    "load1": 6.72
+   },
+   {
+    "t": 9,
+    "load1": 6.59
+   },
+   {
+    "t": 12,
+    "load1": 6.59
+   },
+   {
+    "t": 15,
+    "load1": 6.3
+   },
+   {
+    "t": 19,
+    "load1": 6.3
+   },
+   {
+    "t": 22,
+    "load1": 7.96
+   },
+   {
+    "t": 25,
+    "load1": 7.64
+   },
+   {
+    "t": 28,
+    "load1": 7.64
+   },
+   {
+    "t": 31,
+    "load1": 7.27
+   },
+   {
+    "t": 34,
+    "load1": 7.27
+   },
+   {
+    "t": 37,
+    "load1": 7.01
+   },
+   {
+    "t": 40,
+    "load1": 6.52
+   },
+   {
+    "t": 43,
+    "load1": 6.52
+   },
+   {
+    "t": 46,
+    "load1": 6.16
+   },
+   {
+    "t": 49,
+    "load1": 5.91
+   },
+   {
+    "t": 53,
+    "load1": 5.91
+   },
+   {
+    "t": 56,
+    "load1": 5.52
+   },
+   {
+    "t": 59,
+    "load1": 5.52
+   },
+   {
+    "t": 62,
+    "load1": 5.39
+   },
+   {
+    "t": 65,
+    "load1": 5.04
+   },
+   {
+    "t": 68,
+    "load1": 5.04
+   },
+   {
+    "t": 71,
+    "load1": 4.72
+   },
+   {
+    "t": 74,
+    "load1": 4.72
+   },
+   {
+    "t": 77,
+    "load1": 4.42
+   },
+   {
+    "t": 80,
+    "load1": 4.15
+   },
+   {
+    "t": 83,
+    "load1": 4.15
+   },
+   {
+    "t": 86,
+    "load1": 4.05
+   },
+   {
+    "t": 89,
+    "load1": 3.97
+   },
+   {
+    "t": 93,
+    "load1": 3.97
+   },
+   {
+    "t": 96,
+    "load1": 3.97
+   },
+   {
+    "t": 99,
+    "load1": 3.97
+   },
+   {
+    "t": 102,
+    "load1": 4.29
+   },
+   {
+    "t": 105,
+    "load1": 4.35
+   },
+   {
+    "t": 108,
+    "load1": 4.35
+   },
+   {
+    "t": 111,
+    "load1": 4.16
+   },
+   {
+    "t": 114,
+    "load1": 4.16
+   },
+   {
+    "t": 117,
+    "load1": 3.99
+   },
+   {
+    "t": 120,
+    "load1": 4.07
+   },
+   {
+    "t": 123,
+    "load1": 4.07
+   },
+   {
+    "t": 126,
+    "load1": 3.9
+   },
+   {
+    "t": 129,
+    "load1": 3.75
+   },
+   {
+    "t": 132,
+    "load1": 3.75
+   },
+   {
+    "t": 136,
+    "load1": 3.61
+   },
+   {
+    "t": 139,
+    "load1": 3.61
+   },
+   {
+    "t": 142,
+    "load1": 3.56
+   },
+   {
+    "t": 145,
+    "load1": 3.6
+   },
+   {
+    "t": 148,
+    "load1": 3.6
+   },
+   {
+    "t": 151,
+    "load1": 3.47
+   },
+   {
+    "t": 154,
+    "load1": 3.47
+   },
+   {
+    "t": 157,
+    "load1": 3.27
+   },
+   {
+    "t": 160,
+    "load1": 3.33
+   },
+   {
+    "t": 163,
+    "load1": 3.33
+   }
+  ]
+ }
+}
