@@ -125,6 +125,27 @@ travelled over HTTP as one JSON slot, so each payload's bytes went out as
 b3nd-move `fix/listing-bytes-over-http` carries them as bytes to a client that
 asks for nested frames.
 
+The graph was measured apart, against Neo4j 5.26 Community in a local container
+over its HTTP Query API (`tests/search-neo4j-measure.ts`): 10,000 records of
+about 29 distinct words each under 41 owners, one owner holding 2,000. Searches
+under that owner, 100 runs each:
+
+| search                                 | matches here / all | db hits | p50 ms | p95 ms |
+| -------------------------------------- | ------------------ | ------- | ------ | ------ |
+| absent                                 | 0 / 0              | 1       | 5.6    | 11.4   |
+| rare                                   | 3 / 3              | 18      | 4.5    | 10.4   |
+| dense, `limit=20`                      | 1,905 / 9,480      | 69      | 5.3    | 10.0   |
+| rare here, dense elsewhere             | 2 / 3,994          | 8,771   | 11.8   | 21.9   |
+| ten owners in one read, `limit=5` each | (a batch)          | 2,754   | 3.9    | 9.0    |
+| the same ten, one read each            |                    | 2,754   | 26.1   | 57.6   |
+
+Asking for rows as well (`format=records`, read from a memory store) moved no
+figure by more than noise. Writing cost 0.8 to 1.0 ms per record, 500 at a time,
+and the graph took 17 MiB of store files against 3.1 MiB of payloads. A word
+rare under one owner and common under the others is the graph's weak case: it
+keeps no word list per owner, so after a walk of `page` docs it reads the word's
+every edge. The scope tokens of FTS5 are what answer that case.
+
 ## Doors
 
 A search answers inside its locator's literal prefix and nowhere else:
