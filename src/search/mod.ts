@@ -130,6 +130,7 @@ export {
   type Neo4jSearchOptions,
   orderKey,
   provisionNeo4jSearch,
+  warmNeo4jSearch,
 } from "./neo4j.ts";
 export {
   backfillElasticsearchSearch,

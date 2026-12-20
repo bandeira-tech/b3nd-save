@@ -679,8 +679,9 @@ and backfilled.
 mounts the same way (with `timeOf`, a `time` property on each doc), with a
 `Neo4jExecutor` (`run(cypher, params, { signal })`, for example over the Query
 API at `/db/neo4j/query/v2`), `provisionNeo4jSearch(executor)` for its
-constraints, and `backfillNeo4j(records, search, { prefix, from, budget })` to
-repair it.
+constraints, `backfillNeo4j(records, search, { prefix, from, budget })` to
+repair it, and `warmNeo4jSearch(executor, space)` once its fill is done and
+after each Neo4j start (see below).
 
 What to know before running one:
 
@@ -710,6 +711,15 @@ What to know before running one:
   omnibar's batch each locator whose folder lacks the word reads its edges
   again: 1 s p50 for 50 locators over 328,302 records
   ([README](README.md#every-member-as-large-as-the-tenant)).
+- **Neo4j compiles a search's statement once, and the first searches wait for
+  it.** Compiling it took 0.4 to 2.6 s here, longer under load; Neo4j keeps the
+  plan while it runs, and one plan serves batches of every size (see
+  [README](README.md#plans-compiled-inside-the-deadline)). Searches that come
+  while it compiles wait for it, inside their deadline: the first after Neo4j
+  starts, and the first after Neo4j decides the graph's statistics have changed
+  enough to plan again (a large fill). Call `warmNeo4jSearch(executor, space)`
+  when a fill is done and after each Neo4j start, before readers come: it asks
+  each statement once for no locator, and reads and writes nothing.
 - **A ranked search reads every match in scope.** URI order stops at
   `limit + 1`; `relevance` and `recent` score or sort every match first. A dense
   word costs what its matches cost, whatever the `limit`.

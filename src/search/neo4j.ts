@@ -250,6 +250,40 @@ export async function provisionNeo4jSearch(
 }
 
 /**
+ * Have Neo4j compile the statements a search asks, by asking each once
+ * for no locator under `space`. Neo4j keeps a compiled plan for as long
+ * as it runs, but compiling one took 0.4 to 2.6 s here, and every search
+ * that comes while it compiles waits for it: the first reads after Neo4j
+ * starts, or after a fill changes the graph's statistics much, can spend
+ * their whole deadline on it. Asked for by the operator, after a fill and
+ * after each Neo4j start, before readers come; it reads and writes
+ * nothing. Optional: without it the first search compiles them.
+ */
+export async function warmNeo4jSearch(
+  executor: Neo4jExecutor,
+  space: string,
+): Promise<void> {
+  checkSpace(space, "warmNeo4jSearch");
+  // The same parameters, of the same types, as a round asks with.
+  await executor.run(SEARCH_CYPHER, {
+    space,
+    round: { byDir: {}, wide: [], terms: [], asks: [] },
+    take: 1,
+    page: 1,
+    budget: 1,
+    most: 1,
+  });
+  await executor.run(RANKED_CYPHER, {
+    space,
+    round: { asks: [] },
+    take: 1,
+    budget: 1,
+    whole: RELEVANCE_WHOLE,
+    most: RELEVANCE_WORDS,
+  });
+}
+
+/**
  * Take one space out of the graph: its docs, words and folders, `batch`
  * nodes per statement. For an index retired, once nothing reads it.
  */
@@ -401,7 +435,7 @@ CALL (row) {
  * `Doc.key` too and joins the two. Only a doc says a word, so nothing else
  * is reached.
  *
- * Each term's edge count is read once per round (`$terms`, every term of
+ * Each term's edge count is read once per round (`$round.terms`, every term of
  * the batch once), not once per locator: an omnibar asks the same words
  * under every root, and a one-letter term starts hundreds of words.
  *
@@ -425,8 +459,8 @@ CALL (row) {
  * round is grouped by the term it starts from, and each such term's edges
  * are read once for its group (`byWords`). Each doc reached is handed to
  * the locators that can hold it: those whose template names the docs of
- * one folder are found by the doc's `dir` in `$byDir`, the others
- * (`$wide`: globs, holes that span folders) are each asked. Before, a
+ * one folder are found by the doc's `dir` in `$round.byDir`, the others
+ * (`$round.wide`: globs, holes that span folders) are each asked. Before, a
  * word rare under one folder and dense elsewhere was read whole once per
  * locator whose folder lacked it: 2,184,204 db hits for 50 locators on
  * the omnibar measure's typical org.
@@ -441,19 +475,32 @@ CALL (row) {
  * hands docs back in that order, and read the whole range to sort it
  * (2,001 db hits for a page of the tenant's notes, where it took 17).
  *
- * The seeks say `USING INDEX SEEK`, not `USING INDEX`: the plan is cached
- * per size of `$asks`, and for a batch of one the planner met the plain
- * hint with a scan of every word (15,400 db hits where the seek took 185).
+ * The seeks say `USING INDEX SEEK`, not `USING INDEX`: for a batch of one
+ * the planner met the plain hint with a scan of every word (15,400 db hits
+ * where the seek took 185).
+ *
+ * The round's lists travel inside one map, `$round`, never as parameters
+ * of their own. Neo4j caches a plan per statement and per size class of
+ * each list parameter (1, 2 to 10, 11 to 100, …), and compiling this
+ * statement takes 0.4 to 2.6 s: with `$asks` and `$terms` on their own,
+ * every new pair of sizes (a first batch of 20 roots, a first search of
+ * two words) compiled again, inside the read's deadline. Measured by a
+ * replay of the arena's 5× load, each read refused after the first second
+ * was the first of a new size (a first search of two words, a first batch
+ * of 20 roots), its statements waiting 1 to 2 s together; none was left
+ * once the lists moved into the map. A map is not sized, so one plan
+ * serves every batch; the seek hints above keep it the same plan whatever
+ * size it was compiled for.
  */
 const SEARCH_CYPHER = `
-UNWIND $terms AS t
+UNWIND $round.terms AS t
 CALL (t) {
   MATCH (w:Word) USING INDEX SEEK w:Word(space, w)
   WHERE w.space = $space AND w.w STARTS WITH t
   RETURN sum(COUNT { (w)<-[:SAYS]-() }) AS df
 }
 WITH collect({ t: t, df: df }) AS counts
-UNWIND $asks AS ask
+UNWIND $round.asks AS ask
 CALL (ask, counts) {
   UNWIND counts AS c
   WITH c WHERE c.t IN ask.terms
@@ -499,7 +546,7 @@ CALL (plans) {
   MATCH (w)<-[:SAYS]-(d)
   WITH DISTINCT start, d
   WITH start, d,
-    [i IN coalesce($byDir[d.dir], []) + $wide WHERE plans[i].start = start]
+    [i IN coalesce($round.byDir[d.dir], []) + $round.wide WHERE plans[i].start = start]
     AS mine
   WHERE size(mine) > 0
   UNWIND mine AS i
@@ -561,7 +608,7 @@ const WALK_DOUBLINGS = 6;
  * candidate after its cursor gives no row.
  */
 const RANKED_CYPHER = `
-UNWIND $asks AS ask
+UNWIND $round.asks AS ask
 CALL (ask) {
   UNWIND ask.terms AS t
   CALL (t) {
@@ -765,15 +812,17 @@ export function neo4jSearch(
           (signal) =>
             executor.run(RANKED_CYPHER, {
               space,
-              asks: live.map((p, i) => ({
-                i,
-                terms: p.asked.search.terms,
-                from: p.from,
-                to: p.to,
-                order: p.asked.order,
-                after: p.after,
-                afterKey: p.afterKey,
-              })),
+              round: {
+                asks: live.map((p, i) => ({
+                  i,
+                  terms: p.asked.search.terms,
+                  from: p.from,
+                  to: p.to,
+                  order: p.asked.order,
+                  after: p.after,
+                  afterKey: p.afterKey,
+                })),
+              },
               take: Number.isFinite(take) ? take : 2 ** 31 - 1,
               budget: page,
               whole: RELEVANCE_WHOLE,
@@ -844,18 +893,22 @@ export function neo4jSearch(
           (signal) =>
             executor.run(SEARCH_CYPHER, {
               space,
-              byDir,
-              wide,
-              terms: [...new Set(live.flatMap((p) => p.asked.search.terms))],
-              asks: live.map((p, i) => ({
-                i,
-                terms: p.asked.search.terms,
-                from: p.from,
-                to: p.to,
-                walked: p.walked,
-                long: p.long,
-                flat: p.dir !== null,
-              })),
+              round: {
+                byDir,
+                wide,
+                terms: [
+                  ...new Set(live.flatMap((p) => p.asked.search.terms)),
+                ],
+                asks: live.map((p, i) => ({
+                  i,
+                  terms: p.asked.search.terms,
+                  from: p.from,
+                  to: p.to,
+                  walked: p.walked,
+                  long: p.long,
+                  flat: p.dir !== null,
+                })),
+              },
               take,
               page,
               budget,
