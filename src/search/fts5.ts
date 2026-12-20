@@ -119,6 +119,15 @@
  * Every candidate the engine hands back is read and scored, so a ranked
  * search costs what the engine's side costs above, all of it, whatever
  * the `limit`. `x-order=recent` is refused: the index keeps no time.
+ *
+ * ## Rows the node behind no longer holds
+ *
+ * Fed by a follower, the index takes a delete some time after the node
+ * behind took it. A row the index names and the node behind no longer
+ * holds is skipped, and the index is asked again after it, so the page
+ * still holds `limit` rows when that many follow. A search for URIs reads
+ * no rows, so it can still name such a URI until the index takes the
+ * delete.
  */
 
 import type {
@@ -131,6 +140,7 @@ import type { SqliteExecutor } from "../sqlite/mod.ts";
 import { upperBound } from "../template/template.ts";
 import {
   answerPage,
+  askedAfter,
   compareUris,
   isSearch,
   parseSearchLocator,
@@ -733,24 +743,48 @@ export function ftsSearch(
         "This database does not compare text by code point, so it cannot walk URIs in the order a search answers in",
       );
     }
-    const hits = asked.order === null
-      ? find(asked).map((uri) => ({ uri, key: null }))
-      : ranked(asked);
-    const uris = hits.map((h) => h.uri);
-    const keys = hits.map((h) => h.key);
-    const limit = asked.limit ?? uris.length;
-    const page = uris.slice(0, limit);
-    const more = uris.length > limit;
-    if (asked.rows === "uris") return answerPage(asked, page, more, keys);
-    const records = page.length === 0 ? [] : await inner.read(page);
-    for (const [uri, payload] of records) {
-      if (payload === undefined || payload === null) {
-        throw new SearchError(
-          `${uri} is in the search index and not in the node behind it; the index is out of step`,
-        );
-      }
+    const hitsOf = (at: SearchLocator): { uri: string; key: number | null }[] =>
+      at.order === null
+        ? find(at).map((uri) => ({ uri, key: null }))
+        : ranked(at);
+    if (asked.rows === "uris") {
+      const hits = hitsOf(asked);
+      const limit = asked.limit ?? hits.length;
+      return answerPage(
+        asked,
+        hits.slice(0, limit).map((h) => h.uri),
+        hits.length > limit,
+        hits.map((h) => h.key),
+      );
     }
-    return answerPage(asked, records as Output[], more, keys);
+    // A row the index names and the node behind no longer holds is a delete
+    // the index has not followed yet: it is skipped, and the index is asked
+    // again after it for as many rows as were skipped, so the page holds
+    // `limit` rows whenever that many follow, and its cursor is its last row.
+    const rows: Output[] = [];
+    const keys: (number | null)[] = [];
+    let at = asked;
+    let more: boolean;
+    for (;;) {
+      const hits = hitsOf(at);
+      const limit = at.limit ?? hits.length;
+      const page = hits.slice(0, limit);
+      more = hits.length > limit;
+      const records = page.length === 0
+        ? []
+        : await inner.read(page.map((h) => h.uri));
+      let skipped = 0;
+      records.forEach(([uri, payload], i) => {
+        if (payload === undefined || payload === null) skipped++;
+        else {
+          rows.push([uri, payload]);
+          keys.push(page[i].key);
+        }
+      });
+      if (skipped === 0 || !more) break;
+      at = askedAfter(at, page[page.length - 1], skipped);
+    }
+    return answerPage(asked, rows, more, keys);
   }
 
   return {

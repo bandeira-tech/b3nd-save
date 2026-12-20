@@ -6,7 +6,10 @@
  * come from the store it is given, so they are never stale copies.
  *
  *     await provisionElasticsearchSearch(executor, "notes-search");
- *     const search = elasticsearchSearch({ executor, index: "notes-search", store });
+ *     const search = elasticsearchSearch({
+ *       executor, index: "notes-search", textOf: jsonText, store,
+ *       refresh: false, page: 256, deadlineMs: 2_000,
+ *     });
  *     await search.receive(outputs); // beside store.receive(outputs)
  *     await search.read(["mutable://app/orgs/acme/{account}/notes/{id}?search=dent&limit=20"]);
  *
@@ -81,6 +84,23 @@
  * Every `read` holds only searches. One `read` of several searches (an
  * omnibar, one per root) is answered by one `_msearch` per round, each
  * search with its own limit and cursor, answers in the order asked.
+ *
+ * ## Rows the store no longer holds
+ *
+ * A hit whose row the store no longer holds is a delete the index has not
+ * taken yet (a follower behind, `refresh: false`). Its row is skipped and
+ * the round goes on, so the page still holds `limit` rows when that many
+ * follow. A search for URIs reads no rows, so it can still name such a URI
+ * until the index takes the delete.
+ *
+ * ## Deadline
+ *
+ * A read takes at most `deadlineMs`, its `_msearch` rounds and its rows
+ * together. Past it the read is refused with `SearchDeadlineError`, naming
+ * what it waited on (Elasticsearch, or the store), and the `_msearch` in
+ * flight is handed an aborted signal. The whole read is refused, every
+ * locator: b3nd-core's `read` has no per-locator failure (see
+ * `deadline.ts`).
  */
 
 import type {
@@ -103,6 +123,7 @@ import {
   RELEVANCE_WORDS,
   timeKey,
 } from "./rank.ts";
+import { checkDeadline, type Deadlined, underDeadline } from "./deadline.ts";
 import {
   matches,
   SearchError,
@@ -163,10 +184,16 @@ export interface ElasticsearchSearchExecutor {
     ops: ElasticsearchBulkOp[],
     options: { refresh: ElasticsearchRefresh },
   ): Promise<ElasticsearchBulkItem[]>;
-  /** `POST /{index}/_msearch`: one response per body, in order. */
+  /**
+   * `POST /{index}/_msearch`: one response per body, in order. `signal`
+   * fires at the read's deadline: an executor that passes it on (to
+   * `fetch`) stops the request there. One that ignores it is not waited
+   * for past the deadline.
+   */
   msearch(
     index: string,
     bodies: Record<string, unknown>[],
+    options?: { signal?: AbortSignal },
   ): Promise<ElasticsearchSearchResponse[]>;
 }
 
@@ -182,8 +209,20 @@ export interface ElasticsearchSearchOptions {
    * refused; searches for URIs are answered.
    */
   store?: ProtocolRead;
-  /** The most hits asked of the engine per search per round. Default 256. */
-  page?: number;
+  /**
+   * The most hits asked of the engine per search per round. Required, a
+   * whole number from 1 to 10,000 (Elasticsearch's own most): the measures
+   * here ran 256.
+   */
+  page: number;
+  /**
+   * The most milliseconds a read may take, `_msearch` rounds and rows
+   * together. Required. Past it the read is refused with
+   * `SearchDeadlineError`, naming Elasticsearch or the store as what it
+   * waited on, and the `_msearch` in flight is aborted (see
+   * `ElasticsearchSearchExecutor.msearch`).
+   */
+  deadlineMs: number;
   /**
    * When a `receive` becomes visible to searches. Required: `"wait_for"`
    * reads its own writes and costs up to the index's refresh interval per
@@ -332,10 +371,15 @@ function settle(options: ElasticsearchSearchOptions, who: string) {
   if (options.refresh === undefined) {
     throw new Error(`${who}: refresh is required`);
   }
-  const page = Math.min(
-    10_000,
-    Math.max(1, Math.floor(options.page ?? 256)),
-  );
+  const page = options.page;
+  if (!Number.isInteger(page) || page < 1 || page > 10_000) {
+    throw new Error(
+      `${who}: page is required, a whole number from 1 to 10000; got ${
+        String(page)
+      }`,
+    );
+  }
+  const deadlineMs = checkDeadline(options.deadlineMs, who);
   if (options.timeOf !== undefined && typeof options.timeOf !== "function") {
     throw new Error(`${who}: timeOf, when given, must be a function`);
   }
@@ -345,6 +389,7 @@ function settle(options: ElasticsearchSearchOptions, who: string) {
     textOf,
     store: options.store,
     page,
+    deadlineMs,
     refresh: options.refresh,
     timeOf: options.timeOf,
   };
@@ -435,8 +480,15 @@ async function write(
 async function msearch(
   s: Settled,
   bodies: Record<string, unknown>[],
+  /** A read's deadline; a backfill run has none. */
+  d?: Deadlined,
 ): Promise<ElasticsearchSearchResponse[]> {
-  const responses = await s.executor.msearch(s.index, bodies);
+  const responses = d === undefined
+    ? await s.executor.msearch(s.index, bodies)
+    : await d.wait(
+      `Elasticsearch (index ${s.index})`,
+      (signal) => s.executor.msearch(s.index, bodies, { signal }),
+    );
   if (responses.length !== bodies.length) {
     throw new Error(
       `_msearch answered ${responses.length} searches for ${bodies.length}`,
@@ -574,7 +626,11 @@ class Job {
 }
 
 /** Answer a batch of searches: one `_msearch` and one store read per round. */
-async function answer(s: Settled, locators: string[]): Promise<unknown[]> {
+async function answer(
+  s: Settled,
+  locators: string[],
+  d: Deadlined,
+): Promise<unknown[]> {
   // A refused locator refuses the whole read, before anything is asked.
   const jobs = locators.map((locator) => {
     if (!isSearch(locator)) {
@@ -599,7 +655,7 @@ async function answer(s: Settled, locators: string[]): Promise<unknown[]> {
   for (;;) {
     const live = jobs.filter((job) => !job.done);
     if (live.length === 0) break;
-    const responses = await msearch(s, live.map((job) => job.body()));
+    const responses = await msearch(s, live.map((job) => job.body()), d);
     const exhausted = live.map((job, i) => job.take(responses[i]));
 
     // Rows are read from the store, all of this round's at once, and each
@@ -613,7 +669,7 @@ async function answer(s: Settled, locators: string[]): Promise<unknown[]> {
     }
     const current = new Map<string, unknown>();
     if (wanted.size > 0) {
-      const read = await s.store!.read([...wanted]);
+      const read = await d.wait("the store", () => s.store!.read([...wanted]));
       for (const [uri, payload] of read) current.set(uri, payload);
     }
 
@@ -624,6 +680,8 @@ async function answer(s: Settled, locators: string[]): Promise<unknown[]> {
           continue;
         }
         const payload = current.get(uri);
+        // A delete the index has not taken yet: skipped, and the round
+        // goes on to fill the page.
         if (payload === undefined || payload === null) continue;
         const text = s.textOf(uri, payload);
         if (text !== null && matches(text, job.asked.search)) {
@@ -651,7 +709,12 @@ export function elasticsearchSearch(
     receive: (outputs) => write(s, outputs),
 
     async read<T = unknown>(locators: string[]): Promise<Output<T>[]> {
-      const answers = await answer(s, locators);
+      const answers = await underDeadline(
+        "elasticsearchSearch",
+        s.deadlineMs,
+        locators,
+        (d) => answer(s, locators, d),
+      );
       return locators.map((locator, i): Output<T> => [
         locator,
         answers[i] as T,

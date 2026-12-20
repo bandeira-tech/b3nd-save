@@ -7,7 +7,9 @@
  *     (:Doc {uri, key, words, time?})-[:SAYS]->(:Word {w})
  *
  *     await provisionNeo4jSearch(executor);
- *     const search = neo4jSearch({ executor, textOf: jsonText, store });
+ *     const search = neo4jSearch({
+ *       executor, textOf: jsonText, store, page: 256, deadlineMs: 2_000,
+ *     });
  *     await store.receive(outputs);
  *     await search.receive(outputs);
  *     await search.read([
@@ -88,6 +90,21 @@
  * This node knows which URIs match. A search that asks for rows
  * (`format=records` on a template, a glob listing without `format=uris`)
  * reads them from `store`; without a store it is refused.
+ *
+ * A URI the graph names and the store no longer holds is a delete the
+ * graph has not followed yet (a follower behind, a writer between its two
+ * writes). Its row is skipped, and the graph is asked again after it, so
+ * the page still holds `limit` rows when that many follow. A search for
+ * URIs reads no rows, so it can still name such a URI until the graph
+ * takes the delete.
+ *
+ * ## Deadline
+ *
+ * A read takes at most `deadlineMs`, its rounds and its rows together.
+ * Past it the read is refused with `SearchDeadlineError`, naming what it
+ * waited on (Neo4j, or the store), and the statement in flight is handed
+ * an aborted signal. The whole read is refused, every locator: b3nd-core's
+ * `read` has no per-locator failure (see `deadline.ts`).
  */
 
 import type {
@@ -98,6 +115,7 @@ import type {
 import { upperBound } from "../template/template.ts";
 import {
   answerPage,
+  askedAfter,
   compareUris,
   isSearch,
   parseSearchLocator,
@@ -111,12 +129,19 @@ import {
   timeKey,
 } from "./rank.ts";
 import { SearchError, type TextOf, type TimeOf, words } from "./text.ts";
+import { checkDeadline, type Deadlined, underDeadline } from "./deadline.ts";
 
 /** Runs one Cypher statement and hands back its rows as objects. */
 export interface Neo4jExecutor {
+  /**
+   * A search's statements come with `signal`, which fires at the read's
+   * deadline: an executor that passes it on (to `fetch`) stops the request
+   * there. One that ignores it is not waited for past the deadline.
+   */
   run(
     cypher: string,
     params?: Record<string, unknown>,
+    options?: { signal?: AbortSignal },
   ): Promise<Record<string, unknown>[]>;
 }
 
@@ -133,9 +158,17 @@ export interface Neo4jSearchOptions {
   store?: Neo4jRecordSource;
   /**
    * The most candidates asked for per locator per round, and the most
-   * docs a walk passes before it goes on from the words. Default 256.
+   * docs a walk passes before it goes on from the words. Required, a whole
+   * number from 1: the measures here ran 256.
    */
-  page?: number;
+  page: number;
+  /**
+   * The most milliseconds a read may take, rounds and rows together.
+   * Required. Past it the read is refused with `SearchDeadlineError`,
+   * naming Neo4j or the store as what it waited on, and the statement in
+   * flight is aborted (see `Neo4jExecutor.run`).
+   */
+  deadlineMs: number;
   /**
    * A record's time, as its protocol reads it. Given, each doc keeps it and
    * the node answers `x-order=recent`; without it, that order is refused.
@@ -462,7 +495,15 @@ export function neo4jSearch(
   if (typeof textOf !== "function") {
     throw new Error("neo4jSearch: textOf is required");
   }
-  const page = Math.max(1, Math.floor(options.page ?? 256));
+  const page = options.page;
+  if (!Number.isInteger(page) || page < 1) {
+    throw new Error(
+      `neo4jSearch: page is required, a whole number from 1; got ${
+        String(page)
+      }`,
+    );
+  }
+  const deadlineMs = checkDeadline(options.deadlineMs, "neo4jSearch");
   const timeOf = options.timeOf;
   if (timeOf !== undefined && typeof timeOf !== "function") {
     throw new Error("neo4jSearch: timeOf, when given, must be a function");
@@ -472,7 +513,7 @@ export function neo4jSearch(
     : ["relevance", "recent"] as const;
 
   /** Run every ranked search to its page, one statement per round. */
-  async function rank(all: RankedPending[]): Promise<void> {
+  async function rank(all: RankedPending[], d: Deadlined): Promise<void> {
     for (let round = 0;; round++) {
       const live = all.filter((p) => !p.done);
       if (live.length === 0) return;
@@ -481,21 +522,25 @@ export function neo4jSearch(
         page * 2 ** round,
         Math.max(...live.map((p) => p.need - p.kept.length)),
       );
-      const rows = await executor.run(RANKED_CYPHER, {
-        asks: live.map((p, i) => ({
-          i,
-          terms: p.asked.search.terms,
-          from: p.from,
-          to: p.to,
-          order: p.asked.order,
-          after: p.after,
-          afterKey: p.afterKey,
-        })),
-        take: Number.isFinite(take) ? take : 2 ** 31 - 1,
-        budget: page,
-        whole: RELEVANCE_WHOLE,
-        most: RELEVANCE_WORDS,
-      });
+      const rows = await d.wait(
+        "Neo4j",
+        (signal) =>
+          executor.run(RANKED_CYPHER, {
+            asks: live.map((p, i) => ({
+              i,
+              terms: p.asked.search.terms,
+              from: p.from,
+              to: p.to,
+              order: p.asked.order,
+              after: p.after,
+              afterKey: p.afterKey,
+            })),
+            take: Number.isFinite(take) ? take : 2 ** 31 - 1,
+            budget: page,
+            whole: RELEVANCE_WHOLE,
+            most: RELEVANCE_WORDS,
+          }, { signal }),
+      );
       const got = new Map(rows.map((row) => [Number(row.i), row]));
       live.forEach((p, i) => {
         const hits = (got.get(i)?.hits ?? []) as [string, RankKey, string][];
@@ -518,7 +563,7 @@ export function neo4jSearch(
   }
 
   /** Run every pending search to its page, one statement per round. */
-  async function find(all: Pending[]): Promise<void> {
+  async function find(all: Pending[], d: Deadlined): Promise<void> {
     for (;;) {
       const live = all.filter((p) => !p.done);
       if (live.length === 0) return;
@@ -526,18 +571,22 @@ export function neo4jSearch(
         page,
         Math.max(...live.map((p) => p.need - p.kept.length)),
       );
-      const rows = await executor.run(SEARCH_CYPHER, {
-        terms: [...new Set(live.flatMap((p) => p.asked.search.terms))],
-        asks: live.map((p, i) => ({
-          i,
-          terms: p.asked.search.terms,
-          from: p.from,
-          to: p.to,
-          words: p.words,
-        })),
-        take,
-        budget: page,
-      });
+      const rows = await d.wait(
+        "Neo4j",
+        (signal) =>
+          executor.run(SEARCH_CYPHER, {
+            terms: [...new Set(live.flatMap((p) => p.asked.search.terms))],
+            asks: live.map((p, i) => ({
+              i,
+              terms: p.asked.search.terms,
+              from: p.from,
+              to: p.to,
+              words: p.words,
+            })),
+            take,
+            budget: page,
+          }, { signal }),
+      );
       const got = new Map(rows.map((row) => [Number(row.i), row]));
       live.forEach((p, i) => {
         const row = got.get(i);
@@ -567,49 +616,77 @@ export function neo4jSearch(
     }
   }
 
-  async function answer(asks: SearchLocator[]): Promise<unknown[]> {
-    const plain = asks.map((asked) =>
-      asked.order === null ? pending(asked) : null
-    );
-    const ranked = asks.map((asked) =>
-      asked.order === null ? null : rankedPending(asked)
-    );
-    await Promise.all([
-      find(plain.filter((p) => p !== null)),
-      rank(ranked.filter((p) => p !== null)),
-    ]);
-    const pages = asks.map((_, i) => {
-      const kept = plain[i]?.kept.map((uri) => ({ uri, key: null })) ??
-        ranked[i]!.kept;
-      const limit = asks[i].limit ?? kept.length;
-      const shown = kept.slice(0, limit);
-      return {
-        uris: shown.map((k) => k.uri),
-        keys: shown.map((k) => k.key),
-        more: kept.length > limit,
-      };
-    });
-    const wanted = pages.flatMap((pg, i) =>
-      asks[i].rows === "records" ? pg.uris : []
-    );
-    const records = new Map<string, unknown>();
-    if (wanted.length > 0) {
-      for (const [uri, payload] of await store!.read([...new Set(wanted)])) {
-        if (payload === undefined || payload === null) {
-          throw new SearchError(
-            `${uri} is in the search graph and not in the store; the graph is out of step (backfillNeo4j repairs it)`,
-          );
-        }
-        records.set(uri, payload);
+  /**
+   * Answer a batch: the graph's rounds, then one store read for the rows.
+   * A row the graph names and the store no longer holds is a delete the
+   * graph has not followed yet: it is skipped, and its locator asks the
+   * graph again after it for as many rows as were skipped, so a page holds
+   * `limit` rows whenever that many follow and its cursor is its last row.
+   */
+  async function answer(
+    asks: SearchLocator[],
+    d: Deadlined,
+  ): Promise<unknown[]> {
+    const state = asks.map((asked) => ({
+      at: asked,
+      rows: [] as (string | Output)[],
+      keys: [] as RankKey[],
+      more: false,
+      done: false,
+    }));
+    for (;;) {
+      const live = state.filter((s) => !s.done);
+      if (live.length === 0) break;
+      const plain = live.map((s) => s.at.order === null ? pending(s.at) : null);
+      const ranked = live.map((s) =>
+        s.at.order === null ? null : rankedPending(s.at)
+      );
+      await Promise.all([
+        find(plain.filter((p) => p !== null), d),
+        rank(ranked.filter((p) => p !== null), d),
+      ]);
+      const pages = live.map((s, i) => {
+        const kept = plain[i]?.kept.map((uri) => ({ uri, key: null })) ??
+          ranked[i]!.kept;
+        const limit = s.at.limit ?? kept.length;
+        return { shown: kept.slice(0, limit), more: kept.length > limit };
+      });
+      const wanted = pages.flatMap((pg, i) =>
+        live[i].at.rows === "records" ? pg.shown.map((k) => k.uri) : []
+      );
+      const records = new Map<string, unknown>();
+      if (wanted.length > 0) {
+        const read = await d.wait(
+          "the store",
+          () => store!.read([...new Set(wanted)]),
+        );
+        for (const [uri, payload] of read) records.set(uri, payload);
       }
+      live.forEach((s, i) => {
+        const { shown, more } = pages[i];
+        let skipped = 0;
+        for (const { uri, key } of shown) {
+          if (s.at.rows === "uris") {
+            s.rows.push(uri);
+            s.keys.push(key);
+            continue;
+          }
+          const payload = records.get(uri);
+          if (payload === undefined || payload === null) {
+            skipped++;
+            continue;
+          }
+          s.rows.push([uri, payload]);
+          s.keys.push(key);
+        }
+        s.more = more;
+        if (skipped === 0 || !more) s.done = true;
+        else s.at = askedAfter(s.at, shown[shown.length - 1], skipped);
+      });
     }
-    return asks.map((asked, i) => {
-      const { uris, keys, more } = pages[i];
-      const rows: (string | Output)[] = asked.rows === "uris"
-        ? uris
-        : uris.map((uri): Output => [uri, records.get(uri)]);
-      return answerPage(asked, rows, more, keys);
-    });
+    return asks.map((asked, i) =>
+      answerPage(asked, state[i].rows, state[i].more, state[i].keys)
+    );
   }
 
   function rowOf(uri: string, payload: unknown): Row {
@@ -681,7 +758,12 @@ export function neo4jSearch(
         return asked;
       });
       if (asks.length === 0) return [];
-      const answers = await answer(asks);
+      const answers = await underDeadline(
+        "neo4jSearch",
+        deadlineMs,
+        locators,
+        (d) => answer(asks, d),
+      );
       return locators.map((locator, i): Output<T> => [
         locator,
         answers[i] as T,

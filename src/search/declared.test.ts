@@ -238,6 +238,8 @@ function esOptions(
     timeOf: d.timeOf ?? undefined,
     store: records,
     refresh: "wait_for",
+    page: 256,
+    deadlineMs: 30_000,
   };
 }
 

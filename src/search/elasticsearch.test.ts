@@ -18,7 +18,7 @@
  * Each integration test works in an index of its own and deletes it.
  */
 
-import { assert, assertEquals, assertRejects } from "@std/assert";
+import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import type {
   Output,
   ProtocolInterfaceNode,
@@ -46,6 +46,7 @@ import {
 } from "./elasticsearch.ts";
 import { compareUris, isSearch } from "./locator.ts";
 import { jsonText, SearchError, type TextOf } from "./text.ts";
+import { SearchDeadlineError } from "./deadline.ts";
 
 const encoder = new TextEncoder();
 
@@ -212,6 +213,8 @@ async function setup(
     textOf,
     store,
     refresh: "wait_for",
+    page: 256,
+    deadlineMs: 30_000,
     ...extra,
   };
   const search = elasticsearchSearch(options);
@@ -340,6 +343,8 @@ Deno.test("elasticsearch search: rows need a store; URIs do not", async () => {
     index: "t",
     textOf: jsonText,
     refresh: "wait_for",
+    page: 256,
+    deadlineMs: 30_000,
   });
   await search.receive([[`${NOTES}1`, { t: "ana" }]]);
   const [[, uris]] = await search.read([`${NOTES}{id}?search=an`]);
@@ -379,6 +384,139 @@ Deno.test("elasticsearch search: rows are the store's current records, checked a
   // URIs come from the index alone, which still says all three.
   const [[, uris]] = await search.read([`${NOTES}{id}?search=ana`]);
   assertEquals((uris as string[]).length, 3);
+});
+
+/** Read every page of a paged search, each page's rows as URIs. */
+async function pages(
+  node: ProtocolInterfaceNode,
+  first: string,
+): Promise<string[][]> {
+  const out: string[][] = [];
+  for (let at: string | null = first; at !== null;) {
+    const [[, answer]] = await node.read([at]);
+    const rows = answer as unknown[];
+    const [again, { next }] = rows[rows.length - 1] as [
+      string,
+      { next: string | null },
+    ];
+    out.push(
+      rows.slice(0, -1).map((row) =>
+        typeof row === "string" ? row : (row as Output)[0]
+      ),
+    );
+    at = next === null ? null : again;
+    if (out.length > 20) throw new Error("the paging does not end");
+  }
+  return out;
+}
+
+Deno.test("elasticsearch search: a row the index names and the store no longer holds is skipped, and the page still fills", async () => {
+  const fake = fakeExecutor();
+  const { store, search } = await setup(fake, "t", jsonText, { page: 2 });
+  const uris = [1, 2, 3, 4, 5, 6].map((i) => `${NOTES}${i}`);
+  const records: Output[] = uris.map((uri) => [uri, { t: "ana" }]);
+  await store.receive(asBytes(records));
+  await search.receive(records);
+  // The store takes deletes the index has not taken yet.
+  await store.receive([[uris[2], null], [uris[3], null]]);
+  for (const order of ["", "&x-order=relevance"]) {
+    assertEquals(
+      await pages(
+        search,
+        `${NOTES}{id}?search=ana&format=records&limit=2${order}`,
+      ),
+      [[uris[0], uris[1]], [uris[4], uris[5]]],
+      order,
+    );
+  }
+  // URIs only: the index alone answers, and still names them.
+  const [[, named]] = await search.read([`${NOTES}{id}?search=ana`]);
+  assertEquals(named, uris);
+});
+
+Deno.test("elasticsearch search: page and deadlineMs are required, with no default", async () => {
+  const fake = fakeExecutor();
+  const base = {
+    executor: fake,
+    index: "t",
+    textOf: jsonText,
+    refresh: "wait_for" as const,
+  };
+  const refused = (options: Record<string, unknown>, says: string) =>
+    assertThrows(
+      () =>
+        elasticsearchSearch(
+          { ...base, ...options } as unknown as ElasticsearchSearchOptions,
+        ),
+      Error,
+      says,
+    );
+  refused({ deadlineMs: 1_000 }, "page is required");
+  for (const page of [0, 1.5, 10_001, NaN, "256"]) {
+    refused({ page, deadlineMs: 1_000 }, "page is required");
+  }
+  refused({ page: 256 }, "deadlineMs is required");
+  for (const deadlineMs of [0, -1, NaN, Infinity, "1000"]) {
+    refused({ page: 256, deadlineMs }, "deadlineMs is required");
+  }
+  elasticsearchSearch({ ...base, page: 10_000, deadlineMs: 1 });
+  // A backfill takes the same options, and refuses them the same way.
+  const records = await memoryNode();
+  await assertRejects(
+    () =>
+      backfillElasticsearchSearch(
+        records,
+        { ...base, deadlineMs: 1_000 } as unknown as ElasticsearchSearchOptions,
+        { prefix: NOTES },
+      ),
+    Error,
+    "page is required",
+  );
+});
+
+Deno.test("elasticsearch search: a paused engine refuses the read within its deadline, naming Elasticsearch, and aborts the _msearch", async () => {
+  const fake = fakeExecutor();
+  const { search } = await setup(fake, "t", jsonText, { deadlineMs: 100 });
+  const signals: (AbortSignal | undefined)[] = [];
+  fake.msearch = (_index, _bodies, options) => {
+    signals.push(options?.signal);
+    return new Promise(() => {});
+  };
+  const locators = [
+    `${NOTES}{id}?search=ana&limit=5`,
+    "mutable://app/orgs/acme/u2/notes/{id}?search=bia&format=records",
+    "mutable://app/orgs/beta/**?fn=find&search=caf&limit=3",
+  ];
+  const began = performance.now();
+  const e = await assertRejects(
+    () => search.read(locators),
+    SearchDeadlineError,
+    "Elasticsearch (index t) did not answer within the deadline of 100 ms",
+  );
+  const took = performance.now() - began;
+  assert(took >= 90 && took < 2_000, `refused after ${took} ms`);
+  assertEquals(e.waitingOn, "Elasticsearch (index t)");
+  assertEquals(e.locators, locators);
+  // One _msearch for the batch, and it was aborted.
+  assertEquals(signals.length, 1);
+  assert(signals[0]?.aborted);
+});
+
+Deno.test("elasticsearch search: an engine that answers in time is not refused, and one that throws fails the read", async () => {
+  const fake = fakeExecutor();
+  const { store, search } = await setup(fake, "t", jsonText, {
+    deadlineMs: 5_000,
+  });
+  await store.receive(asBytes([[`${NOTES}1`, { t: "ana" }]]));
+  await search.receive([[`${NOTES}1`, { t: "ana" }]]);
+  const [[, uris]] = await search.read([`${NOTES}{id}?search=an`]);
+  assertEquals(uris, [`${NOTES}1`]);
+  fake.msearch = () => Promise.reject(new Error("cluster is down"));
+  await assertRejects(
+    () => search.read([`${NOTES}{id}?search=an`]),
+    Error,
+    "cluster is down",
+  );
 });
 
 /** Searches of every shape, over one corpus. */

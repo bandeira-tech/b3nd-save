@@ -2,6 +2,43 @@
 
 ## Unreleased
 
+### Changed — search: a deadline on engine reads, deleted rows skipped
+
+Measured in the search arena: with Neo4j paused, a read of many locators hung
+until the client's 10 s timeout; and FTS5 and Neo4j refused a whole read when a
+row they found had been deleted from the store and not yet followed.
+
+- **`deadlineMs` is required** on `neo4jSearch` and `elasticsearchSearch`: the
+  most a read may take, its engine rounds and its store read together. Past it
+  the read is refused with `SearchDeadlineError` (exported), whose message and
+  `waitingOn` name what it waited on (`Neo4j`, `Elasticsearch (index …)`, or
+  `the store`). It has no `code`: a node failing, not a refused locator.
+- The request in flight is aborted: `Neo4jExecutor.run` and
+  `ElasticsearchSearchExecutor.msearch` take a third argument,
+  `{ signal?: AbortSignal }`, that fires at the deadline. An executor that
+  ignores it is not waited for, and no further round is asked.
+- **The whole read is refused, not one locator.** b3nd-core's `read` answers one
+  `Output` per locator and has no per-locator failure (`ProtocolRead`: a failure
+  throws; `Rig.read`: "every Output is a success"). So one engine's stall or
+  throw still fails every locator of the read it was asked in, within the
+  deadline now rather than without end. A failure that stays one locator's waits
+  on a per-locator error shape in the grammar.
+- **`page` is required** on `neo4jSearch` and `elasticsearchSearch`; it
+  defaulted to 256. Elasticsearch refuses a `page` above 10,000 rather than
+  lowering it.
+- **A row the index names and the store no longer holds is skipped** by
+  `ftsSearch` and `neo4jSearch`, as `elasticsearchSearch` already did, instead
+  of refusing the read as "out of step". The node asks again after it, so a page
+  holds `limit` rows when that many follow and its cursor is its last row. A
+  search for URIs reads no rows, so it can still name such a URI until the
+  delete is followed.
+- `postingSearch` skipped such a row but did not ask again: a page whose every
+  row was gone ended the paging (`next: null`) with rows still to come. It now
+  fills the page as the others do.
+
+Breaking, for the prototype on this branch: every `neo4jSearch` and
+`elasticsearchSearch` call needs `page` and `deadlineMs`.
+
 ### Added — search: index declarations taken while the node runs
 
 A node that serves many tenants gets index declarations as apps are installed,
