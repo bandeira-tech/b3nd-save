@@ -21,6 +21,11 @@
  *   - `elasticsearchSearch`: an Elasticsearch index kept as a projection
  *     beside a store, filled on `receive` and by
  *     `backfillElasticsearchSearch`; rows are read from the store.
+ *
+ * Index declarations (`./DECLARATIONS.md`): an app says as data what it
+ * expects indexed (`IndexDeclaration`), `interpret` turns that into a
+ * `TextOf` and a `TimeOf`, and `declaredSearch` serves several, each
+ * asked for by name with `x-search.index=name@version`.
  */
 
 export {
@@ -40,6 +45,7 @@ export {
 export {
   answerPage,
   compareUris,
+  INDEX_PARAM,
   isSearch,
   literalScope,
   parseSearchLocator,
@@ -97,6 +103,23 @@ export {
   searchDocId,
   searchScopes,
 } from "./elasticsearch.ts";
+export {
+  declarationKey,
+  type Decoder,
+  type IndexDeclaration,
+  interpret,
+  type Interpreted,
+  parseDeclaration,
+  parseIndexKey,
+  type TimeOf,
+} from "./declaration.ts";
+export {
+  declaredSearch,
+  type DeclaredSearchOptions,
+  indexAsked,
+  type Unnamed,
+  withIndex,
+} from "./declared.ts";
 export {
   type ConformanceOptions,
   CORPUS_TEMPLATE,
