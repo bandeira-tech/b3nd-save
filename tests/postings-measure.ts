@@ -1,7 +1,14 @@
 /**
- * What postings cost, measured: rows written per record, and keys and
- * rows read per search, on 10,000 records of 10 to 60 words drawn from a
- * vocabulary with a long tail. A scan reads every record in scope.
+ * What postings cost, measured, on 10,000 records of 10 to 60 words drawn
+ * from a vocabulary with a long tail, a third of them then rewritten:
+ *
+ *   1. rows written per save, for each layout, as outputs and as rows
+ *      of the SQLite store here (a row and its two indexes: 3 per new
+ *      key, 1 per key overwritten);
+ *   2. keys and leaves read per search, for each layout;
+ *   3. round trips against keys, for larger first pages.
+ *
+ * A scan reads every record in scope.
  *
  *     deno run -A tests/postings-measure.ts [records]
  */
@@ -114,60 +121,78 @@ const layoutOf = (heads: number[], words: boolean): PostingLayout => ({
   words,
 });
 
-// ── rows written ────────────────────────────────────────────────────
+const LAYOUTS: [string, number[], boolean][] = [
+  ["leaf only", [], false],
+  ["heads 1 + leaf", [1], false],
+  ["words + leaf", [], true],
+  ["heads 3 + words + leaf", [3], true],
+  ["heads 1 + words + leaf", [1], true],
+  ["heads 1,2,3 + words + leaf", [1, 2, 3], true],
+];
 
-const written: string[] = [];
-const range = (n: number) => Array.from({ length: n }, (_, i) => i + 1);
-for (
-  const [heads, wordLists] of [
-    [[1], false],
-    [[1], true],
-    [[1, 2], false],
-    [[1, 2], true],
-    [[1, 2, 3], false],
-    [[1, 2, 3], true],
-    [[1, 2, 4], true],
-    [[1, 2, 3, 4], false],
-    [[1, 2, 3, 5, 8], false],
-    [range(64), false],
-  ] as [number[], boolean][]
-) {
+// ── 1. rows written per save ────────────────────────────────────────
+
+// Notes as short as an app's: six words.
+const short: Output[] = Array.from({ length: 2000 }, (_, i) => [
+  `${NOTES}s${i}`,
+  { body: Array.from({ length: 6 }, draw).join(" ") },
+]);
+
+/** Rows of this SQLite store: a new key is a row and two index entries. */
+const storeRows = (outputs: Output[], overwritten: number) =>
+  3 * (outputs.length - overwritten) + overwritten;
+
+console.log(
+  `\n${corpus.length} records, ${
+    (corpus.reduce((n, [u, p]) => n + words(jsonText(u, p)!).length, 0) /
+      corpus.length).toFixed(1)
+  } distinct words each; short notes 6 words\n`,
+);
+console.log(
+  "| layout | outputs per new record | store rows | per rewrite | store rows | 6-word note | store rows |",
+);
+console.log("|---|---|---|---|---|---|---|");
+for (const [name, heads, wordLists] of LAYOUTS) {
   const c = compileLayout(layoutOf(heads, wordLists));
-  let rows = 0;
+  let made = 0;
+  let madeRows = 0;
   let again = 0;
+  let againRows = 0;
+  let small = 0;
+  let smallRows = 0;
   const leaves = new Map<string, string[]>();
   for (const [uri, payload] of corpus) {
     const text = jsonText(uri, payload)!;
-    rows += indexRecord(c, uri, text, null).outputs.length;
+    const { outputs } = indexRecord(c, uri, text, null);
+    made += outputs.length;
+    madeRows += storeRows(outputs, 0);
     leaves.set(uri, words(text));
   }
   for (const [uri, payload] of rewrites) {
-    again += indexRecord(c, uri, jsonText(uri, payload), {
+    const { outputs } = indexRecord(c, uri, jsonText(uri, payload), {
       words: leaves.get(uri)!,
-    }).outputs.length;
+    });
+    again += outputs.length;
+    // The leaf is overwritten; every posting written is a new key.
+    againRows += storeRows(outputs, 1);
   }
-  written.push(
-    `| ${heads.length > 8 ? "1..64" : heads.join(",")} | ${
-      wordLists ? "yes" : "no"
-    } | ${(rows / corpus.length).toFixed(1)} | ${
-      (again / rewrites.length).toFixed(1)
-    } |`,
+  for (const [uri, payload] of short) {
+    const { outputs } = indexRecord(c, uri, jsonText(uri, payload), null);
+    small += outputs.length;
+    smallRows += storeRows(outputs, 0);
+  }
+  const avg = (n: number, d: number) => (n / d).toFixed(1);
+  console.log(
+    `| ${name} | ${avg(made, corpus.length)} | ${
+      avg(madeRows, corpus.length)
+    } | ${avg(again, rewrites.length)} | ${avg(againRows, rewrites.length)} | ${
+      avg(small, short.length)
+    } | ${avg(smallRows, short.length)} |`,
   );
 }
-const wordsPer = corpus.reduce(
-  (n, [uri, p]) => n + words(jsonText(uri, p)!).length,
-  0,
-) / corpus.length;
-console.log(
-  `\n${corpus.length} records, ${wordsPer.toFixed(1)} distinct words each\n`,
-);
-console.log(
-  "| heads | word lists | rows written per record | per rewrite (leaf known) |",
-);
-console.log("|---|---|---|---|");
-for (const line of written) console.log(line);
+console.log("\nThe record itself adds one output (3 store rows) to each save.");
 
-// ── keys and rows read ──────────────────────────────────────────────
+// ── reading ─────────────────────────────────────────────────────────
 
 function sqlite() {
   const db = new Database(":memory:");
@@ -235,31 +260,23 @@ const medium2 =
     w !== medium && n < RECORDS / 10 && n > RECORDS / 40
   )![0];
 const rare = near(3);
-const long = byDf.find(([w, n]) => w.length >= 7 && n > RECORDS / 50)![0];
-const SEARCHES: [string, string][] = [
-  ["dense word", dense],
-  ["medium word", medium],
-  ["rare word", rare],
-  ["no match, rare start", "zqxj"],
-  ["no match, dense start", dense + "zq"],
-  ["two medium words", `${medium} ${medium2}`],
-  ["dense + rare", `${dense} ${rare}`],
-  ["1-letter prefix", dense.slice(0, 1)],
-  ["2-letter prefix", medium.slice(0, 2)],
-  ["5-letter prefix", long.slice(0, 5)],
-];
 const truth = (search: string) =>
   [...now].filter(([uri, p]) => matches(jsonText(uri, p)!, search)).length;
 
-for (
-  const [heads, wordLists] of [
-    [[1, 2], true],
-    [[1, 2, 3], false],
-    [[1, 2, 3], true],
-    [[1, 2, 4], true],
-    [[1, 2, 3, 5, 8], false],
-  ] as [number[], boolean][]
-) {
+type Search = [name: string, search: string, limit: number | undefined];
+const SEARCHES: Search[] = [
+  ["rare word", rare, undefined],
+  ["no match", "zqxj", undefined],
+  ["typo of a dense word", dense + "zq", undefined],
+  ["2 letters, limit=20", medium.slice(0, 2), 20],
+  ["2 letters", medium.slice(0, 2), undefined],
+  ["dense word, limit=20", dense, 20],
+  ["1 letter, limit=20", dense.slice(0, 1), 20],
+  ["medium word", medium, undefined],
+  ["two medium words", `${medium} ${medium2}`, undefined],
+];
+
+async function build(heads: number[], wordLists: boolean) {
   const { db, rows, executor } = sqlite();
   const store = new SqliteStore("t", executor);
   await store.provisionEntity(store.entitySupport(BYTES_ENTITY));
@@ -269,46 +286,74 @@ for (
   const encoder = new TextEncoder();
   const bytes = (o: Output[]): Output[] =>
     o.map(([u, p]) => [u, encoder.encode(JSON.stringify(p))]);
-  const started = performance.now();
   for (let i = 0; i < corpus.length; i += 500) {
     await writer.receive(bytes(corpus.slice(i, i + 500)));
   }
   for (let i = 0; i < rewrites.length; i += 500) {
     await writer.receive(bytes(rewrites.slice(i, i + 500)));
   }
-  const [[, count]] = await client.read<number>([
-    "mutable://app/accounts/a1/.search/notes/**?fn=count",
-  ]);
-  const reader = postingSearch(metered(client), { ...layout, keys: nodeKeys });
-  console.log(
-    `\nheads ${heads.join(",")}${
-      wordLists ? " and word lists" : ""
-    }: ${count} index rows, written in ${
-      ((performance.now() - started) / 1000).toFixed(1)
-    }s\n`,
-  );
-  console.log(
-    "| search | matches | keys | leaves+records | sqlite rows | round trips | keys (limit=20) | leaves+records (limit=20) | sqlite rows (limit=20) | round trips (limit=20) |",
-  );
-  console.log("|---|---|---|---|---|---|---|---|---|---|");
-  for (const [name, search] of SEARCHES) {
-    const cells: string[] = [];
-    let got = 0;
-    for (const limit of ["", "&limit=20"]) {
-      Object.assign(meter, { keys: 0, points: 0, calls: 0 });
-      rows.n = 0;
-      const [[, answer]] = await reader.read<unknown[]>([
-        `${NOTES}{id}?search=${encodeURIComponent(search)}${limit}`,
-      ]);
-      if (limit === "") got = answer.length;
-      cells.push(
-        `${meter.keys} | ${meter.points} | ${rows.n} | ${meter.calls}`,
-      );
-    }
+  const ask = async ([, search, limit]: Search, firstPage = 4) => {
+    const reader = postingSearch(metered(client), {
+      ...layout,
+      keys: nodeKeys,
+      firstPage,
+    });
+    Object.assign(meter, { keys: 0, points: 0, calls: 0 });
+    rows.n = 0;
+    const [[, answer]] = await reader.read<unknown[]>([
+      `${NOTES}{id}?search=${encodeURIComponent(search)}${
+        limit === undefined ? "" : `&limit=${limit}`
+      }`,
+    ]);
+    const got = limit === undefined ? answer.length : answer.length - 1;
     const want = truth(search);
-    if (got !== want) throw new Error(`${search}: ${got} found, ${want} true`);
-    console.log(`| ${name} (\`${search}\`) | ${got} | ${cells.join(" | ")} |`);
+    if (limit === undefined ? got !== want : got !== Math.min(limit, want)) {
+      throw new Error(`${search}: ${got} found, ${want} true`);
+    }
+    return { ...meter, want };
+  };
+  return { ask, close: () => db.close() };
+}
+
+// ── 2. keys + leaves read per search ────────────────────────────────
+
+const table: string[][] = SEARCHES.map(([name, search]) => [
+  `${name} (\`${search}\`)`,
+  String(truth(search)),
+]);
+for (const [, heads, wordLists] of LAYOUTS) {
+  const { ask, close } = await build(heads, wordLists);
+  for (const [i, s] of SEARCHES.entries()) {
+    const m = await ask(s);
+    table[i].push(`${m.keys} + ${m.points}`);
   }
-  db.close();
+  close();
+}
+console.log("\nKeys + leaves read per search (each is one store row read)\n");
+console.log(`| search | matches | ${LAYOUTS.map(([n]) => n).join(" | ")} |`);
+console.log(`|---|---|${LAYOUTS.map(() => "---").join("|")}|`);
+for (const row of table) console.log(`| ${row.join(" | ")} |`);
+
+// ── 3. round trips against keys ─────────────────────────────────────
+
+{
+  const { ask, close } = await build([1, 2, 3], true);
+  const firsts = [1, 4, 16, 64];
+  console.log(
+    "\nRound trips / keys + leaves, heads 1,2,3 + words, by first page\n",
+  );
+  console.log(
+    `| search | ${firsts.map((f) => `first page ${f}`).join(" | ")} |`,
+  );
+  console.log(`|---|${firsts.map(() => "---").join("|")}|`);
+  for (const s of SEARCHES) {
+    const cells: string[] = [];
+    for (const f of firsts) {
+      const m = await ask(s, f);
+      cells.push(`${m.calls} / ${m.keys + m.points}`);
+    }
+    console.log(`| ${s[0]} | ${cells.join(" | ")} |`);
+  }
+  close();
 }
 console.log(`\nA scan reads ${RECORDS} records for every search.`);

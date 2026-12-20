@@ -176,12 +176,16 @@ Deno.test("postings - conformance on SQLite, read by seeking", async () => {
   }
 });
 
-Deno.test("postings - conformance with one head length, and with many", async () => {
+Deno.test("postings - conformance with no heads, one, and many", async () => {
   for (
-    const [heads, words] of [[[1], true], [[1], false], [
-      [1, 2, 3, 5, 8, 13],
-      false,
-    ]] as const
+    const [heads, words] of [
+      [[], false],
+      [[], true],
+      [[1], false],
+      [[1], true],
+      [[3], true],
+      [[1, 2, 3, 5, 8, 13], false],
+    ] as [number[], boolean][]
   ) {
     const { node, close } = await sqliteNode();
     try {

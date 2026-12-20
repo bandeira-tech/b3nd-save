@@ -65,11 +65,21 @@ export interface PostingSearchOptions extends PostingLayout {
   keys: (node: ProtocolInterfaceNode) => OrderedKeys;
   /** Most keys asked for in one question. Default 256. */
   page?: number;
+  /**
+   * Keys asked for when a list is first read and after a jump. Default
+   * 4, which read about as few keys as 1 and took fewer round trips in
+   * `tests/postings-measure.ts`. More: fewer round trips where lists
+   * interleave, for more keys.
+   */
+  firstPage?: number;
 }
 
 // The most words a term longer than its head is read through at once;
-// past it, the term's head list is read and checked against leaves.
+// past it, the term's head list is read and checked against leaves. A
+// term with no head list at all would be checked against every leaf, so
+// it is read through many more words first.
 const UNION = 16;
+const WIDE_UNION = 128;
 
 // Marks for the holes of a locator, characters no URI holds.
 const ONE = "\u0001";
@@ -131,7 +141,7 @@ class PostingList implements Seeker {
   private keys: string[] = [];
   private start: { from: string; open: boolean } | null = null;
   private done = false;
-  private size = 1;
+  private size: number;
   private used = 0;
   private handed: string | null = null;
   readonly below: string | null;
@@ -146,7 +156,9 @@ class PostingList implements Seeker {
     readonly under: string,
     endTail: string | null,
     private readonly page: number,
+    private readonly first: number,
   ) {
+    this.size = first;
     this.below = endTail === null ? upperBound(under) : list + endTail;
   }
 
@@ -163,7 +175,7 @@ class PostingList implements Seeker {
     // over starts it again at one key.
     if (this.start !== null && this.used >= this.keys.length) {
       this.size = Math.min(this.page, this.size * 2);
-    } else if (this.used * 2 < this.keys.length) this.size = 1;
+    } else if (this.used * 2 < this.keys.length) this.size = this.first;
     return this.read(from, open);
   }
 
@@ -369,6 +381,7 @@ export function postingSearch(
   const c = compileLayout(options);
   const node = coalesce(inner);
   const page = Math.max(1, options.page ?? 256);
+  const first = Math.min(page, Math.max(1, options.firstPage ?? 4));
   const heads = options.heads;
 
   /** The head a term is read from: its longest head length, and exact? */
@@ -384,19 +397,20 @@ export function postingSearch(
 
   /**
    * The words a term starts, read from the whole-word lists one key per
-   * word, up to `UNION + 1`.
+   * word, up to `most + 1`.
    */
   const wordsStarting = async (
     keys: OrderedKeys,
     root: string,
     term: string,
+    most: number,
   ): Promise<string[]> => {
     const base = wordsOf(root);
     const under = base + term;
     const below = upperBound(under);
     const found: string[] = [];
     let from = under;
-    while (found.length <= UNION) {
+    while (found.length <= most) {
       const [key] = await keys({ from, open: false, below, limit: 1, under });
       if (key === undefined) break;
       const word = key.slice(base.length, key.indexOf("/", base.length));
@@ -441,8 +455,8 @@ export function postingSearch(
     const narrow = s.lower.startsWith(prefix)
       ? s.lower.slice(prefix.length)
       : "";
-    const posting = (list: string) =>
-      new PostingList(keys, list, list + narrow, endTail, page);
+    const posting = (list: string, start = first) =>
+      new PostingList(keys, list, list + narrow, endTail, page, start);
     const seekers = new Map<string, Seeker>();
     for (const term of s.search.terms) {
       const { token, exact } = headFor(term);
@@ -450,10 +464,14 @@ export function postingSearch(
       // starts when they are few. Only where the locator names the whole
       // partition: the word lists are listed across all of it.
       if (!exact && c.layout.words && narrow === "") {
-        const starts = await wordsStarting(keys, part.root, term);
+        const most = token === null ? WIDE_UNION : UNION;
+        const starts = await wordsStarting(keys, part.root, term, most);
         if (starts.length === 0) return;
-        if (starts.length <= UNION) {
-          const lists = starts.map((w) => posting(wordListOf(part.root, w)));
+        if (starts.length <= most) {
+          // Many lists in one: each starts at one key.
+          const lists = starts.map((w) =>
+            posting(wordListOf(part.root, w), starts.length > 1 ? 1 : first)
+          );
           seekers.set(
             `~${starts.join(" ")}`,
             lists.length === 1 ? lists[0] : new UnionList(lists),
