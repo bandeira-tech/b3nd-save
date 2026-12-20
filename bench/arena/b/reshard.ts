@@ -4,15 +4,21 @@
  *
  *   - `pages`: read the prefix on the source as a paged
  *     `<prefix>**?fn=find&limit=` and follow each page's cursor slot;
- *   - `copyPrefix`: `receive` each page into the target through a
- *     b3nd-core `Rig` with the target as its one route, awaiting
- *     `op.settled` and refusing what a route refused (an unsettled ack is
- *     not "stored", see `rig.ts`);
+ *   - `copyPrefix`: send each page to the target (`receive`, through a
+ *     b3nd-core `Rig` with the target as its one route), then read the
+ *     page's URIs back from the target before the next page goes; a row
+ *     still absent after a while is read again on the source and sent
+ *     again, unless the source no longer holds it;
  *   - `reconcile`: page both sides, and for every URI where they differ
  *     read both again and set the target to what the source holds (a
- *     `receive`, or a removal handed to the target's in-process worker);
+ *     send, or a removal handed to the target's in-process worker); the
+ *     caller repeats it until a pass reads both sides equal;
  *   - `retire`: page the source and hand every URI to the source's
  *     in-process worker for removal.
+ *
+ * `receive` is fire-and-forget: it promises nothing about settlement.
+ * Every step here confirms by `read` what it sent; `op.settled` is only
+ * timed, as a figure, never taken as proof.
  *
  * Removals never travel over HTTP: b3nd-move's binding has no delete, on
  * purpose. The caller passes `remove`, which reaches the node's own
@@ -87,29 +93,42 @@ const same = (a: Uint8Array | null, b: Uint8Array | null) => {
   return true;
 };
 
-/**
- * The target's `receive` as a rig would make it: one route, the settled
- * outcome, and a refusal for anything a route refused.
- */
-export function settledReceive(
-  target: ProtocolInterfaceNode,
-  id: string,
-): (outputs: Output[]) => Promise<void> {
+/** Sends to one node: fire and forget, with the settlement only timed. */
+export interface Sender {
+  send(outputs: Output[]): Promise<void>;
+  /** ms from each send to its `op.settled`, once `drain` resolved. */
+  settledMs: number[];
+  /** Routes the rig reported refused (information only). */
+  refused: number;
+  drain(): Promise<void>;
+}
+
+export function sender(target: ProtocolInterfaceNode, id: string): Sender {
   const c = connection(target, ["**"], { id });
   const rig = new Rig({ routes: { receive: [c], read: [c], observe: [c] } });
-  return async (outputs) => {
-    const op = rig.receive(outputs);
-    const refused: string[] = [];
-    op.on("route:error", (e) => {
-      refused.push(`${e.emission[0]}: ${e.error ?? "refused"}`);
-    });
-    const results = await op;
-    await op.settled;
-    const bad = results.find((r) => !r.accepted);
-    if (refused.length > 0 || bad) {
-      throw new Error(`target refused: ${refused[0] ?? bad?.error}`);
-    }
+  const pending: Promise<unknown>[] = [];
+  const s: Sender = {
+    settledMs: [],
+    refused: 0,
+    async send(outputs) {
+      const t = performance.now();
+      const op = rig.receive(outputs);
+      op.on("route:error", () => {
+        s.refused++;
+      });
+      await op;
+      pending.push(
+        op.settled.then(
+          () => s.settledMs.push(performance.now() - t),
+          () => {},
+        ),
+      );
+    },
+    async drain() {
+      await Promise.all(pending);
+    },
   };
+  return s;
 }
 
 /** Try a node operation again a few times before giving up. */
@@ -128,23 +147,76 @@ export interface CopyStats {
   outputs: number;
   bytes: number;
   pages: number;
+  /** Rows sent again because the read-back did not find them. */
+  resent: number;
+  /** Read-back requests to the target (up to 100 URIs each). */
+  readBacks: number;
   ms: number;
 }
 
-/** Copy every row under `prefix` from `from` into `to`. */
+/**
+ * Copy every row under `prefix` from `from` into `to`. Each page is sent,
+ * then read back from the target before the next page goes: the read is
+ * the confirmation, and it paces the copy to what the target absorbs. A
+ * row still absent after `patienceMs` is read again at the source and
+ * sent again, unless the source no longer holds it (removed meanwhile).
+ */
 export async function copyPrefix(
   from: Reader,
-  to: (outputs: Output[]) => Promise<void>,
+  to: Sender,
+  toRead: Reader,
   prefix: string,
   limit: number,
+  patienceMs = 2000,
 ): Promise<CopyStats> {
   const t = performance.now();
-  const s: CopyStats = { outputs: 0, bytes: 0, pages: 0, ms: 0 };
+  const s: CopyStats = {
+    outputs: 0,
+    bytes: 0,
+    pages: 0,
+    resent: 0,
+    readBacks: 0,
+    ms: 0,
+  };
   for await (const page of pages(from, prefix, limit)) {
-    await retried(() => to(page));
+    await retried(() => to.send(page));
     s.outputs += page.length;
     s.pages++;
     for (const [uri, bytes] of page) s.bytes += uri.length + bytes.byteLength;
+    let absent = page.map(([uri]) => uri);
+    let since = performance.now();
+    for (let wait = 10; absent.length > 0; wait = Math.min(wait * 2, 400)) {
+      const still: string[] = [];
+      for (let i = 0; i < absent.length; i += 100) {
+        const uris = absent.slice(i, i + 100);
+        const got = await toRead.read(uris);
+        s.readBacks++;
+        uris.forEach((uri, k) => {
+          if (bytesOf(got[k][1]) === null) still.push(uri);
+        });
+      }
+      absent = still;
+      if (absent.length === 0) break;
+      if (performance.now() - since > patienceMs) {
+        for (let i = 0; i < absent.length; i += 100) {
+          const uris = absent.slice(i, i + 100);
+          const now = await from.read(uris);
+          const again: Output[] = [];
+          uris.forEach((uri, k) => {
+            const bytes = bytesOf(now[k][1]);
+            if (bytes !== null) again.push([uri, bytes]);
+          });
+          const gone = new Set(
+            uris.filter((_, k) => bytesOf(now[k][1]) === null),
+          );
+          absent = absent.filter((u) => !gone.has(u));
+          if (again.length) await retried(() => to.send(again));
+          s.resent += again.length;
+        }
+        since = performance.now();
+      }
+      await new Promise((r) => setTimeout(r, wait));
+    }
   }
   s.ms = performance.now() - t;
   return s;

@@ -74,6 +74,8 @@ if (moves.size > 0) {
     "copy end → index in step ms",
     "total s",
     "retire s",
+    "rows sent again after read-back",
+    "op.settled p50 / p95 ms (timed only)",
     "writes during (in scope)",
     "lost",
     "left on old node",
@@ -90,6 +92,10 @@ if (moves.size > 0) {
       range(ms.map((m) => m.ms.copyEndToInStep)),
       range(ms.map((m) => m.ms.total / 1000)),
       range(ms.map((m) => m.ms.retire / 1000)),
+      String(sum(ms.map((m) => m.copy.resent ?? 0))),
+      `${f(med(ms.map((m) => m.copy.settledP50)))} / ${
+        f(med(ms.map((m) => m.copy.settledP95)))
+      }`,
       `${sum(ms.map((m) => m.writesDuring))} (${
         sum(ms.map((m) => m.writesDuringInScope))
       })`,

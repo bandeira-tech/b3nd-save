@@ -227,11 +227,13 @@ if (d.reshard?.length) {
         Object.entries(m.ms).map(([k, v]) => `${k} ${ms(v as number)}`).join(
           ", ",
         )
-      }. Reconcile passes: ${JSON.stringify(m.reconcile)}. Catch-up: ${
-        JSON.stringify(m.catchup ?? null)
-      }. Findable checks: ${JSON.stringify(m.findable)}. Retired: ${
-        m.retired.join(" + ")
-      }.\n`,
+      }. Read-back: ${m.copy.readBacks} passes, ${m.copy.resent} rows sent again; \`op.settled\` (timed only) p50 ${
+        ms(m.copy.settledP50)
+      } ms, p95 ${ms(m.copy.settledP95)} ms. Reconcile passes: ${
+        JSON.stringify(m.reconcile)
+      }. Catch-up: ${JSON.stringify(m.catchup ?? null)}. Findable checks: ${
+        JSON.stringify(m.findable)
+      }. Retired: ${m.retired.join(" + ")}.\n`,
     );
     const ranges: [string, number, number][] = [
       ["before", at.checkFrom, at.start],
@@ -299,7 +301,7 @@ if (d.reshard?.length) {
         0,
       );
     console.log(
-      `\nWrites acknowledged during the move: ${n(m.writesDuring)} (${
+      `\nWrites the lanes completed during the move: ${n(m.writesDuring)} (${
         n(m.writesDuringInScope)
       } in the moved scope). New owner against the truth right after the move: ${
         JSON.stringify(

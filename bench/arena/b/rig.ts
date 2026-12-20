@@ -66,12 +66,15 @@ async function route(): Promise<void> {
 await route();
 
 /**
- * `await rig.receive(...)` is an unsettled ack, by design in b3nd-core: it
- * resolves at the pipeline stage, and the routes to the nodes settle in the
- * background, reported as events on the operation handle. Taken as is, a
- * write to a dead node would be acknowledged and lost. So this waits for
- * `op.settled`, collects `route:error` from the handle, and refuses what a
- * route refused, and the writer tries again.
+ * `receive` is fire-and-forget, the intended contract: `await
+ * rig.receive(...)` resolves at the pipeline stage and promises nothing
+ * about settlement; the routes to the nodes settle in the background,
+ * reported as events on the operation handle. A sender that needs to know
+ * confirms with `read` or `observe`. The arena's writers keep one shortcut:
+ * this front waits for the handle's events and answers a route's refusal
+ * as a refusal, so a writer sends again to a node that was down. That is
+ * the arena's choice, not something `receive` owes; the resharding drill
+ * proves its writes by reading the destination back.
  */
 async function receive(
   outputs: Parameters<ProtocolInterfaceNode["receive"]>[0],

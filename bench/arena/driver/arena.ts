@@ -57,7 +57,7 @@ import {
   type ReconcileStats,
   retire,
   rowsUnder,
-  settledReceive,
+  sender,
 } from "../b/reshard.ts";
 import { isSearchRefusal } from "../../../src/search/refusal.ts";
 import { connection } from "@bandeira-tech/b3nd-core";
@@ -1624,12 +1624,19 @@ async function addLateApps() {
  *     go to the new node only;
  *  7. retire: the old node's copy is removed in its own process.
  *
- * Why dual-write and not a catch-up pass after the flip: with the rig
- * writing to both, a write is acknowledged only once both nodes settled
- * it, so no write made during the move exists only on the old node. A
- * catch-up after the flip would have to tell a late copy of an old write
- * from a newer one on the new node, and b3nd's mutable URIs carry no
- * version to compare: the copy could overwrite the newer write.
+ * `receive` is fire-and-forget: settlement is confirmed by `read` (or
+ * `observe`), never taken from an ack. The copy reads each prefix back
+ * from the new node, reconcile reads both nodes until they are equal, and
+ * the checks after the move read the new node's store against the truth.
+ *
+ * Why dual-write and not a catch-up pass after the flip: while the rig
+ * sends every write to both nodes, the old node stays a complete source
+ * and the new node can be read against it until they are equal, before
+ * any read or write depends on the new node alone. A catch-up after the
+ * flip would have to tell a late copy of an old write from a newer one on
+ * the new node, and b3nd's mutable URIs carry no version to compare: the
+ * copy can overwrite the newer write, and cannot tell a removal on the
+ * old node from a record written to the new one since the flip.
  */
 
 const SLACK_MS = 300;
@@ -2061,16 +2068,32 @@ async function runMove(m: MovePlan) {
   // 3. copy: each leg in its own stream, its prefixes one after another.
   const copies = await Promise.all(m.legs.map(async (leg) => {
     const from = rigClient(nodeUrl(m.arch, leg.from));
-    const to = settledReceive(rigClient(nodeUrl(m.arch, leg.to)), leg.to);
-    const s = { outputs: 0, bytes: 0, pages: 0, ms: 0 };
+    const toC = rigClient(nodeUrl(m.arch, leg.to));
+    const to = sender(toC, leg.to);
+    const s = {
+      outputs: 0,
+      bytes: 0,
+      pages: 0,
+      resent: 0,
+      readBacks: 0,
+      ms: 0,
+      settledMs: [] as number[],
+      refused: 0,
+    };
     const t = performance.now();
     for (const prefix of leg.prefixes) {
-      const c = await copyPrefix(from, to, prefix, K.movePage);
+      const c = await copyPrefix(from, to, toC, prefix, K.movePage);
       s.outputs += c.outputs;
       s.bytes += c.bytes;
       s.pages += c.pages;
+      s.resent += c.resent;
+      s.readBacks += c.readBacks;
     }
     s.ms = performance.now() - t;
+    // Settlement is timed, not waited on: the read-back above confirmed.
+    await to.drain();
+    s.settledMs = to.settledMs;
+    s.refused = to.refused;
     return s;
   }));
   at.copied = now();
@@ -2081,6 +2104,13 @@ async function runMove(m: MovePlan) {
     pages: copies.reduce((n, c) => n + c.pages, 0),
     ms: Math.round(at.copied - at.dual),
     outputsPerS: Math.round(outputs / ((at.copied - at.dual) / 1000)),
+    /** Rows the read-back did not find and that were sent again. */
+    resent: copies.reduce((n, c) => n + c.resent, 0),
+    readBacks: copies.reduce((n, c) => n + c.readBacks, 0),
+    /** A send's `op.settled`, timed only (ms, p50 / p95). */
+    settledP50: pct(copies.flatMap((c) => c.settledMs), 0.5),
+    settledP95: pct(copies.flatMap((c) => c.settledMs), 0.95),
+    refusedRoutes: copies.reduce((n, c) => n + c.refused, 0),
   };
   say(`move ${m.name}: copied ${JSON.stringify(r.copy)}`);
   // 4. reconcile until a pass finds both sides equal (dual only: without
@@ -2091,7 +2121,7 @@ async function runMove(m: MovePlan) {
     const got = await Promise.all(m.legs.map(async (leg) => {
       const from = rigClient(nodeUrl(m.arch, leg.from));
       const toC = rigClient(nodeUrl(m.arch, leg.to));
-      const toW = settledReceive(toC, leg.to);
+      const toW = sender(toC, leg.to).send;
       const s: ReconcileStats = { differed: 0, written: 0, removed: 0, ms: 0 };
       for (const prefix of leg.prefixes) {
         const x = await reconcile(
@@ -2171,7 +2201,7 @@ async function runMove(m: MovePlan) {
     for (const leg of m.legs) {
       const from = rigClient(nodeUrl(m.arch, leg.from));
       const toC = rigClient(nodeUrl(m.arch, leg.to));
-      const toW = settledReceive(toC, leg.to);
+      const toW = sender(toC, leg.to).send;
       for (const prefix of leg.prefixes) {
         const x = await reconcile(
           from,
