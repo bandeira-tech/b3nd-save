@@ -1434,7 +1434,8 @@ async function addLateApps() {
             )
             : [port];
           const f0 = performance.now();
-          for (;;) {
+          // B0 serves no index: nothing fills.
+          for (; arch !== "B0";) {
             const states = (await Promise.all(holders.map(async (p) =>
               ((await lagOf(p)).indexes as { key: string; state: string }[])
                 .find((i) =>

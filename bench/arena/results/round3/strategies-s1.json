@@ -1,0 +1,2189 @@
+{
+ "run": "scale1-2026-12-20T17-47-50-123Z",
+ "knobs": {
+  "scale": 1,
+  "duration": 240,
+  "typists": 8,
+  "seed": 7,
+  "keyMs": 120,
+  "debounceMs": 250,
+  "writeMs": 250,
+  "probeMs": 2500,
+  "foldMs": 5000,
+  "failMs": 15000,
+  "timeoutMs": 10000,
+  "deadlineMs": 2000,
+  "port": 18953,
+  "engines": [
+   "fts5",
+   "es",
+   "neo4j"
+  ],
+  "failures": true,
+  "fifth": true,
+  "hold": false,
+  "b0": true,
+  "suite": "strategies",
+  "move": "nested",
+  "esUrl": "http://127.0.0.1:9200",
+  "neo4jUrl": "http://127.0.0.1:7478",
+  "esRefresh": "true",
+  "neo4jContainer": "b3nd-search-neo4j-arena",
+  "esContainer": "b3nd-search-es",
+  "out": "results/round3"
+ },
+ "world": {
+  "orgs": 2,
+  "people": 82,
+  "records": 26700,
+  "outputs": 37787,
+  "typists": [
+   "o01/u01 (typical, 4 places)",
+   "o01/u02 (typical, 2 places)",
+   "o01/u03 (typical, 6 places)",
+   "o01/u04 (heavy, 20 places)",
+   "o02/u01 (typical, 4 places)",
+   "o02/u02 (typical, 2 places)",
+   "o02/u03 (typical, 6 places)",
+   "o02/u04 (heavy, 20 places)"
+  ]
+ },
+ "setupMs": {
+  "A2 tasks": 317.76845899999995,
+  "A2 contacts": 318.460875,
+  "A2 notes": 532.304833,
+  "A2 events": 525.576167,
+  "S-shared all": 2493.4405420000003,
+  "S-shared rig": 105.34670800000004,
+  "S-shared (all nodes)": 2605.404375,
+  "S-app contacts": 833.5977500000004,
+  "S-app tasks": 934.3654589999996,
+  "S-app notes": 1656.0800410000002,
+  "S-app events": 1758.6059999999998,
+  "S-app rig": 104.05945900000006,
+  "S-app (all nodes)": 1865.928542,
+  "S-engine es": 1655.0081250000003,
+  "S-engine fts5": 1874.4924170000004,
+  "S-engine neo4j": 12915.578042000001,
+  "S-engine rig": 210.03879199999938,
+  "S-engine (all nodes)": 13129.820334000002,
+  "S-shard2 shard2": 2066.6097090000003,
+  "S-shard2 shard1": 2067.4900420000013,
+  "S-shard2 rig": 104.13662499999919,
+  "S-shard2 (all nodes)": 2174.5244999999995,
+  "S-shard4 shard1": 938.0932499999981,
+  "S-shard4 shard2": 937.6146249999983,
+  "S-shard4 shard4": 1763.6917500000018,
+  "S-shard4 shard3": 1764.2604580000007,
+  "S-shard4 rig": 120.26845800000228,
+  "S-shard4 (all nodes)": 1921.7958749999998
+ },
+ "keystrokes": {
+  "typed": 4013,
+  "settled": 1502
+ },
+ "steady": {
+  "A2": {
+   "settles": 202,
+   "ok": 202,
+   "failed": 0,
+   "stale": 0,
+   "e2eP50": 5.839082999998936,
+   "e2eP95": 37.88004100002581,
+   "nodeP50": 0.97,
+   "nodeP95": 9.79,
+   "nodeSumP95": 47.600000000000016,
+   "requests": 35.83168316831683,
+   "fanout": 0,
+   "targets": 35.83168316831683,
+   "upBytes": 5165.544554455446,
+   "downBytes": 13474.589108910892,
+   "downP95": 41205,
+   "rows": 48.242574257425744,
+   "rawBytes": 8617.628712871287,
+   "over50": 0,
+   "partial": 0,
+   "blank": 0,
+   "over150": 0
+  },
+  "S-shared": {
+   "settles": 203,
+   "ok": 203,
+   "failed": 0,
+   "stale": 0,
+   "e2eP50": 17.223083000004408,
+   "e2eP95": 100.37845899999957,
+   "nodeP50": 15.13,
+   "nodeP95": 95.96,
+   "nodeSumP95": 95.96,
+   "requests": 1,
+   "fanout": 1,
+   "targets": 35.251231527093594,
+   "upBytes": 5314.073891625616,
+   "downBytes": 17643.118226600986,
+   "downP95": 55603,
+   "rows": 45.52709359605911,
+   "rawBytes": 7439.433497536946,
+   "over50": 30,
+   "partial": 0,
+   "blank": 0,
+   "over150": 5
+  },
+  "S-app": {
+   "settles": 205,
+   "ok": 205,
+   "failed": 0,
+   "stale": 0,
+   "e2eP50": 12.989832999999635,
+   "e2eP95": 80.71420800001943,
+   "nodeP50": 10.5,
+   "nodeP95": 70.55,
+   "nodeSumP95": 70.55,
+   "requests": 1,
+   "fanout": 4.321951219512195,
+   "targets": 35.42439024390244,
+   "upBytes": 5320.053658536585,
+   "downBytes": 18001.98536585366,
+   "downP95": 63150,
+   "rows": 46.46829268292683,
+   "rawBytes": 7750.8,
+   "over50": 20,
+   "partial": 0,
+   "blank": 0,
+   "over150": 3
+  },
+  "S-engine": {
+   "settles": 189,
+   "ok": 186,
+   "failed": 3,
+   "stale": 4,
+   "e2eP50": 32.50116600000183,
+   "e2eP95": 174.2800830000051,
+   "nodeP50": 31.23,
+   "nodeP95": 171.08,
+   "nodeSumP95": 171.08,
+   "requests": 1,
+   "fanout": 3,
+   "targets": 35.87301587301587,
+   "upBytes": 5387.419354838709,
+   "downBytes": 17442.25806451613,
+   "downP95": 54575,
+   "rows": 44.39784946236559,
+   "rawBytes": 7148.451612903225,
+   "over50": 64,
+   "partial": 3,
+   "blank": 0,
+   "over150": 13
+  },
+  "S-shard2": {
+   "settles": 208,
+   "ok": 208,
+   "failed": 0,
+   "stale": 0,
+   "e2eP50": 13.65991699998267,
+   "e2eP95": 71.18608400000085,
+   "nodeP50": 11.91,
+   "nodeP95": 53.75,
+   "nodeSumP95": 53.75,
+   "requests": 1,
+   "fanout": 1.8798076923076923,
+   "targets": 35.55769230769231,
+   "upBytes": 5371.403846153846,
+   "downBytes": 16503.846153846152,
+   "downP95": 49749,
+   "rows": 40.10576923076923,
+   "rawBytes": 6394.447115384615,
+   "over50": 12,
+   "partial": 0,
+   "blank": 0,
+   "over150": 1
+  },
+  "S-shard4": {
+   "settles": 206,
+   "ok": 206,
+   "failed": 0,
+   "stale": 0,
+   "e2eP50": 13.417124999999942,
+   "e2eP95": 71.34945900000093,
+   "nodeP50": 11.38,
+   "nodeP95": 58.38,
+   "nodeSumP95": 58.38,
+   "requests": 1,
+   "fanout": 3.033980582524272,
+   "targets": 35.55339805825243,
+   "upBytes": 5336.101941747573,
+   "downBytes": 18599.339805825242,
+   "downP95": 55040,
+   "rows": 51.86893203883495,
+   "rawBytes": 8211.315533980582,
+   "over50": 13,
+   "partial": 0,
+   "blank": 0,
+   "over150": 1
+  }
+ },
+ "byKind": {
+  "A2": {
+   "typical": {
+    "settles": 149,
+    "ok": 149,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 3.3833340000128374,
+    "e2eP95": 30.14770800000406,
+    "nodeP50": 0.79,
+    "nodeP95": 9.24,
+    "nodeSumP95": 37.16,
+    "requests": 17.57046979865772,
+    "fanout": 0,
+    "targets": 17.57046979865772,
+    "upBytes": 2528.0939597315437,
+    "downBytes": 7210.744966442953,
+    "downP95": 16620,
+    "rows": 25.859060402684563,
+    "rawBytes": 4827.939597315436,
+    "over50": 0,
+    "partial": 0,
+    "blank": 0,
+    "over150": 0
+   },
+   "heavy": {
+    "settles": 53,
+    "ok": 53,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 13.941250000003492,
+    "e2eP95": 62.805749999999534,
+    "nodeP50": 1.32,
+    "nodeP95": 10.45,
+    "nodeSumP95": 90.00999999999999,
+    "requests": 87.16981132075472,
+    "fanout": 0,
+    "targets": 87.16981132075472,
+    "upBytes": 12580.264150943396,
+    "downBytes": 31084.264150943396,
+    "downP95": 71344,
+    "rows": 111.16981132075472,
+    "rawBytes": 19271.66037735849,
+    "over50": 0,
+    "partial": 0,
+    "blank": 0,
+    "over150": 0
+   }
+  },
+  "S-shared": {
+   "typical": {
+    "settles": 151,
+    "ok": 151,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 13.326667000015732,
+    "e2eP95": 65.17095799997333,
+    "nodeP50": 11.57,
+    "nodeP95": 59.97,
+    "nodeSumP95": 59.97,
+    "requests": 1,
+    "fanout": 1,
+    "targets": 17.456953642384107,
+    "upBytes": 2707.887417218543,
+    "downBytes": 9839.337748344371,
+    "downP95": 20768,
+    "rows": 26.576158940397352,
+    "rawBytes": 4568.880794701987,
+    "over50": 8,
+    "partial": 0,
+    "blank": 0,
+    "over150": 0
+   },
+   "heavy": {
+    "settles": 52,
+    "ok": 52,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 41.66816600000311,
+    "e2eP95": 178.52795799999876,
+    "nodeP50": 39.31,
+    "nodeP95": 168.26,
+    "nodeSumP95": 168.26,
+    "requests": 1,
+    "fanout": 1,
+    "targets": 86.92307692307692,
+    "upBytes": 12882.038461538461,
+    "downBytes": 40304.096153846156,
+    "downP95": 93393,
+    "rows": 100.5576923076923,
+    "rawBytes": 15775.076923076924,
+    "over50": 22,
+    "partial": 0,
+    "blank": 0,
+    "over150": 5
+   }
+  },
+  "S-app": {
+   "typical": {
+    "settles": 152,
+    "ok": 152,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 8.635209000000032,
+    "e2eP95": 49.331749999983,
+    "nodeP50": 7.36,
+    "nodeP95": 38.16,
+    "nodeSumP95": 38.16,
+    "requests": 1,
+    "fanout": 4.322368421052632,
+    "targets": 17.644736842105264,
+    "upBytes": 2737.8289473684213,
+    "downBytes": 9854.888157894737,
+    "downP95": 22443,
+    "rows": 26.401315789473685,
+    "rawBytes": 4542.256578947368,
+    "over50": 5,
+    "partial": 0,
+    "blank": 0,
+    "over150": 0
+   },
+   "heavy": {
+    "settles": 53,
+    "ok": 53,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 29.666582999983802,
+    "e2eP95": 217.45158300000185,
+    "nodeP50": 26.27,
+    "nodeP95": 177.84,
+    "nodeSumP95": 177.84,
+    "requests": 1,
+    "fanout": 4.320754716981132,
+    "targets": 86.41509433962264,
+    "upBytes": 12725.67924528302,
+    "downBytes": 41367.24528301887,
+    "downP95": 86474,
+    "rows": 104.01886792452831,
+    "rawBytes": 16952.66037735849,
+    "over50": 15,
+    "partial": 0,
+    "blank": 0,
+    "over150": 3
+   }
+  },
+  "S-engine": {
+   "typical": {
+    "settles": 140,
+    "ok": 138,
+    "failed": 2,
+    "stale": 2,
+    "e2eP50": 24.63162499999453,
+    "e2eP95": 143.50795800000196,
+    "nodeP50": 23.16,
+    "nodeP95": 139.74,
+    "nodeSumP95": 139.74,
+    "requests": 1,
+    "fanout": 3,
+    "targets": 18,
+    "upBytes": 2769.304347826087,
+    "downBytes": 10190.782608695652,
+    "downP95": 21248,
+    "rows": 28.833333333333332,
+    "rawBytes": 4757.521739130435,
+    "over50": 29,
+    "partial": 2,
+    "blank": 0,
+    "over150": 5
+   },
+   "heavy": {
+    "settles": 49,
+    "ok": 48,
+    "failed": 1,
+    "stale": 2,
+    "e2eP50": 89.59825000001001,
+    "e2eP95": 430.9705829999948,
+    "nodeP50": 85.67,
+    "nodeP95": 416.54,
+    "nodeSumP95": 416.54,
+    "requests": 1,
+    "fanout": 3,
+    "targets": 86.93877551020408,
+    "upBytes": 12914.5,
+    "downBytes": 38290.25,
+    "downP95": 100037,
+    "rows": 89.14583333333333,
+    "rawBytes": 14022.375,
+    "over50": 35,
+    "partial": 1,
+    "blank": 0,
+    "over150": 8
+   }
+  },
+  "S-shard2": {
+   "typical": {
+    "settles": 154,
+    "ok": 154,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 9.78858299998683,
+    "e2eP95": 45.49833299999591,
+    "nodeP50": 8.28,
+    "nodeP95": 42.82,
+    "nodeSumP95": 42.82,
+    "requests": 1,
+    "fanout": 1.8376623376623376,
+    "targets": 17.766233766233768,
+    "upBytes": 2741.9935064935066,
+    "downBytes": 9887.37012987013,
+    "downP95": 22282,
+    "rows": 27.40909090909091,
+    "rawBytes": 4553.487012987013,
+    "over50": 1,
+    "partial": 0,
+    "blank": 0,
+    "over150": 0
+   },
+   "heavy": {
+    "settles": 54,
+    "ok": 54,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 27.213749999995343,
+    "e2eP95": 128.9590409999946,
+    "nodeP50": 25.51,
+    "nodeP95": 109.35,
+    "nodeSumP95": 109.35,
+    "requests": 1,
+    "fanout": 2,
+    "targets": 86.29629629629629,
+    "upBytes": 12870.092592592593,
+    "downBytes": 35373.055555555555,
+    "downP95": 82147,
+    "rows": 76.31481481481481,
+    "rawBytes": 11644.592592592593,
+    "over50": 11,
+    "partial": 0,
+    "blank": 0,
+    "over150": 1
+   }
+  },
+  "S-shard4": {
+   "typical": {
+    "settles": 153,
+    "ok": 153,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 9.30525000000489,
+    "e2eP95": 62.84037499999977,
+    "nodeP50": 8.16,
+    "nodeP95": 46.51,
+    "nodeSumP95": 46.51,
+    "requests": 1,
+    "fanout": 2.6993464052287583,
+    "targets": 17.673202614379086,
+    "upBytes": 2719.4444444444443,
+    "downBytes": 10617.183006535948,
+    "downP95": 23042,
+    "rows": 31.248366013071895,
+    "rawBytes": 5214.535947712418,
+    "over50": 6,
+    "partial": 0,
+    "blank": 0,
+    "over150": 0
+   },
+   "heavy": {
+    "settles": 53,
+    "ok": 53,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 30.960791999998037,
+    "e2eP95": 114.16829100000905,
+    "nodeP50": 29.22,
+    "nodeP95": 87.83,
+    "nodeSumP95": 87.83,
+    "requests": 1,
+    "fanout": 4,
+    "targets": 87.16981132075472,
+    "upBytes": 12889.849056603774,
+    "downBytes": 41642.16981132075,
+    "downP95": 85123,
+    "rows": 111.39622641509433,
+    "rawBytes": 16862.396226415094,
+    "over50": 7,
+    "partial": 0,
+    "blank": 0,
+    "over150": 1
+   }
+  }
+ },
+ "byLength": {
+  "A2": {
+   "1": {
+    "settles": 21,
+    "ok": 21,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 7.143875000008848,
+    "e2eP95": 39.958666000005906,
+    "nodeP50": 1.26,
+    "nodeP95": 6.55,
+    "nodeSumP95": 40.720000000000006,
+    "requests": 45.23809523809524,
+    "fanout": 0,
+    "targets": 45.23809523809524,
+    "upBytes": 6258.0952380952385,
+    "downBytes": 36763.28571428572,
+    "downP95": 81568,
+    "rows": 204.33333333333334,
+    "rawBytes": 30574.14285714286,
+    "over50": 0,
+    "partial": 0,
+    "blank": 0,
+    "over150": 0
+   },
+   "2": {
+    "settles": 16,
+    "ok": 16,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 3.248749999998836,
+    "e2eP95": 14.973415999993449,
+    "nodeP50": 0.89,
+    "nodeP95": 8.3,
+    "nodeSumP95": 32.24,
+    "requests": 18.25,
+    "fanout": 0,
+    "targets": 18.25,
+    "upBytes": 2543.625,
+    "downBytes": 10147.125,
+    "downP95": 39659,
+    "rows": 50.8125,
+    "rawBytes": 7665.875,
+    "over50": 0,
+    "partial": 0,
+    "blank": 0,
+    "over150": 0
+   },
+   "3": {
+    "settles": 14,
+    "ok": 14,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 3.3863750000018626,
+    "e2eP95": 37.88004100002581,
+    "nodeP50": 0.64,
+    "nodeP95": 10.45,
+    "nodeSumP95": 69.81000000000002,
+    "requests": 34,
+    "fanout": 0,
+    "targets": 34,
+    "upBytes": 4800.428571428572,
+    "downBytes": 13519.142857142857,
+    "downP95": 58091,
+    "rows": 42.714285714285715,
+    "rawBytes": 8906.785714285714,
+    "over50": 0,
+    "partial": 0,
+    "blank": 0,
+    "over150": 0
+   },
+   "4": {
+    "settles": 21,
+    "ok": 21,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 5.271165999991354,
+    "e2eP95": 26.59970799999428,
+    "nodeP50": 0.9,
+    "nodeP95": 4.26,
+    "nodeSumP95": 39.20999999999999,
+    "requests": 33.333333333333336,
+    "fanout": 0,
+    "targets": 33.333333333333336,
+    "upBytes": 4708.142857142857,
+    "downBytes": 11015.666666666666,
+    "downP95": 19651,
+    "rows": 33.61904761904762,
+    "rawBytes": 6502.0952380952385,
+    "over50": 0,
+    "partial": 0,
+    "blank": 0,
+    "over150": 0
+   },
+   "5": {
+    "settles": 20,
+    "ok": 20,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 8.084666000009747,
+    "e2eP95": 43.07733300002292,
+    "nodeP50": 1.11,
+    "nodeP95": 27.69,
+    "nodeSumP95": 66.59,
+    "requests": 30.8,
+    "fanout": 0,
+    "targets": 30.8,
+    "upBytes": 4381.15,
+    "downBytes": 8688.35,
+    "downP95": 37255,
+    "rows": 23.1,
+    "rawBytes": 4521.75,
+    "over50": 0,
+    "partial": 0,
+    "blank": 0,
+    "over150": 0
+   },
+   "6+": {
+    "settles": 110,
+    "ok": 110,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 6.612874999991618,
+    "e2eP95": 38.47012499999255,
+    "nodeP50": 1,
+    "nodeP95": 9.79,
+    "nodeSumP95": 47.600000000000016,
+    "requests": 38.21818181818182,
+    "fanout": 0,
+    "targets": 38.21818181818182,
+    "upBytes": 5614.745454545455,
+    "downBytes": 10846.545454545454,
+    "downP95": 34652,
+    "rows": 26.136363636363637,
+    "rawBytes": 5676.145454545454,
+    "over50": 0,
+    "partial": 0,
+    "blank": 0,
+    "over150": 0
+   }
+  },
+  "S-shared": {
+   "1": {
+    "settles": 14,
+    "ok": 14,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 20.018624999996973,
+    "e2eP95": 178.52795799999876,
+    "nodeP50": 18.23,
+    "nodeP95": 168.26,
+    "nodeSumP95": 168.26,
+    "requests": 1,
+    "fanout": 1,
+    "targets": 33.57142857142857,
+    "upBytes": 4814.142857142857,
+    "downBytes": 36927.71428571428,
+    "downP95": 110694,
+    "rows": 156.35714285714286,
+    "rawBytes": 24526.428571428572,
+    "over50": 3,
+    "partial": 0,
+    "blank": 0,
+    "over150": 1
+   },
+   "2": {
+    "settles": 24,
+    "ok": 24,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 28.400166999999783,
+    "e2eP95": 68.99758299998939,
+    "nodeP50": 26.49,
+    "nodeP95": 66.49,
+    "nodeSumP95": 66.49,
+    "requests": 1,
+    "fanout": 1,
+    "targets": 40.083333333333336,
+    "upBytes": 5770.458333333333,
+    "downBytes": 31640.166666666668,
+    "downP95": 76490,
+    "rows": 114.95833333333333,
+    "rawBytes": 18521,
+    "over50": 5,
+    "partial": 0,
+    "blank": 0,
+    "over150": 1
+   },
+   "3": {
+    "settles": 11,
+    "ok": 11,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 18.59891699999571,
+    "e2eP95": 119.64112500000192,
+    "nodeP50": 17.89,
+    "nodeP95": 95.96,
+    "nodeSumP95": 95.96,
+    "requests": 1,
+    "fanout": 1,
+    "targets": 32.36363636363637,
+    "upBytes": 4724.363636363636,
+    "downBytes": 18166.727272727272,
+    "downP95": 71016,
+    "rows": 48.36363636363637,
+    "rawBytes": 8780.545454545454,
+    "over50": 2,
+    "partial": 0,
+    "blank": 0,
+    "over150": 0
+   },
+   "4": {
+    "settles": 17,
+    "ok": 17,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 14.537624999997206,
+    "e2eP95": 168.062582999999,
+    "nodeP50": 13.35,
+    "nodeP95": 154.02,
+    "nodeSumP95": 154.02,
+    "requests": 1,
+    "fanout": 1,
+    "targets": 34.705882352941174,
+    "upBytes": 5102.058823529412,
+    "downBytes": 16491.176470588234,
+    "downP95": 55603,
+    "rows": 39.76470588235294,
+    "rawBytes": 6701.764705882353,
+    "over50": 4,
+    "partial": 0,
+    "blank": 0,
+    "over150": 1
+   },
+   "5": {
+    "settles": 24,
+    "ok": 24,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 23.671458000026178,
+    "e2eP95": 167.00866600000882,
+    "nodeP50": 20.85,
+    "nodeP95": 162.54,
+    "nodeSumP95": 162.54,
+    "requests": 1,
+    "fanout": 1,
+    "targets": 45.333333333333336,
+    "upBytes": 6704.041666666667,
+    "downBytes": 16754.166666666668,
+    "downP95": 30412,
+    "rows": 25.916666666666668,
+    "rawBytes": 4741.916666666667,
+    "over50": 4,
+    "partial": 0,
+    "blank": 0,
+    "over150": 2
+   },
+   "6+": {
+    "settles": 113,
+    "ok": 113,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 15.083582999999635,
+    "e2eP95": 74.89783299999544,
+    "nodeP50": 14.2,
+    "nodeP95": 69.06,
+    "nodeSumP95": 69.06,
+    "requests": 1,
+    "fanout": 1,
+    "targets": 32.65486725663717,
+    "upBytes": 5073.168141592921,
+    "downBytes": 12592.185840707965,
+    "downP95": 33730,
+    "rows": 21.805309734513273,
+    "rawBytes": 3522.2035398230087,
+    "over50": 12,
+    "partial": 0,
+    "blank": 0,
+    "over150": 0
+   }
+  },
+  "S-app": {
+   "1": {
+    "settles": 19,
+    "ok": 19,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 9.05916599999182,
+    "e2eP95": 108.85429200000362,
+    "nodeP50": 8,
+    "nodeP95": 100.36,
+    "nodeSumP95": 100.36,
+    "requests": 1,
+    "fanout": 4.2631578947368425,
+    "targets": 28.736842105263158,
+    "upBytes": 4141.789473684211,
+    "downBytes": 29655.842105263157,
+    "downP95": 91462,
+    "rows": 125.57894736842105,
+    "rawBytes": 19278.473684210527,
+    "over50": 2,
+    "partial": 0,
+    "blank": 0,
+    "over150": 0
+   },
+   "2": {
+    "settles": 14,
+    "ok": 14,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 23.817624999996042,
+    "e2eP95": 111.95645800000057,
+    "nodeP50": 17.01,
+    "nodeP95": 102.76,
+    "nodeSumP95": 102.76,
+    "requests": 1,
+    "fanout": 4.428571428571429,
+    "targets": 43.42857142857143,
+    "upBytes": 6247.071428571428,
+    "downBytes": 34902.07142857143,
+    "downP95": 97326,
+    "rows": 119.78571428571429,
+    "rawBytes": 20810.64285714286,
+    "over50": 3,
+    "partial": 0,
+    "blank": 0,
+    "over150": 0
+   },
+   "3": {
+    "settles": 15,
+    "ok": 15,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 20.017499999987194,
+    "e2eP95": 72.98962500000198,
+    "nodeP50": 19.11,
+    "nodeP95": 70.55,
+    "nodeSumP95": 70.55,
+    "requests": 1,
+    "fanout": 4.333333333333333,
+    "targets": 49.333333333333336,
+    "upBytes": 7125.133333333333,
+    "downBytes": 29778.4,
+    "downP95": 70764,
+    "rows": 94.33333333333333,
+    "rawBytes": 15015.333333333334,
+    "over50": 2,
+    "partial": 0,
+    "blank": 0,
+    "over150": 0
+   },
+   "4": {
+    "settles": 19,
+    "ok": 19,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 16.408124999987194,
+    "e2eP95": 120.49808399999165,
+    "nodeP50": 14.32,
+    "nodeP95": 108.85,
+    "nodeSumP95": 108.85,
+    "requests": 1,
+    "fanout": 4.473684210526316,
+    "targets": 43.473684210526315,
+    "upBytes": 6365.631578947368,
+    "downBytes": 20507.736842105263,
+    "downP95": 55357,
+    "rows": 43.578947368421055,
+    "rawBytes": 8373.315789473685,
+    "over50": 1,
+    "partial": 0,
+    "blank": 0,
+    "over150": 0
+   },
+   "5": {
+    "settles": 16,
+    "ok": 16,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 9.604749999998603,
+    "e2eP95": 269.124791000002,
+    "nodeP50": 7.07,
+    "nodeP95": 234.8,
+    "nodeSumP95": 234.8,
+    "requests": 1,
+    "fanout": 4.375,
+    "targets": 33.875,
+    "upBytes": 5035.875,
+    "downBytes": 15291.875,
+    "downP95": 53350,
+    "rows": 36.625,
+    "rawBytes": 5724.3125,
+    "over50": 2,
+    "partial": 0,
+    "blank": 0,
+    "over150": 1
+   },
+   "6+": {
+    "settles": 122,
+    "ok": 122,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 10.695582999993348,
+    "e2eP95": 80.10295900001074,
+    "nodeP50": 8.82,
+    "nodeP95": 61.2,
+    "nodeSumP95": 61.2,
+    "requests": 1,
+    "fanout": 4.286885245901639,
+    "targets": 32.78688524590164,
+    "upBytes": 5049.672131147541,
+    "downBytes": 12764.95081967213,
+    "downP95": 28630,
+    "rows": 21.59016393442623,
+    "rawBytes": 3732.4754098360654,
+    "over50": 10,
+    "partial": 0,
+    "blank": 0,
+    "over150": 2
+   }
+  },
+  "S-engine": {
+   "1": {
+    "settles": 19,
+    "ok": 18,
+    "failed": 1,
+    "stale": 1,
+    "e2eP50": 27.26104199999827,
+    "e2eP95": 157.7644169999985,
+    "nodeP50": 26.11,
+    "nodeP95": 145.41,
+    "nodeSumP95": 145.41,
+    "requests": 1,
+    "fanout": 3,
+    "targets": 34,
+    "upBytes": 4517.055555555556,
+    "downBytes": 30288.055555555555,
+    "downP95": 113895,
+    "rows": 128.94444444444446,
+    "rawBytes": 19111.61111111111,
+    "over50": 6,
+    "partial": 1,
+    "blank": 0,
+    "over150": 1
+   },
+   "2": {
+    "settles": 15,
+    "ok": 15,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 29.821917000008398,
+    "e2eP95": 221.65016700001433,
+    "nodeP50": 28.97,
+    "nodeP95": 202.28,
+    "nodeSumP95": 202.28,
+    "requests": 1,
+    "fanout": 3,
+    "targets": 33.86666666666667,
+    "upBytes": 4914.666666666667,
+    "downBytes": 30090.6,
+    "downP95": 111270,
+    "rows": 118.2,
+    "rawBytes": 18449.266666666666,
+    "over50": 6,
+    "partial": 0,
+    "blank": 0,
+    "over150": 1
+   },
+   "3": {
+    "settles": 20,
+    "ok": 20,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 44.675499999997555,
+    "e2eP95": 226.22375000000466,
+    "nodeP50": 42.05,
+    "nodeP95": 219.94,
+    "nodeSumP95": 219.94,
+    "requests": 1,
+    "fanout": 3,
+    "targets": 39.3,
+    "upBytes": 5720.95,
+    "downBytes": 22830.85,
+    "downP95": 71205,
+    "rows": 64.4,
+    "rawBytes": 11251.25,
+    "over50": 7,
+    "partial": 0,
+    "blank": 0,
+    "over150": 3
+   },
+   "4": {
+    "settles": 23,
+    "ok": 23,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 38.8112919999985,
+    "e2eP95": 112.29424999999901,
+    "nodeP50": 37.67,
+    "nodeP95": 109.21,
+    "nodeSumP95": 109.21,
+    "requests": 1,
+    "fanout": 3,
+    "targets": 34.17391304347826,
+    "upBytes": 5020,
+    "downBytes": 16108.478260869566,
+    "downP95": 49589,
+    "rows": 43.17391304347826,
+    "rawBytes": 6371.434782608696,
+    "over50": 9,
+    "partial": 0,
+    "blank": 0,
+    "over150": 1
+   },
+   "5": {
+    "settles": 15,
+    "ok": 15,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 41.60141699999804,
+    "e2eP95": 230.93250000000262,
+    "nodeP50": 38.67,
+    "nodeP95": 221.7,
+    "nodeSumP95": 221.7,
+    "requests": 1,
+    "fanout": 3,
+    "targets": 40,
+    "upBytes": 5927.533333333334,
+    "downBytes": 13282.333333333334,
+    "downP95": 25349,
+    "rows": 15.333333333333334,
+    "rawBytes": 2870.6666666666665,
+    "over50": 5,
+    "partial": 0,
+    "blank": 0,
+    "over150": 1
+   },
+   "6+": {
+    "settles": 97,
+    "ok": 95,
+    "failed": 2,
+    "stale": 3,
+    "e2eP50": 30.28595800000039,
+    "e2eP95": 225.71279199999844,
+    "nodeP50": 29.2,
+    "nodeP95": 223.69,
+    "nodeSumP95": 223.69,
+    "requests": 1,
+    "fanout": 3,
+    "targets": 35.608247422680414,
+    "upBytes": 5560.4315789473685,
+    "downBytes": 12856.515789473684,
+    "downP95": 26448,
+    "rows": 17.4,
+    "rawBytes": 3097.221052631579,
+    "over50": 31,
+    "partial": 2,
+    "blank": 0,
+    "over150": 6
+   }
+  },
+  "S-shard2": {
+   "1": {
+    "settles": 16,
+    "ok": 16,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 21.787917000008747,
+    "e2eP95": 86.66695799998706,
+    "nodeP50": 18.77,
+    "nodeP95": 83.51,
+    "nodeSumP95": 83.51,
+    "requests": 1,
+    "fanout": 1.875,
+    "targets": 35,
+    "upBytes": 5011.1875,
+    "downBytes": 37386.0625,
+    "downP95": 110816,
+    "rows": 159.125,
+    "rawBytes": 24559.8125,
+    "over50": 2,
+    "partial": 0,
+    "blank": 0,
+    "over150": 0
+   },
+   "2": {
+    "settles": 14,
+    "ok": 14,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 12.681624999997439,
+    "e2eP95": 112.63641700000153,
+    "nodeP50": 11.06,
+    "nodeP95": 106.16,
+    "nodeSumP95": 106.16,
+    "requests": 1,
+    "fanout": 1.8571428571428572,
+    "targets": 28.142857142857142,
+    "upBytes": 4098.785714285715,
+    "downBytes": 22642.214285714286,
+    "downP95": 76900,
+    "rows": 78.42857142857143,
+    "rawBytes": 13442.07142857143,
+    "over50": 2,
+    "partial": 0,
+    "blank": 0,
+    "over150": 0
+   },
+   "3": {
+    "settles": 18,
+    "ok": 18,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 12.921042000001762,
+    "e2eP95": 47.40708299999824,
+    "nodeP50": 11.91,
+    "nodeP95": 43.1,
+    "nodeSumP95": 43.1,
+    "requests": 1,
+    "fanout": 1.8333333333333333,
+    "targets": 36.55555555555556,
+    "upBytes": 5326.888888888889,
+    "downBytes": 22251.222222222223,
+    "downP95": 82071,
+    "rows": 69.88888888888889,
+    "rawBytes": 11283.166666666666,
+    "over50": 0,
+    "partial": 0,
+    "blank": 0,
+    "over150": 0
+   },
+   "4": {
+    "settles": 18,
+    "ok": 18,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 9.86899999997695,
+    "e2eP95": 144.04408300001523,
+    "nodeP50": 8.2,
+    "nodeP95": 130.1,
+    "nodeSumP95": 130.1,
+    "requests": 1,
+    "fanout": 1.7777777777777777,
+    "targets": 29.11111111111111,
+    "upBytes": 4327.555555555556,
+    "downBytes": 11709.944444444445,
+    "downP95": 27200,
+    "rows": 23.5,
+    "rawBytes": 3768.5,
+    "over50": 1,
+    "partial": 0,
+    "blank": 0,
+    "over150": 0
+   },
+   "5": {
+    "settles": 18,
+    "ok": 18,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 12.890499999979511,
+    "e2eP95": 128.9590409999946,
+    "nodeP50": 12.03,
+    "nodeP95": 109.35,
+    "nodeSumP95": 109.35,
+    "requests": 1,
+    "fanout": 1.8888888888888888,
+    "targets": 42.55555555555556,
+    "upBytes": 6306.777777777777,
+    "downBytes": 16606.833333333332,
+    "downP95": 49749,
+    "rows": 37.22222222222222,
+    "rawBytes": 4954.888888888889,
+    "over50": 3,
+    "partial": 0,
+    "blank": 0,
+    "over150": 0
+   },
+   "6+": {
+    "settles": 124,
+    "ok": 124,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 15.081624999991618,
+    "e2eP95": 53.20400000000154,
+    "nodeP50": 13.3,
+    "nodeP95": 47.95,
+    "nodeSumP95": 47.95,
+    "requests": 1,
+    "fanout": 1.903225806451613,
+    "targets": 36.24193548387097,
+    "upBytes": 5583.774193548387,
+    "downBytes": 12962.967741935483,
+    "downP95": 26453,
+    "rows": 18.927419354838708,
+    "rawBytes": 3135.3306451612902,
+    "over50": 4,
+    "partial": 0,
+    "blank": 0,
+    "over150": 1
+   }
+  },
+  "S-shard4": {
+   "1": {
+    "settles": 29,
+    "ok": 29,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 14.160207999986596,
+    "e2eP95": 114.16829100000905,
+    "nodeP50": 12.95,
+    "nodeP95": 86.3,
+    "nodeSumP95": 86.3,
+    "requests": 1,
+    "fanout": 2.6206896551724137,
+    "targets": 27.862068965517242,
+    "upBytes": 4027.3793103448274,
+    "downBytes": 27260.827586206895,
+    "downP95": 85123,
+    "rows": 116.34482758620689,
+    "rawBytes": 17306,
+    "over50": 3,
+    "partial": 0,
+    "blank": 0,
+    "over150": 0
+   },
+   "2": {
+    "settles": 18,
+    "ok": 18,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 20.27083400000265,
+    "e2eP95": 92.50383299999521,
+    "nodeP50": 15.95,
+    "nodeP95": 87.83,
+    "nodeSumP95": 87.83,
+    "requests": 1,
+    "fanout": 3.111111111111111,
+    "targets": 35.77777777777778,
+    "upBytes": 5163.222222222223,
+    "downBytes": 31641.5,
+    "downP95": 100253,
+    "rows": 112.55555555555556,
+    "rawBytes": 19706.277777777777,
+    "over50": 3,
+    "partial": 0,
+    "blank": 0,
+    "over150": 0
+   },
+   "3": {
+    "settles": 18,
+    "ok": 18,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 15.018207999994047,
+    "e2eP95": 44.07795800000895,
+    "nodeP50": 12.17,
+    "nodeP95": 40,
+    "nodeSumP95": 40,
+    "requests": 1,
+    "fanout": 3.5555555555555554,
+    "targets": 37.888888888888886,
+    "upBytes": 5505.5,
+    "downBytes": 23223.555555555555,
+    "downP95": 70019,
+    "rows": 71.38888888888889,
+    "rawBytes": 11879.888888888889,
+    "over50": 0,
+    "partial": 0,
+    "blank": 0,
+    "over150": 0
+   },
+   "4": {
+    "settles": 23,
+    "ok": 23,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 8.974165999999968,
+    "e2eP95": 30.380166000002646,
+    "nodeP50": 8.01,
+    "nodeP95": 28.16,
+    "nodeSumP95": 28.16,
+    "requests": 1,
+    "fanout": 2.652173913043478,
+    "targets": 25.73913043478261,
+    "upBytes": 3827.217391304348,
+    "downBytes": 12643.08695652174,
+    "downP95": 49158,
+    "rows": 36.34782608695652,
+    "rawBytes": 5220.608695652174,
+    "over50": 0,
+    "partial": 0,
+    "blank": 0,
+    "over150": 0
+   },
+   "5": {
+    "settles": 14,
+    "ok": 14,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 17.126250000001164,
+    "e2eP95": 51.598125000004075,
+    "nodeP50": 15.59,
+    "nodeP95": 35.12,
+    "nodeSumP95": 35.12,
+    "requests": 1,
+    "fanout": 2.7857142857142856,
+    "targets": 32,
+    "upBytes": 4775.428571428572,
+    "downBytes": 11009.42857142857,
+    "downP95": 25918,
+    "rows": 15.214285714285714,
+    "rawBytes": 2583,
+    "over50": 0,
+    "partial": 0,
+    "blank": 0,
+    "over150": 0
+   },
+   "6+": {
+    "settles": 104,
+    "ok": 104,
+    "failed": 0,
+    "stale": 0,
+    "e2eP50": 13.522832999995444,
+    "e2eP95": 67.66670800000429,
+    "nodeP50": 10.62,
+    "nodeP95": 58.38,
+    "nodeSumP95": 58.38,
+    "requests": 1,
+    "fanout": 3.1634615384615383,
+    "targets": 39.90384615384615,
+    "upBytes": 6110.807692307692,
+    "downBytes": 15465.442307692309,
+    "downP95": 45745,
+    "rows": 28.375,
+    "rawBytes": 4469.903846153846,
+    "over50": 7,
+    "partial": 0,
+    "blank": 0,
+    "over150": 1
+   }
+  }
+ },
+ "freshness": {
+  "A2": {
+   "probes": 79,
+   "foundP50": 0.7826670000213198,
+   "foundP95": 8.668040999997174,
+   "foundMax": 22.855083000002196,
+   "notFound": 0,
+   "goneP50": 1.19320899999002,
+   "goneP95": 17.654167000000598,
+   "ackP50": 0.9451659999976982
+  },
+  "S-shared": {
+   "probes": 80,
+   "foundP50": 2.091667000000598,
+   "foundP95": 18.881208999984665,
+   "foundMax": 103.56662499997765,
+   "notFound": 0,
+   "goneP50": 1.8245419999875594,
+   "goneP95": 13.42083399999683,
+   "ackP50": 3.094833999995899
+  },
+  "S-app": {
+   "probes": 77,
+   "foundP50": 1.5308329999970738,
+   "foundP95": 20.806500000006054,
+   "foundMax": 105.85095799999544,
+   "notFound": 0,
+   "goneP50": 2.0166669999889564,
+   "goneP95": 25.121083000005456,
+   "ackP50": 2.1939169999968726
+  },
+  "S-engine": {
+   "probes": 69,
+   "foundP50": 1.8360410000022966,
+   "foundP95": 16.388541000022087,
+   "foundMax": 68.03120800000033,
+   "notFound": 0,
+   "goneP50": 2.2250420000054874,
+   "goneP95": 18.419916999991983,
+   "ackP50": 2.7507500000065193
+  },
+  "S-shard2": {
+   "probes": 76,
+   "foundP50": 1.6612920000043232,
+   "foundP95": 22.336624999996275,
+   "foundMax": 55.67591600000014,
+   "notFound": 0,
+   "goneP50": 2.019000000000233,
+   "goneP95": 24.78841699998884,
+   "ackP50": 2.1703750000015134
+  },
+  "S-shard4": {
+   "probes": 76,
+   "foundP50": 1.7350830000068527,
+   "foundP95": 13.593667000008281,
+   "foundMax": 20.742249999995693,
+   "notFound": 0,
+   "goneP50": 1.9987079999991693,
+   "goneP95": 20.83587499999703,
+   "ackP50": 2.8083329999935813
+  }
+ },
+ "writes": {
+  "A2": {
+   "done": 4068,
+   "failures": 17,
+   "ackP50": 1.919792000000598,
+   "ackP95": 12.874374999999418
+  },
+  "S-shared": {
+   "done": 4068,
+   "failures": 17,
+   "ackP50": 2.9400000000023283,
+   "ackP95": 19.21395800000755
+  },
+  "S-app": {
+   "done": 4068,
+   "failures": 17,
+   "ackP50": 3.174874999996973,
+   "ackP95": 19.09191699998337
+  },
+  "S-engine": {
+   "done": 4068,
+   "failures": 17,
+   "ackP50": 3.0375420000054874,
+   "ackP95": 17.371749999991152
+  },
+  "S-shard2": {
+   "done": 4068,
+   "failures": 17,
+   "ackP50": 3.188750000001164,
+   "ackP95": 20.558833000002778
+  },
+  "S-shard4": {
+   "done": 4068,
+   "failures": 16,
+   "ackP50": 3.199749999999767,
+   "ackP95": 23.038667000015266
+  }
+ },
+ "writers": {
+  "notes": {
+   "puts": 450,
+   "edits": 344,
+   "deletes": 155
+  },
+  "events": {
+   "puts": 477,
+   "edits": 343,
+   "deletes": 129
+  },
+  "contacts": {
+   "puts": 491,
+   "edits": 327,
+   "deletes": 131
+  },
+  "tasks": {
+   "puts": 476,
+   "edits": 320,
+   "deletes": 153
+  },
+  "bookmarks": {
+   "puts": 143,
+   "edits": 89,
+   "deletes": 40
+  }
+ },
+ "resources": {
+  "A2 notes": {
+   "cpuPctMean": 0.8044526667191297,
+   "cpuPctMax": 3.26052570415175,
+   "mbMax": 64.578125
+  },
+  "A2 events": {
+   "cpuPctMean": 0.7243866779862811,
+   "cpuPctMax": 1.7943877606904297,
+   "mbMax": 64.15625
+  },
+  "A2 contacts": {
+   "cpuPctMean": 0.5687976107632086,
+   "cpuPctMax": 1.4490538217302327,
+   "mbMax": 54.34375
+  },
+  "A2 tasks": {
+   "cpuPctMean": 0.6253648956841324,
+   "cpuPctMax": 2.0005331655234286,
+   "mbMax": 55.1875
+  },
+  "S-shared all": {
+   "cpuPctMean": 5.193133125349127,
+   "cpuPctMax": 40.79209795631565,
+   "mbMax": 155.5
+  },
+  "S-shared rig": {
+   "cpuPctMean": 2.457096178962877,
+   "cpuPctMax": 17.749233461908336,
+   "mbMax": 156.28125
+  },
+  "S-app notes": {
+   "cpuPctMean": 1.7270319097551619,
+   "cpuPctMax": 6.5210514083035,
+   "mbMax": 89.953125
+  },
+  "S-app events": {
+   "cpuPctMean": 1.5329344099893893,
+   "cpuPctMax": 4.28685678326449,
+   "mbMax": 83.296875
+  },
+  "S-app contacts": {
+   "cpuPctMean": 1.1878239506200412,
+   "cpuPctMax": 3.477729172152558,
+   "mbMax": 68.5
+  },
+  "S-app tasks": {
+   "cpuPctMean": 1.3096294016858856,
+   "cpuPctMax": 3.477729172152558,
+   "mbMax": 69.75
+  },
+  "S-app rig": {
+   "cpuPctMean": 2.550356457598244,
+   "cpuPctMax": 17.12645334043787,
+   "mbMax": 158.46875
+  },
+  "S-engine fts5": {
+   "cpuPctMean": 3.8185653589198862,
+   "cpuPctMax": 40.79209795631565,
+   "mbMax": 145.53125
+  },
+  "S-engine neo4j": {
+   "cpuPctMean": 1.537381453620097,
+   "cpuPctMax": 4.057350700844651,
+   "mbMax": 77.109375
+  },
+  "S-engine es": {
+   "cpuPctMean": 1.4996299974224534,
+   "cpuPctMax": 4.186904774944336,
+   "mbMax": 85.609375
+  },
+  "S-engine rig": {
+   "cpuPctMean": 2.7187685311837377,
+   "cpuPctMax": 17.12645334043787,
+   "mbMax": 161.625
+  },
+  "S-shard2 shard1": {
+   "cpuPctMean": 3.16399611124895,
+   "cpuPctMax": 29.89344583058246,
+   "mbMax": 135.4375
+  },
+  "S-shard2 shard2": {
+   "cpuPctMean": 2.7650316283737424,
+   "cpuPctMax": 29.89344583058246,
+   "mbMax": 130.5
+  },
+  "S-shard2 rig": {
+   "cpuPctMean": 2.5924433688330177,
+   "cpuPctMax": 18.994793704849272,
+   "mbMax": 167.5
+  },
+  "S-shard4 shard1": {
+   "cpuPctMean": 1.7609331568337734,
+   "cpuPctMax": 12.144212368674125,
+   "mbMax": 90.59375
+  },
+  "S-shard4 shard2": {
+   "cpuPctMean": 1.3724763412314187,
+   "cpuPctMax": 13.389772611615061,
+   "mbMax": 94.546875
+  },
+  "S-shard4 shard3": {
+   "cpuPctMean": 1.9147562692685274,
+   "cpuPctMax": 19.928963887054973,
+   "mbMax": 139.828125
+  },
+  "S-shard4 shard4": {
+   "cpuPctMean": 1.852996071333079,
+   "cpuPctMax": 20.863134069260678,
+   "mbMax": 144.140625
+  },
+  "S-shard4 rig": {
+   "cpuPctMean": 2.5176353515091794,
+   "cpuPctMax": 19.61757382631974,
+   "mbMax": 173.125
+  },
+  "container b3nd-search-es": {
+   "cpuPctMean": 11.590139468415789,
+   "cpuPctMax": 23.11574682091363,
+   "mbMax": 1465.344
+  },
+  "container b3nd-search-neo4j-arena": {
+   "cpuPctMean": 34.1458773975755,
+   "cpuPctMax": 321.7867682361195,
+   "mbMax": 2821.12
+  },
+  "A2 bookmarks": {
+   "cpuPctMean": 0.7196936043513051,
+   "cpuPctMax": 1.738864586076279,
+   "mbMax": 53.828125
+  },
+  "S-app bookmarks": {
+   "cpuPctMean": 1.6000703743678677,
+   "cpuPctMax": 3.480132154782028,
+   "mbMax": 131.515625
+  }
+ },
+ "resourcesByArch": {
+  "A2": {
+   "processes": 5,
+   "cpuPctMean": 3.442695455504057,
+   "rssMbMax": 292.09375
+  },
+  "S-shared": {
+   "processes": 2,
+   "cpuPctMean": 7.650229304312004,
+   "rssMbMax": 311.78125
+  },
+  "S-app": {
+   "processes": 6,
+   "cpuPctMean": 9.90784650401659,
+   "rssMbMax": 601.484375
+  },
+  "S-engine": {
+   "processes": 4,
+   "cpuPctMean": 9.574345341146174,
+   "rssMbMax": 469.875
+  },
+  "S-shard2": {
+   "processes": 3,
+   "cpuPctMean": 8.52147110845571,
+   "rssMbMax": 433.4375
+  },
+  "S-shard4": {
+   "processes": 5,
+   "cpuPctMean": 9.418797190175978,
+   "rssMbMax": 642.234375
+  }
+ },
+ "failures": {
+  "fail: kill the node holding notes → S-shard4": {
+   "window": "fail: kill the node holding notes",
+   "arch": "S-shard4",
+   "shown": {
+    "blank: the one read failed": 14,
+    "complete: every place answered": 7
+   },
+   "examples": [
+    "blank: the one read failed; 0 results shown; first error: the read: RequestError: read failed: HTTP 500 Internal Server Error: error sending request for url (http://127.0.0.1:63812/api/v1/read?u=AGNtdXRhYmxlOi8vYXJlbmEvb3Jncy9vMDIvdDEvbm90ZXMve2lkfT9zZWFyY2g9YiZsaW1pd",
+    "blank: the one read failed; 0 results shown; first error: the read: RequestError: read failed: HTTP 500 Internal Server Error: error sending request for url (http://127.0.0.1:63812/api/v1/read?u=AGZtdXRhYmxlOi8vYXJlbmEvb3Jncy9vMDIvdDEvbm90ZXMve2lkfT9zZWFyY2g9c2VsbiZsa",
+    "blank: the one read failed; 0 results shown; first error: the read: RequestError: read failed: HTTP 500 Internal Server Error: error sending request for url (http://127.0.0.1:63812/api/v1/read?u=AGVtdXRhYmxlOi8vYXJlbmEvb3Jncy9vMDEvdDQvbm90ZXMve2lkfT9zZWFyY2g9aXNiJmxpb",
+    "blank: the one read failed; 0 results shown; first error: the read: RequestError: read failed: HTTP 500 Internal Server Error: error sending request for url (http://127.0.0.1:63812/api/v1/read?u=AGZtdXRhYmxlOi8vYXJlbmEvb3Jncy9vMDIvdTAyL25vdGVzL3tpZH0_c2VhcmNoPXRhaSZsa"
+   ],
+   "e2e": {
+    "p50": 6.872166000001016,
+    "max": 110.07354199999827
+   },
+   "extra": {
+    "A2 notes": {
+     "restartToReadyMs": 427,
+     "wallMs": 428
+    },
+    "S-shared all": {
+     "restartToReadyMs": 1138,
+     "wallMs": 1139
+    },
+    "S-app notes": {
+     "restartToReadyMs": 733,
+     "wallMs": 733
+    },
+    "S-engine fts5": {
+     "restartToReadyMs": 837,
+     "wallMs": 837
+    },
+    "S-shard2 shard1": {
+     "restartToReadyMs": 835,
+     "wallMs": 838
+    },
+    "S-shard4 shard3": {
+     "restartToReadyMs": 727,
+     "wallMs": 729
+    }
+   },
+   "settles": 21
+  },
+  "fail: kill the node holding notes → S-shared": {
+   "window": "fail: kill the node holding notes",
+   "arch": "S-shared",
+   "shown": {
+    "blank: the one read failed": 17,
+    "complete: every place answered": 4
+   },
+   "examples": [
+    "blank: the one read failed; 0 results shown; first error: the read: RequestError: read failed: HTTP 500 Internal Server Error: error sending request for url (http://127.0.0.1:63593/api/v1/read?u=AHFtdXRhYmxlOi8vYXJlbmEvb3Jncy9vMDIvdTAxL25vdGVzL3tpZH0_c2VhcmNoPVBhaWJ1b",
+    "blank: the one read failed; 0 results shown; first error: the read: RequestError: read failed: HTTP 500 Internal Server Error: error sending request for url (http://127.0.0.1:63593/api/v1/read?u=AGltdXRhYmxlOi8vYXJlbmEvb3Jncy9vMDIvdTA0L25vdGVzL3tpZH0_c2VhcmNoPWJpbnVsZ",
+    "blank: the one read failed; 0 results shown; first error: the read: RequestError: read failed: HTTP 500 Internal Server Error: error sending request for url (http://127.0.0.1:63593/api/v1/read?u=AGptdXRhYmxlOi8vYXJlbmEvb3Jncy9vMDIvdTAzL25vdGVzL3tpZH0_c2VhcmNoPXNlbG5ha",
+    "blank: the one read failed; 0 results shown; first error: the read: RequestError: read failed: HTTP 500 Internal Server Error: error sending request for url (http://127.0.0.1:63593/api/v1/read?u=AGdtdXRhYmxlOi8vYXJlbmEvb3Jncy9vMDEvdTA0L25vdGVzL3tpZH0_c2VhcmNoPWNob2Mmb"
+   ],
+   "e2e": {
+    "p50": 8.385708000001614,
+    "max": 204.60087500000373
+   },
+   "extra": {
+    "A2 notes": {
+     "restartToReadyMs": 427,
+     "wallMs": 428
+    },
+    "S-shared all": {
+     "restartToReadyMs": 1138,
+     "wallMs": 1139
+    },
+    "S-app notes": {
+     "restartToReadyMs": 733,
+     "wallMs": 733
+    },
+    "S-engine fts5": {
+     "restartToReadyMs": 837,
+     "wallMs": 837
+    },
+    "S-shard2 shard1": {
+     "restartToReadyMs": 835,
+     "wallMs": 838
+    },
+    "S-shard4 shard3": {
+     "restartToReadyMs": 727,
+     "wallMs": 729
+    }
+   },
+   "settles": 21
+  },
+  "fail: kill the node holding notes → A2": {
+   "window": "fail: kill the node holding notes",
+   "arch": "A2",
+   "shown": {
+    "partial: some answered, the rest refused or failed": 17,
+    "complete: every place answered": 4
+   },
+   "examples": [
+    "partial: 18 of 24 answered, the rest refused or failed; 0 results shown; first error: notes @ o02/u03: TypeError: error sending request for url (http://127.0.0.1:63569/api/notes/search?place=o02%2Fu03&q=selnai&limit=5): client error (Connect): tcp connect error: Connection refused (os error 61)",
+    "partial: 60 of 80 answered, the rest refused or failed; 13 results shown; first error: notes @ o02/u04: TypeError: error sending request for url (http://127.0.0.1:63569/api/notes/search?place=o02%2Fu04&q=binul&limit=5): client error (Connect): tcp connect error: Connection refused (os error 61)",
+    "partial: 60 of 80 answered, the rest refused or failed; 131 results shown; first error: notes @ o01/u04: TypeError: error sending request for url (http://127.0.0.1:63569/api/notes/search?place=o01%2Fu04&q=cho&limit=5): client error (Connect): tcp connect error: Connection refused (os error 61)",
+    "partial: 18 of 24 answered, the rest refused or failed; 1 results shown; first error: notes @ o01/u03: TypeError: error sending request for url (http://127.0.0.1:63569/api/notes/search?place=o01%2Fu03&q=isbonfain&limit=5): client error (Connect): tcp connect error: Connection refused (os error 61)"
+   ],
+   "e2e": {
+    "p50": 6.399958000009065,
+    "max": 55.772916000001715
+   },
+   "extra": {
+    "A2 notes": {
+     "restartToReadyMs": 427,
+     "wallMs": 428
+    },
+    "S-shared all": {
+     "restartToReadyMs": 1138,
+     "wallMs": 1139
+    },
+    "S-app notes": {
+     "restartToReadyMs": 733,
+     "wallMs": 733
+    },
+    "S-engine fts5": {
+     "restartToReadyMs": 837,
+     "wallMs": 837
+    },
+    "S-shard2 shard1": {
+     "restartToReadyMs": 835,
+     "wallMs": 838
+    },
+    "S-shard4 shard3": {
+     "restartToReadyMs": 727,
+     "wallMs": 729
+    }
+   },
+   "settles": 21
+  },
+  "fail: kill the node holding notes → S-engine": {
+   "window": "fail: kill the node holding notes",
+   "arch": "S-engine",
+   "shown": {
+    "blank: the one read failed": 15,
+    "complete: every place answered": 3
+   },
+   "examples": [
+    "blank: the one read failed; 0 results shown; first error: the read: RequestError: read failed: HTTP 500 Internal Server Error: error sending request for url (http://127.0.0.1:63687/api/v1/read?u=AHNtdXRhYmxlOi8vYXJlbmEvb3Jncy9vMDEvdTAxL25vdGVzL3tpZH0_c2VhcmNoPWJvbHRlc",
+    "blank: the one read failed; 0 results shown; first error: the read: RequestError: read failed: HTTP 500 Internal Server Error: error sending request for url (http://127.0.0.1:63687/api/v1/read?u=AGltdXRhYmxlOi8vYXJlbmEvb3Jncy9vMDIvdTAxL25vdGVzL3tpZH0_c2VhcmNoPWJyaWxvd",
+    "blank: the one read failed; 0 results shown; first error: the read: RequestError: read failed: HTTP 500 Internal Server Error: error sending request for url (http://127.0.0.1:63687/api/v1/read?u=AGRtdXRhYmxlOi8vYXJlbmEvb3Jncy9vMDIvdTA0L25vdGVzL3tpZH0_c2VhcmNoPWMmbGlta",
+    "blank: the one read failed; 0 results shown; first error: the read: RequestError: read failed: HTTP 500 Internal Server Error: error sending request for url (http://127.0.0.1:63687/api/v1/read?u=AHBtdXRhYmxlOi8vYXJlbmEvb3Jncy9vMDIvdTAyL25vdGVzL3tpZH0_c2VhcmNoPXRhaXN0b"
+   ],
+   "e2e": {
+    "p50": 6.857457999998587,
+    "max": 82.89287499999045
+   },
+   "extra": {
+    "A2 notes": {
+     "restartToReadyMs": 427,
+     "wallMs": 428
+    },
+    "S-shared all": {
+     "restartToReadyMs": 1138,
+     "wallMs": 1139
+    },
+    "S-app notes": {
+     "restartToReadyMs": 733,
+     "wallMs": 733
+    },
+    "S-engine fts5": {
+     "restartToReadyMs": 837,
+     "wallMs": 837
+    },
+    "S-shard2 shard1": {
+     "restartToReadyMs": 835,
+     "wallMs": 838
+    },
+    "S-shard4 shard3": {
+     "restartToReadyMs": 727,
+     "wallMs": 729
+    }
+   },
+   "settles": 18
+  },
+  "fail: kill the node holding notes → S-app": {
+   "window": "fail: kill the node holding notes",
+   "arch": "S-app",
+   "shown": {
+    "blank: the one read failed": 16,
+    "complete: every place answered": 2
+   },
+   "examples": [
+    "blank: the one read failed; 0 results shown; first error: the read: RequestError: read failed: HTTP 500 Internal Server Error: error sending request for url (http://127.0.0.1:63625/api/v1/read?u=AGptdXRhYmxlOi8vYXJlbmEvb3Jncy9vMDIvdTA0L25vdGVzL3tpZH0_c2VhcmNoPWJpbnVsZ",
+    "blank: the one read failed; 0 results shown; first error: the read: RequestError: read failed: HTTP 500 Internal Server Error: error sending request for url (http://127.0.0.1:63625/api/v1/read?u=AGdtdXRhYmxlOi8vYXJlbmEvb3Jncy9vMDIvdTAxL25vdGVzL3tpZH0_c2VhcmNoPWJyaWwmb",
+    "blank: the one read failed; 0 results shown; first error: the read: RequestError: read failed: HTTP 500 Internal Server Error: error sending request for url (http://127.0.0.1:63625/api/v1/read?u=AGltdXRhYmxlOi8vYXJlbmEvb3Jncy9vMDEvdTA0L25vdGVzL3tpZH0_c2VhcmNoPWNob2N1b",
+    "blank: the one read failed; 0 results shown; first error: the read: RequestError: read failed: HTTP 500 Internal Server Error: error sending request for url (http://127.0.0.1:63625/api/v1/read?u=AG9tdXRhYmxlOi8vYXJlbmEvb3Jncy9vMDIvdTAyL25vdGVzL3tpZH0_c2VhcmNoPXRhaXN0b"
+   ],
+   "e2e": {
+    "p50": 4.823124999995343,
+    "max": 34.533582999996725
+   },
+   "extra": {
+    "A2 notes": {
+     "restartToReadyMs": 427,
+     "wallMs": 428
+    },
+    "S-shared all": {
+     "restartToReadyMs": 1138,
+     "wallMs": 1139
+    },
+    "S-app notes": {
+     "restartToReadyMs": 733,
+     "wallMs": 733
+    },
+    "S-engine fts5": {
+     "restartToReadyMs": 837,
+     "wallMs": 837
+    },
+    "S-shard2 shard1": {
+     "restartToReadyMs": 835,
+     "wallMs": 838
+    },
+    "S-shard4 shard3": {
+     "restartToReadyMs": 727,
+     "wallMs": 729
+    }
+   },
+   "settles": 18
+  },
+  "fail: kill the node holding notes → S-shard2": {
+   "window": "fail: kill the node holding notes",
+   "arch": "S-shard2",
+   "shown": {
+    "blank: the one read failed": 15,
+    "complete: every place answered": 3
+   },
+   "examples": [
+    "blank: the one read failed; 0 results shown; first error: the read: RequestError: read failed: HTTP 500 Internal Server Error: error sending request for url (http://127.0.0.1:63762/api/v1/read?u=AGhtdXRhYmxlOi8vYXJlbmEvb3Jncy9vMDEvdTAxL25vdGVzL3tpZH0_c2VhcmNoPTIwMjYtJ",
+    "blank: the one read failed; 0 results shown; first error: the read: RequestError: read failed: HTTP 500 Internal Server Error: error sending request for url (http://127.0.0.1:63762/api/v1/read?u=AGVtdXRhYmxlOi8vYXJlbmEvb3Jncy9vMDIvdTA0L25vdGVzL3tpZH0_c2VhcmNoPWNvJmxpb",
+    "blank: the one read failed; 0 results shown; first error: the read: RequestError: read failed: HTTP 500 Internal Server Error: error sending request for url (http://127.0.0.1:63762/api/v1/read?u=AGdtdXRhYmxlOi8vYXJlbmEvb3Jncy9vMDIvdDEvbm90ZXMve2lkfT9zZWFyY2g9bm91bXMmb",
+    "blank: the one read failed; 0 results shown; first error: the read: RequestError: read failed: HTTP 500 Internal Server Error: error sending request for url (http://127.0.0.1:63762/api/v1/read?u=AGVtdXRhYmxlOi8vYXJlbmEvb3Jncy9vMDIvdDMvbm90ZXMve2lkfT9zZWFyY2g9MjAyJmxpb"
+   ],
+   "e2e": {
+    "p50": 8.632207999995444,
+    "max": 21.0625
+   },
+   "extra": {
+    "A2 notes": {
+     "restartToReadyMs": 427,
+     "wallMs": 428
+    },
+    "S-shared all": {
+     "restartToReadyMs": 1138,
+     "wallMs": 1139
+    },
+    "S-app notes": {
+     "restartToReadyMs": 733,
+     "wallMs": 733
+    },
+    "S-engine fts5": {
+     "restartToReadyMs": 837,
+     "wallMs": 837
+    },
+    "S-shard2 shard1": {
+     "restartToReadyMs": 835,
+     "wallMs": 838
+    },
+    "S-shard4 shard3": {
+     "restartToReadyMs": 727,
+     "wallMs": 729
+    }
+   },
+   "settles": 18
+  },
+  "fail: stall the node holding notes → S-shard4": {
+   "window": "fail: stall the node holding notes",
+   "arch": "S-shard4",
+   "shown": {
+    "complete: every place answered": 14,
+    "blank: the one read failed": 2
+   },
+   "examples": [
+    "blank: the one read failed; 0 results shown; first error: the read: TimeoutError: read timed out after 10000ms",
+    "blank: the one read failed; 0 results shown; first error: the read: TimeoutError: read timed out after 10000ms"
+   ],
+   "e2e": {
+    "p50": 2505.561916999999,
+    "max": 10003.822207999998
+   },
+   "extra": {
+    "A2 notes": {},
+    "S-shared all": {},
+    "S-app notes": {},
+    "S-engine fts5": {},
+    "S-shard2 shard1": {},
+    "S-shard4 shard3": {}
+   },
+   "settles": 16
+  },
+  "fail: stall the node holding notes → A2": {
+   "window": "fail: stall the node holding notes",
+   "arch": "A2",
+   "shown": {
+    "partial: some answered, the rest refused or failed": 4,
+    "complete: every place answered": 14
+   },
+   "examples": [
+    "partial: 18 of 24 answered, the rest refused or failed; 21 results shown; first error: notes @ o01/u03: TimeoutError: The operation was aborted due to timeout",
+    "partial: 6 of 8 answered, the rest refused or failed; 18 results shown; first error: notes @ o02/u02: TimeoutError: The operation was aborted due to timeout",
+    "partial: 60 of 80 answered, the rest refused or failed; 0 results shown; first error: notes @ o01/u04: TimeoutError: The operation was aborted due to timeout",
+    "partial: 12 of 16 answered, the rest refused or failed; 18 results shown; first error: notes @ o02/u01: TimeoutError: The operation was aborted due to timeout"
+   ],
+   "e2e": {
+    "p50": 6695.687832999989,
+    "max": 10004.21033300001
+   },
+   "extra": {
+    "A2 notes": {},
+    "S-shared all": {},
+    "S-app notes": {},
+    "S-engine fts5": {},
+    "S-shard2 shard1": {},
+    "S-shard4 shard3": {}
+   },
+   "settles": 18
+  },
+  "fail: stall the node holding notes → S-engine": {
+   "window": "fail: stall the node holding notes",
+   "arch": "S-engine",
+   "shown": {
+    "blank: the one read failed": 5,
+    "complete: every place answered": 12
+   },
+   "examples": [
+    "blank: the one read failed; 0 results shown; first error: the read: TimeoutError: read timed out after 10000ms",
+    "blank: the one read failed; 0 results shown; first error: the read: TimeoutError: read timed out after 10000ms",
+    "blank: the one read failed; 0 results shown; first error: the read: TimeoutError: read timed out after 10000ms",
+    "blank: the one read failed; 0 results shown; first error: the read: TimeoutError: read timed out after 10000ms"
+   ],
+   "e2e": {
+    "p50": 5433.627540999994,
+    "max": 10007.181375
+   },
+   "extra": {
+    "A2 notes": {},
+    "S-shared all": {},
+    "S-app notes": {},
+    "S-engine fts5": {},
+    "S-shard2 shard1": {},
+    "S-shard4 shard3": {}
+   },
+   "settles": 17
+  },
+  "fail: stall the node holding notes → S-shared": {
+   "window": "fail: stall the node holding notes",
+   "arch": "S-shared",
+   "shown": {
+    "blank: the one read failed": 5,
+    "complete: every place answered": 13
+   },
+   "examples": [
+    "blank: the one read failed; 0 results shown; first error: the read: TimeoutError: read timed out after 10000ms",
+    "blank: the one read failed; 0 results shown; first error: the read: TimeoutError: read timed out after 10000ms",
+    "blank: the one read failed; 0 results shown; first error: the read: TimeoutError: read timed out after 10000ms",
+    "blank: the one read failed; 0 results shown; first error: the read: TimeoutError: read timed out after 10000ms"
+   ],
+   "e2e": {
+    "p50": 6584.195917000005,
+    "max": 10009.418082999997
+   },
+   "extra": {
+    "A2 notes": {},
+    "S-shared all": {},
+    "S-app notes": {},
+    "S-engine fts5": {},
+    "S-shard2 shard1": {},
+    "S-shard4 shard3": {}
+   },
+   "settles": 18
+  },
+  "fail: stall the node holding notes → S-shard2": {
+   "window": "fail: stall the node holding notes",
+   "arch": "S-shard2",
+   "shown": {
+    "blank: the one read failed": 5,
+    "complete: every place answered": 11
+   },
+   "examples": [
+    "blank: the one read failed; 0 results shown; first error: the read: TimeoutError: read timed out after 10000ms",
+    "blank: the one read failed; 0 results shown; first error: the read: TimeoutError: read timed out after 10000ms",
+    "blank: the one read failed; 0 results shown; first error: the read: TimeoutError: read timed out after 10000ms",
+    "blank: the one read failed; 0 results shown; first error: the read: TimeoutError: read timed out after 10000ms"
+   ],
+   "e2e": {
+    "p50": 7368.731,
+    "max": 10012.097249999992
+   },
+   "extra": {
+    "A2 notes": {},
+    "S-shared all": {},
+    "S-app notes": {},
+    "S-engine fts5": {},
+    "S-shard2 shard1": {},
+    "S-shard4 shard3": {}
+   },
+   "settles": 16
+  },
+  "fail: stall the node holding notes → S-app": {
+   "window": "fail: stall the node holding notes",
+   "arch": "S-app",
+   "shown": {
+    "blank: the one read failed": 4,
+    "complete: every place answered": 14
+   },
+   "examples": [
+    "blank: the one read failed; 0 results shown; first error: the read: TimeoutError: read timed out after 10000ms",
+    "blank: the one read failed; 0 results shown; first error: the read: TimeoutError: read timed out after 10000ms",
+    "blank: the one read failed; 0 results shown; first error: the read: TimeoutError: read timed out after 10000ms",
+    "blank: the one read failed; 0 results shown; first error: the read: TimeoutError: read timed out after 10000ms"
+   ],
+   "e2e": {
+    "p50": 5208.088332999992,
+    "max": 10004.234208000009
+   },
+   "extra": {
+    "A2 notes": {},
+    "S-shared all": {},
+    "S-app notes": {},
+    "S-engine fts5": {},
+    "S-shard2 shard1": {},
+    "S-shard4 shard3": {}
+   },
+   "settles": 18
+  },
+  "fail: pause the Neo4j container → S-engine": {
+   "window": "fail: pause the Neo4j container",
+   "arch": "S-engine",
+   "shown": {
+    "partial: some answered, the rest refused or failed": 16,
+    "complete: every place answered": 3
+   },
+   "examples": [
+    "partial: 60 of 80 answered, the rest refused or failed; 0 results shown; first error: events @ o02/u04: refused (deadline): neo4jSearch: Neo4j did not answer within the deadline of 2000 ms",
+    "partial: 60 of 80 answered, the rest refused or failed; 100 results shown; first error: events @ o01/u04: refused (deadline): neo4jSearch: Neo4j did not answer within the deadline of 2000 ms",
+    "partial: 6 of 8 answered, the rest refused or failed; 1 results shown; first error: events @ o02/u02: refused (deadline): neo4jSearch: Neo4j did not answer within the deadline of 2000 ms",
+    "partial: 18 of 24 answered, the rest refused or failed; 29 results shown; first error: events @ o01/u03: refused (deadline): neo4jSearch: Neo4j did not answer within the deadline of 2000 ms"
+   ],
+   "e2e": {
+    "p50": 2007.534875000012,
+    "max": 2026.6315420000174
+   },
+   "extra": {
+    "pendingPeak": 102,
+    "drainAfterUnpauseMs": 659
+   },
+   "settles": 19
+  }
+ },
+ "fifth": {
+  "bookmarks": {
+   "records": 2840,
+   "A2 deploy to findable ms": 312,
+   "S-engine fill ms": 1,
+   "S-shared fill ms": 9,
+   "S-shard2 fill ms": 9,
+   "S-shard4 fill ms": 9,
+   "S-app fill ms": 2,
+   "S-shard4 records written ms": 2109,
+   "S-shard4 deploy to findable ms": 2112,
+   "S-shard2 records written ms": 2291,
+   "S-shard2 deploy to findable ms": 2299,
+   "S-engine records written ms": 2497,
+   "S-engine deploy to findable ms": 2501,
+   "S-app records written ms": 2504,
+   "S-app deploy to findable ms": 2512,
+   "S-shared records written ms": 2716,
+   "S-shared deploy to findable ms": 2719
+  }
+ },
+ "correctness": {
+  "people": 16,
+  "queries": 224,
+  "diffs": {
+   "A2": {
+    "arch": "A2",
+    "targets": 6790,
+    "equal": 6790,
+    "missing": 0,
+    "extra": 0,
+    "failed": 0,
+    "examples": []
+   },
+   "S-shared": {
+    "arch": "S-shared",
+    "targets": 6790,
+    "equal": 6790,
+    "missing": 0,
+    "extra": 0,
+    "failed": 0,
+    "examples": []
+   },
+   "S-app": {
+    "arch": "S-app",
+    "targets": 6790,
+    "equal": 6790,
+    "missing": 0,
+    "extra": 0,
+    "failed": 0,
+    "examples": []
+   },
+   "S-engine": {
+    "arch": "S-engine",
+    "targets": 6790,
+    "equal": 6790,
+    "missing": 0,
+    "extra": 0,
+    "failed": 0,
+    "examples": []
+   },
+   "S-shard2": {
+    "arch": "S-shard2",
+    "targets": 6790,
+    "equal": 6790,
+    "missing": 0,
+    "extra": 0,
+    "failed": 0,
+    "examples": []
+   },
+   "S-shard4": {
+    "arch": "S-shard4",
+    "targets": 6790,
+    "equal": 6790,
+    "missing": 0,
+    "extra": 0,
+    "failed": 0,
+    "examples": []
+   }
+  }
+ }
+}

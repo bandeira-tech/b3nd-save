@@ -33,7 +33,10 @@ one machine, over real HTTP on 127.0.0.1.
 cd bench/arena
 # Neo4j for B-Neo4j (the arena never touches any other container):
 podman run -d --name b3nd-search-neo4j-arena -p 127.0.0.1:7478:7474 \
-  -p 127.0.0.1:7691:7687 -e NEO4J_AUTH=none neo4j:5
+  -p 127.0.0.1:7691:7687 -e NEO4J_AUTH=none \
+  -e NEO4J_server_memory_heap_initial__size=2G \
+  -e NEO4J_server_memory_heap_max__size=2G \
+  -e NEO4J_server_memory_pagecache_size=1G neo4j:5
 # Elasticsearch: the shared one at http://127.0.0.1:9200 (indexes arena-*).
 deno task arena --port=8790            # dashboard: http://127.0.0.1:8790/
 deno task arena --scale=5 --port=8790  # 5× the orgs
@@ -44,12 +47,12 @@ deno run -A driver/report.ts results/<run>.json   # tables from a run
 
 Knobs (all flags): `--scale` (orgs = 2 × scale), `--duration` (s live, 240),
 `--typists` (8), `--key-ms` (120), `--debounce-ms` (250), `--write-ms` (one op
-per app every 250 ms), `--probe-ms`, `--fail-ms` (15000), `--timeout-ms`
-(10000), `--engines=fts5,es,neo4j`, `--es-refresh=true|false|wait_for`,
-`--b0=on|off`, `--failures=on|off`, `--fifth=on|off`, `--hold=on` (keep it up
-after the run), `--suite=engines|strategies`, `--move=released|nested`. A run
-writes `results/<run>.json`; the run drops its Elasticsearch indexes when it
-ends.
+per app every 250 ms), `--probe-ms`, `--fail-ms` (15000), `--deadline-ms` (2000,
+a read's wait on Elasticsearch or Neo4j), `--timeout-ms` (10000),
+`--engines=fts5,es,neo4j`, `--es-refresh=true|false|wait_for`, `--b0=on|off`,
+`--failures=on|off`, `--fifth=on|off`, `--hold=on` (keep it up after the run),
+`--suite=engines|strategies`, `--move=released|nested`. A run writes
+`results/<run>.json`; the run drops its Elasticsearch indexes when it ends.
 
 ## The world
 
@@ -98,7 +101,161 @@ agents' work.
   `matches` (the b3nd definition: every search word starts a word of the record,
   folded).
 
-## Headline
+## Round 3: after the merge (before → after)
+
+`feat/search` at 7141750 brought read deadlines, refusals in a search's own slot
+(`{ refused: { code, … } }`, told apart by `isSearchRefusal`), shared batches,
+scoped fills and one Neo4j space per index. The arena now gives Elasticsearch
+and Neo4j a declaration's `covers`, `page: 256` and `deadlineMs: 2000`, keeps
+one Neo4j space per declaration (the shared-graph workaround and its scope check
+are gone), and its omnibar shows partial answers: it counts a keystroke
+**complete** when every place answered, **partial** when some places answered
+and the others were refused or failed, and **blank** when nothing came back.
+Nested bytes (`--move=nested`) is the main flavour; 0.21 is kept as a reference
+run. Neo4j ran with a 2 GB heap and a 1 GB page cache, recreated empty before
+each run.
+
+Load: during round 3 the 1-minute load average had a median of 7 and a maximum
+of 14 on 8 cores, most of it the arena itself; round 2 ran at 14 to 17 with
+other agents' containers busy. So round 2 → round 3 changes mix the merge and a
+quieter machine. A2 is the control: where A2 also got faster, the machine did;
+what B gained beyond A2 is the merge. Round 1 (at 5×) ran at a load close to
+round 3's, so for the engines at 5× round 1 is the fairer "before".
+
+Runs: `results/round3/engines-s1-nested.json`, `engines-s5-nested.json`,
+`engines-s1-released.json` (reference), `strategies-s1.json`,
+`strategies-s5.json`, 240 s each, all drills and the fifth app on. In
+`engines-s1-nested.json` the fifth-app step waited 600 s for B0 to fill an index
+it never has (fixed before the next run): its B0 fifth-app figures are void, and
+its steady window is the first 172 s. Every architecture except A1 and B0
+(substring matching, as before) answered exactly at both scales.
+
+### Engines
+
+Default scale, nested bytes, round 2 → round 3:
+
+|              | e2e p50 / p95 ms            | node p95 ms | heavy reader e2e p95 | received       |
+| ------------ | --------------------------- | ----------- | -------------------- | -------------- |
+| A2 (control) | 25 / 129 → 7.9 / 82         | 27 → 25     | 140 → 179            | 10.7 → 12.4 KB |
+| B-FTS5       | 61 / 298 → 12 / 103         | 247 → 75    | 387 → 202            | 18.2 → 15.9 KB |
+| B-ES         | 142 / 941 → 27 / 255        | 849 → 205   | 1,342 → 286          | 18.1 → 15.5 KB |
+| B-Neo4j      | 211 / 1,238 → 37 / 342      | 1,223 → 315 | 1,825 → 416          | 17.3 → 16.0 KB |
+| B0           | 1,142 / 5,831 → 219 / 2,132 | 1,667 → 758 | 7,724 → 2,648        | 8.0 → 8.0 MB   |
+
+5×, round 1 (0.21, at a similar load) → round 3 (nested):
+
+|              | e2e p50 / p95 ms          | node p95 ms | heavy reader e2e p95 | received       |
+| ------------ | ------------------------- | ----------- | -------------------- | -------------- |
+| A2 (control) | 8.5 / 61 → 7.7 / 70       | 14 → 21     | 120 → 139            | 12.4 → 13.7 KB |
+| B-FTS5       | 18 / 131 → 17 / 97        | 106 → 73    | 241 → 175            | 57.9 → 17.6 KB |
+| B-ES         | 24 / 209 → 23 / 275       | 171 → 248   | 187 → 383            | 53.2 → 17.7 KB |
+| B-Neo4j      | 47 / 524 → 36 / 225       | 509 → 218   | 820 → 353            | 51.9 → 17.2 KB |
+| B0           | 305 / 2,542 → 213 / 1,388 | 633 → 476   | 3,055 → 1,454        | 12.6 → 8.1 MB  |
+
+- **Neo4j gained most.** Its p95 at 5× fell from 524 to 225 ms against a steady
+  A2: batch sharing and its own space per index. Its freshness was 34 to 44 ms
+  p50 as before, with a 3.9 s worst case at 5×.
+- **FTS5 improved a little at 5×** (p95 131 → 97 ms) and stayed the fastest b3nd
+  engine.
+- **Elasticsearch did not improve at 5×** (p95 209 → 275 ms); its cluster is
+  shared and ran `refresh: true` in both.
+- **Bytes**: nested frames keep a search answer at 15 to 18 KB against 52 to 65
+  KB on 0.21 (`engines-s1-released.json`: 61.8 KB for B-FTS5). Unpaged finds
+  past 1,000 rows still cross as JSON, so B0 stays at 8 MB.
+- **A new app's index fills from its own records now.** With scoped fills,
+  bookmarks' Elasticsearch and Neo4j indexes served 0.8 and 1.7 s after the
+  declaration at 1× (6.9 and 8.5 s at 5×), and the app was findable after 2.2
+  and 2.9 s (9.3 and 10.5 s at 5×) against 63.6 and 67.3 s at 5× before.
+- **Partial answers.** In steady running B-Neo4j at 5× gave 201 complete, 4
+  partial and 6 blank keystrokes: a search past its 2 s deadline is refused in
+  its slot and the others answer. Every other engine was complete throughout.
+
+### Routing strategies
+
+Round 2 (0.21, load 14 to 17) → round 3 (nested, load median 7). A2 is the
+control.
+
+At 1×:
+
+|              | e2e p50 / p95 ms    | heavy reader e2e p95 | node p95 ms | start: seed and fill | new app findable |
+| ------------ | ------------------- | -------------------- | ----------- | -------------------- | ---------------- |
+| A2 (control) | 11 / 97 → 5.8 / 38  | 133 → 63             | 25 → 9.8    | –                    | 0.3 → 0.3 s      |
+| S-shared     | 32 / 304 → 17 / 100 | 464 → 179            | 287 → 96    | 5.5 → 2.6 s          | 5.7 → 2.7 s      |
+| S-app        | 22 / 193 → 13 / 81  | 265 → 217            | 180 → 71    | 3.1 → 1.9 s          | 5.1 → 2.5 s      |
+| S-engine     | 47 / 314 → 33 / 174 | 970 → 431            | 296 → 171   | 23.9 → 13.1 s        | 5.4 → 2.5 s      |
+| S-shard2     | 25 / 238 → 14 / 71  | 313 → 129            | 208 → 54    | 3.3 → 2.2 s          | 4.7 → 2.3 s      |
+| S-shard4     | 20 / 144 → 13 / 71  | 144 → 114            | 126 → 58    | 3.7 → 1.9 s          | 4.5 → 2.1 s      |
+
+At 5×:
+
+|              | e2e p50 / p95 ms     | heavy reader e2e p95 | node p95 ms | start: seed and fill | new app findable |
+| ------------ | -------------------- | -------------------- | ----------- | -------------------- | ---------------- |
+| A2 (control) | 21 / 270 → 7.5 / 115 | 405 → 175            | 65 → 18     | –                    | 0.6 → 0.5 s      |
+| S-shared     | 64 / 668 → 22 / 148  | 1,635 → 235          | 604 → 141   | 22.4 → 13.3 s        | 42.7 → 24.7 s    |
+| S-app        | 40 / 308 → 16 / 106  | 1,410 → 166          | 273 → 98    | 10.1 → 8.4 s         | 30.2 → 22.5 s    |
+| S-engine     | 92 / 915 → 46 / 416  | 1,017 → 780          | 848 → 383   | 118.7 → 50.3 s       | 38.9 → 23.7 s    |
+| S-shard2     | 55 / 394 → 20 / 157  | 523 → 177            | 332 → 144   | 15.0 → 9.4 s         | 34.3 → 23.0 s    |
+| S-shard4     | 55 / 237 → 20 / 156  | 458 → 320            | 198 → 150   | 11.9 → 6.2 s         | 28.9 → 20.8 s    |
+
+The rig's fan-out (1 to 4.3 node requests per keystroke), the processes (2 to 6)
+and their memory (312 to 642 MB at 1×; 366 MB to 1.1 GB at 5×) are as in
+round 2. Freshness was 1.5 to 2.1 ms p50 for every FTS5 strategy. "New app
+findable" is dominated by writing its 2,840 (14,200) records through the rig;
+its indexes themselves served 1 to 10 ms after the declaration.
+
+### Failure drills: complete, partial, blank
+
+Keystrokes in each 15 s window (nested, round 3):
+
+| what failed                | architecture               | 1× complete / partial / blank      | 5×                    |
+| -------------------------- | -------------------------- | ---------------------------------- | --------------------- |
+| A2's events backend killed | A2                         | 5 / 14 / 0                         | 4 / 18 / 0            |
+| B-FTS5's node killed       | B-FTS5                     | 2 / 0 / 19                         | 4 / 0 / 17            |
+| Neo4j paused               | B-Neo4j                    | 4 / 0 / 15, each blank after 2.0 s | 6 / 0 / 13            |
+| Neo4j paused               | S-engine (events on Neo4j) | 3 / 16 / 0, after 2.0 s            | 6 / 15 / 0            |
+| node holding notes killed  | A2                         | 4 / 17 / 0                         | 10 / 14 / 0           |
+| node holding notes killed  | S-shared                   | 4 / 0 / 17                         | 0 / 0 / 23            |
+| node holding notes killed  | S-app                      | 2 / 0 / 16                         | 8 / 0 / 17            |
+| node holding notes killed  | S-engine                   | 3 / 0 / 15                         | 7 / 0 / 17            |
+| node holding notes killed  | S-shard2                   | 3 / 0 / 15                         | 7 / 0 / 19            |
+| node holding notes killed  | S-shard4                   | 7 / 0 / 14                         | 9 / 0 / 15            |
+| node holding notes stalled | A2                         | 14 / 4 / 0, after up to 10 s       | 12 / 7 / 0            |
+| node holding notes stalled | S-shared … S-shard4        | 11 to 14 / 0 / 2 to 5              | 11 to 15 / 0 / 4 to 7 |
+
+- **An engine that stalls no longer stalls the read.** Before the merge a paused
+  Neo4j held B-Neo4j's reads until the client's 10 s timeout; now each search
+  waiting on it is refused at its 2 s deadline. Alone on one node (B-Neo4j) that
+  is a fast blank, since every place is refused; behind a rig that also routes
+  to FTS5 and Elasticsearch (S-engine), the omnibar shows every app but events:
+  16 of 19 keystrokes partial at 1×, 15 of 21 at 5×, none blank. That is A's
+  isolation, in b3nd.
+- **A dead node still blanks the whole read behind a rig.** b3nd-core's
+  `Rig.read` rejects the read when one node does not answer, so every strategy
+  showed blank, not partial, when its notes node died (S-shard4 kept the most
+  readers whole: 9 of 24 at 5×, whose places all live on other shards). This
+  waits on a `readFailure` in b3nd-core that turns a dead route into refusals in
+  its slots; the deadline cannot help, since it runs inside the node that died.
+- **A stalled process is not a stalled engine.** `SIGSTOP` on the node itself
+  stops its deadline too; those reads wait for the client's timeout on every
+  architecture, A included.
+
+### Recommendations, revised
+
+The order holds and the margins moved:
+
+- **One shared node** now kept the heavy reader at 179 ms p95 (1×) and 235 ms
+  (5×), against 464 and 1,635 before, and restarts in 2.6 s (13.3 s at 5×). It
+  is a fair start for an org of this size.
+- **Shard by place** is still the way to grow. Two shards gave the best tail at
+  1× (heavy p95 129 ms, node p95 54 ms) and at 5× (177 ms); four shards started
+  fastest (6.2 s at 5×) and kept the most readers whole when a shard died.
+- **Per engine** became usable for an app that needs it: with deadlines and
+  spaces a stalled engine costs its own app's results, not the read. It is still
+  the slowest (p95 416 ms at 5×) and the slowest to start (50.3 s).
+- **First things to build** are unchanged in kind: a rig that turns a dead route
+  into refusals (`readFailure`), and nested bytes released.
+
+## Round 1: headline (before the merge)
 
 B0 is run beside the others in the full runs, and its load (13 MB answers, 18 %
 of a core in its node, its parsing) slows every process on the machine. So the
@@ -425,21 +582,30 @@ engines run each keep their colors fixed.
 
 ## Where b3nd loses, worst first
 
+Written after round 1 and 2; each item says what round 3 (after the merge)
+changed.
+
 1. **Bytes on the wire, and what the client pays to read them.** b3nd-move 0.21
    carries a search's rows as one JSON slot, so each payload byte arrives as
    `"123":45,`: B answers 49 to 70 KB per keystroke for 6 to 9 KB of rows, where
    A sends 11 to 13 KB for its own five rows per target. B0 carries 1.6 MB of
    rows as 13.2 MB (28.9 MB p95). Part of B's e2e above its node time is this
    decoding. The fix (nested frames) is on b3nd-move branches
-   (`fix/listing-bytes-over-http`), not released.
+   (`fix/listing-bytes-over-http`), not released. Round 3, on the nested branch:
+   15 to 18 KB per keystroke; unpaged finds past 1,000 rows still JSON.
 2. **One node is one failure.** Kill it and the omnibar shows nothing for every
    app; A shows four apps of five. Coming back means declaring and filling every
    index again, a sweep of every record (2.1 s at 1×, 4.2 s at 5× for FTS5),
-   because no store here keeps a change log.
+   because no store here keeps a change log. Round 3: unchanged (19 of 21
+   keystrokes blank at 1×); behind a rig, a dead node still blanks every read it
+   is part of until b3nd-core has `readFailure`.
 3. **An engine that stalls stalls the whole read.** With Neo4j paused, the node
    stayed up, kept accepting writes and returned nothing for 10 s per keystroke.
    One locator waiting holds every other locator's answer; nothing marks a
-   locator as failed and answers the rest.
+   locator as failed and answers the rest. Round 3: fixed for engines. A search
+   waiting on a stalled engine is refused in its slot at its deadline (2 s
+   here), and the others answer: behind S-engine's rig, 16 of 19 keystrokes
+   showed every app but events.
 4. **Latency per keystroke is higher, and it grows with the person's reach.**
    One process answers every locator of the read; `ftsSearch` answers them one
    after another. Without B0, B-FTS5's p50 is about 3 times A's, and its node
@@ -449,19 +615,24 @@ engines run each keep their colors fixed.
    is the most uneven: 552 ms node p95 for the heavy typist at 1×, and in the
    full 5× run, under B0's load, one- and two-letter searches took 2.2 and 2.7 s
    p95. In the runs without B0 neither A flavour put one keystroke over 50 ms
-   node or 150 ms e2e.
+   node or 150 ms e2e. Round 3: still true, smaller. At 5× B-FTS5 is 17 / 97 ms
+   against A2's 7.7 / 70, and B-Neo4j's p95 fell from 524 to 225 ms.
 5. **Adding an index costs a sweep of everything.** A follower's fill lists
    every record under the prefix, whatever the declaration covers. Elasticsearch
    then takes a delete for each record its declaration does not cover (in a
    smoke run at the default scale the notes index held 9,340 docs and 28,815
    deleted ones after its first fill), and the fifth app took 63.6 s on B-ES and
-   67.3 s on B-Neo4j at 5× against under 1 s for A.
+   67.3 s on B-Neo4j at 5× against under 1 s for A. Round 3: fixed by scoped
+   fills. A new index fills from its own app's records (0.8 s on Elasticsearch,
+   1.7 s on Neo4j at 1×) and the fifth app was findable in 9.3 and 10.5 s at 5×.
 6. **Neo4j holds every declaration in one graph.** Neo4j Community has one
    database and `neo4jSearch` has no namespace, so the arena keeps one graph,
    gives each record the text of the declaration that covers it, and checks each
    locator against its declaration itself. Two declarations over the same
    records (two apps reading the same notes differently) cannot both be served
-   by one Neo4j, and a new declaration re-sweeps the whole graph.
+   by one Neo4j, and a new declaration re-sweeps the whole graph. Round 3:
+   fixed. Each index has its own space in the graph; the arena's workaround is
+   gone.
 7. **Freshness depends on the engine and its knob.** A finds its own write at
    once (0.5 ms p50). B-FTS5 is as fast (0.8 ms). B-ES with `refresh: true` is
    33 to 72 ms p50 and costs Elasticsearch CPU; with `false` 0.6 s, with
@@ -478,9 +649,11 @@ engines run each keep their colors fixed.
     "the index is out of step" when a row they found has been deleted and not
     yet followed (Elasticsearch skips such a row); it did not happen in these
     runs. `neo4jSearch` and `elasticsearchSearch` default `page` to 256, against
-    the package's own no-defaults rule (the arena passes it). Wiping a 5× graph
-    with the test helper (`DETACH DELETE` 5,000 at a time) ran Neo4j out of
-    transaction memory; the arena's container was recreated instead.
+    the package's own no-defaults rule (the arena passes it). Round 3: both are
+    fixed: a row the index names and the store no longer holds is skipped, and
+    `page` is required. Wiping a 5× graph with the test helper (`DETACH DELETE`
+    5,000 at a time) ran Neo4j out of transaction memory; the arena's container
+    was recreated instead.
 
 ## Where it wins
 
@@ -503,6 +676,1360 @@ engines run each keep their colors fixed.
   read carries each collection's fold, which repeats the collection.
 
 ## Full runs
+
+### Round 3: engines at 1×, nested (`results/round3/engines-s1-nested.json`)
+
+Run `scale1-2026-12-20T17-20-40-125Z`: 26,700 records (37,787 outputs with their
+leaves) in 2 orgs, 82 people; 240 s live; 3984 keystrokes typed, 1499 settled.
+Typists: o01/u01 (typical, 4 places), o01/u02 (typical, 2 places), o01/u03
+(typical, 6 places), o01/u04 (heavy, 20 places), o02/u01 (typical, 4 places),
+o02/u02 (typical, 2 places), o02/u03 (typical, 6 places), o02/u04 (heavy, 20
+places).
+
+Per settled keystroke, outside failure and fifth-app windows:
+
+|         | settled | e2e p50 ms | e2e p95 ms | node p50 ms | node p95 ms | > 50 ms node | > 150 ms e2e | requests | node requests in the rig | targets | rows on the wire | row bytes before encoding | sent   | received (mean) | received p95 | failed |
+| ------- | ------- | ---------- | ---------- | ----------- | ----------- | ------------ | ------------ | -------- | ------------------------ | ------- | ---------------- | ------------------------- | ------ | --------------- | ------------ | ------ |
+| A1      | 175     | 5.9        | 79         | 1.4         | 19          | 1%           | 2%           | 31.7     | –                        | 31.7    | 38               | 7.1 KB                    | 4.6 KB | 11.4 KB         | 37.0 KB      | 0      |
+| A2      | 157     | 7.9        | 82         | 1.7         | 25          | 1%           | 3%           | 31.5     | –                        | 31.5    | 44               | 8.1 KB                    | 4.5 KB | 12.4 KB         | 40.2 KB      | 0      |
+| B0      | 177     | 219        | 2,132      | 87          | 758         | 55%          | 61%          | 1.0      | –                        | 31.9    | 6,724            | 1.5 MB                    | 2.2 KB | 8.0 MB          | 16.4 MB      | 0      |
+| B-FTS5  | 157     | 12         | 103        | 8.8         | 75          | 7%           | 3%           | 1.0      | –                        | 31.8    | 42               | 6.8 KB                    | 4.8 KB | 15.9 KB         | 51.3 KB      | 0      |
+| B-ES    | 175     | 27         | 255        | 24          | 205         | 33%          | 13%          | 1.0      | –                        | 32.1    | 38               | 6.3 KB                    | 4.8 KB | 15.5 KB         | 49.7 KB      | 0      |
+| B-Neo4j | 154     | 37         | 342        | 34          | 315         | 42%          | 22%          | 1.0      | –                        | 32.1    | 42               | 6.8 KB                    | 4.8 KB | 16.0 KB         | 49.3 KB      | 0      |
+
+What the omnibar showed, per settled keystroke (complete: every place answered;
+partial: some places answered and the rest were refused or failed; blank:
+nothing):
+
+|         | complete | partial | blank |
+| ------- | -------- | ------- | ----- |
+| A1      | 175      | 0       | 0     |
+| A2      | 157      | 0       | 0     |
+| B0      | 177      | 0       | 0     |
+| B-FTS5  | 157      | 0       | 0     |
+| B-ES    | 175      | 0       | 0     |
+| B-Neo4j | 154      | 0       | 0     |
+
+By typist (e2e p50 / p95 ms; node p95 ms; requests):
+
+|         | typical (2–6 places)  | heavy (20 places)     |
+| ------- | --------------------- | --------------------- |
+| A1      | 4.7 / 52; 15; 15.9    | 23 / 155; 27; 80.0    |
+| A2      | 5.7 / 55; 25; 16.1    | 18 / 179; 41; 80.0    |
+| B0      | 113 / 1,878; 631; 1.0 | 655 / 2,648; 867; 1.0 |
+| B-FTS5  | 9.1 / 72; 45; 1.0     | 29 / 202; 183; 1.0    |
+| B-ES    | 21 / 254; 179; 1.0    | 75 / 286; 257; 1.0    |
+| B-Neo4j | 31 / 327; 315; 1.0    | 64 / 416; 354; 1.0    |
+
+By letters typed (e2e p95 ms):
+
+|         | 1     | 2     | 3     | 4     | 5     | 6+    |
+| ------- | ----- | ----- | ----- | ----- | ----- | ----- |
+| A1      | 26    | 54    | 114   | 36    | 72    | 126   |
+| A2      | 179   | 42    | 111   | 26    | 24    | 99    |
+| B0      | 1,889 | 2,254 | 1,726 | 1,868 | 1,145 | 2,416 |
+| B-FTS5  | 304   | 64    | 72    | 136   | 82    | 91    |
+| B-ES    | 271   | 560   | 254   | 230   | 331   | 189   |
+| B-Neo4j | 376   | 416   | 664   | 153   | 327   | 294   |
+
+Freshness (probe writes a note with a new word, then searches):
+
+|         | probes | ack → findable p50 ms | p95 ms | max ms | never found | delete → gone p50 ms | p95 ms |
+| ------- | ------ | --------------------- | ------ | ------ | ----------- | -------------------- | ------ |
+| A1      | 67     | 1.1                   | 9.0    | 29     | 0           | 1.5                  | 17     |
+| A2      | 60     | 0.9                   | 20     | 62     | 0           | 1.8                  | 18     |
+| B0      | 58     | 11                    | 880    | 900    | 0           | 3.1                  | 1,880  |
+| B-FTS5  | 58     | 1.7                   | 24     | 58     | 0           | 4.5                  | 42     |
+| B-ES    | 60     | 44                    | 493    | 954    | 0           | 39                   | 781    |
+| B-Neo4j | 56     | 44                    | 399    | 615    | 0           | 43                   | 197    |
+
+Writes (every app's writes, applied to each architecture in order):
+
+|         | writes | failed attempts | ack p50 ms | ack p95 ms |
+| ------- | ------ | --------------- | ---------- | ---------- |
+| A1      | 3,761  | 0               | 2.1        | 19         |
+| A2      | 3,761  | 16              | 2.5        | 25         |
+| B0      | 7,078  | 0               | 1.2        | 12         |
+| B-FTS5  | 7,078  | 15              | 1.8        | 15         |
+| B-ES    | 7,078  | 0               | 1.5        | 12         |
+| B-Neo4j | 7,078  | 0               | 1.6        | 13         |
+
+Setup (spawn to ready; B includes the followers' first sweep):
+
+| process     | ms     |
+| ----------- | ------ |
+| A1 contacts | 442    |
+| A2 contacts | 440    |
+| A1 tasks    | 436    |
+| A2 tasks    | 531    |
+| A1 notes    | 546    |
+| A1 events   | 645    |
+| A2 notes    | 749    |
+| A2 events   | 747    |
+| B0          | 821    |
+| B-FTS5      | 2,384  |
+| B-ES        | 5,581  |
+| B-Neo4j     | 24,853 |
+
+CPU and memory (sampled every 3 s while live):
+
+| process                           | CPU % mean | CPU % max | RSS MB max |
+| --------------------------------- | ---------- | --------- | ---------- |
+| A1 notes                          | 0.2        | 2.0       | 57         |
+| A2 notes                          | 0.3        | 3.3       | 63         |
+| A1 events                         | 0.2        | 2.0       | 56         |
+| A2 events                         | 0.2        | 1.9       | 57         |
+| A1 contacts                       | 0.2        | 1.8       | 49         |
+| A2 contacts                       | 0.2        | 2.3       | 53         |
+| A1 tasks                          | 0.2        | 1.6       | 57         |
+| A2 tasks                          | 0.2        | 2.5       | 54         |
+| B0                                | 4.7        | 35.3      | 365        |
+| B-FTS5                            | 1.7        | 20.1      | 139        |
+| B-ES                              | 1.8        | 20.4      | 163        |
+| B-Neo4j                           | 1.7        | 22.0      | 151        |
+| container b3nd-search-es          | 18.1       | 145.4     | 1,465      |
+| container b3nd-search-neo4j-arena | 16.1       | 134.1     | 2,987      |
+| A1 bookmarks                      | 0.1        | 1.3       | 51         |
+| A2 bookmarks                      | 0.0        | 1.6       | 57         |
+
+Each architecture's processes together (containers apart):
+
+|         | processes | CPU % mean (sum) | RSS MB max (sum) |
+| ------- | --------- | ---------------- | ---------------- |
+| A1      | 5         | 0.8              | 271              |
+| A2      | 5         | 1.0              | 284              |
+| B0      | 1         | 4.7              | 365              |
+| B-FTS5  | 1         | 1.7              | 139              |
+| B-ES    | 1         | 1.8              | 163              |
+| B-Neo4j | 1         | 1.7              | 151              |
+
+Failure isolation:
+
+- **fail: kill A2 events backend → A2** (A2, 19 settled keystrokes in the
+  window): 14× partial: some answered, the rest refused or failed; 5× complete:
+  every place answered; e2e p50 22 ms, max 61 ms.
+  {"restartToReadyMs":313,"wallMs":315}
+  - partial: 60 of 80 answered, the rest refused or failed; 1 results shown;
+    first error: events @ o01/u04: TypeError: error sending request for url
+    (http://127.0.0.1:62779/api/events/search?place=o01%2Fu04&q=roulnoul%20to&limit=5):
+    client error (Connect): tcp con
+  - partial: 6 of 8 answered, the rest refused or failed; 10 results shown;
+    first error: events @ o01/u02: TypeError: error sending request for url
+    (http://127.0.0.1:62779/api/events/search?place=o01%2Fu02&q=2026&limit=5):
+    client error (Connect): tcp connect error
+- **fail: kill B-FTS5 search node → B-FTS5** (B-FTS5, 21 settled keystrokes in
+  the window): 19× blank: the one read failed; 2× complete: every place
+  answered; e2e p50 2.7 ms, max 34 ms.
+  {"restartToReadyMs":1140,"wallMs":1151,"note":"a restart declares and fills
+  every index again: a sweep of every record"}
+  - blank: the one read failed; 0 results shown; first error: the read:
+    TransportError: error sending request for url
+    (http://127.0.0.1:62844/api/v1/read?u=…
+  - blank: the one read failed; 0 results shown; first error: the read:
+    TransportError: error sending request for url
+    (http://127.0.0.1:62844/api/v1/read?u=…
+- **fail: pause the Neo4j container → B-Neo4j** (B-Neo4j, 19 settled keystrokes
+  in the window): 15× blank: every place refused; 4× complete: every place
+  answered; e2e p50 2,007 ms, max 2,033 ms.
+  {"pendingPeak":1798,"drainAfterUnpauseMs":415}
+  - blank: every place refused; 0 results shown; first error: notes @ o01/u01:
+    refused (deadline): neo4jSearch: Neo4j did not answer within the deadline of
+    2000 ms
+  - blank: every place refused; 0 results shown; first error: notes @ o01/u03:
+    refused (deadline): neo4jSearch: Neo4j did not answer within the deadline of
+    2000 ms
+
+Fifth app:
+
+```json
+{
+  "bookmarks": {
+    "records": 2840,
+    "A1 deploy to findable ms": 209,
+    "A2 deploy to findable ms": 316,
+    "B-FTS5 fill ms": 0,
+    "B-FTS5 records written ms": 655,
+    "B-FTS5 deploy to findable ms": 660,
+    "B-ES fill ms": 839,
+    "B-Neo4j fill ms": 1686,
+    "B-ES records written ms": 1822,
+    "B-ES deploy to findable ms": 2169,
+    "B-Neo4j records written ms": 2258,
+    "B-Neo4j deploy to findable ms": 2915,
+    "B0 fill ms": 600016,
+    "B0 records written ms": 600118,
+    "B0 deploy to findable ms": 600124
+  }
+}
+```
+
+Correctness: 16 people, 224 queries, every (app × place) they reach, all
+matches, against the driver's truth read through each declaration and `matches`:
+
+|         | targets | equal | rows missing | rows extra | reads failed |
+| ------- | ------- | ----- | ------------ | ---------- | ------------ |
+| A1      | 6,790   | 3,485 | 332          | 95,477     | 0            |
+| A2      | 6,790   | 6,790 | 0            | 0          | 0            |
+| B0      | 6,790   | 3,485 | 332          | 95,477     | 0            |
+| B-FTS5  | 6,790   | 6,790 | 0            | 0          | 0            |
+| B-ES    | 6,790   | 6,790 | 0            | 0          | 0            |
+| B-Neo4j | 6,790   | 6,790 | 0            | 0          | 0            |
+
+- A1: o01/u01 typed "farpun" in notes @ o01/u01: 1 missing (e.g.
+  {"title":"Farpün baifopapes mai","body":"taistoulelbam bainide chemde tourur
+  bous stu be mar muntrom gosgascon), 0 extra
+- A1: o01/u01 typed "f" in notes @ o01/u01: 0 missing, 868 extra (e.g.
+  {"title":"Roulstul somtral toumomurfum","body":"brotun les som brourtrosbro
+  pivou trimrerploum ra brourtrosbro)
+- A1: o01/u01 typed "f" in notes @ o01/t3: 0 missing, 57 extra (e.g.
+  {"title":"Rairfuncoun plostum chor","body":"bous moumgoustraiboun bous chemde
+  painplour raistor bous mobrooun )
+- B0: o01/u01 typed "farpun" in notes @ o01/u01: 1 missing (e.g.
+  {"title":"Farpün baifopapes mai","body":"taistoulelbam bainide chemde tourur
+  bous stu be mar muntrom gosgascon), 0 extra
+- B0: o01/u01 typed "f" in notes @ o01/u01: 0 missing, 868 extra (e.g.
+  {"title":"Roulstul somtral toumomurfum","body":"brotun les som brourtrosbro
+  pivou trimrerploum ra brourtrosbro)
+- B0: o01/u01 typed "f" in notes @ o01/t3: 0 missing, 57 extra (e.g.
+  {"title":"Rairfuncoun plostum chor","body":"bous moumgoustraiboun bous chemde
+  painplour raistor bous mobrooun )
+
+### Round 3: engines at 5×, nested (`results/round3/engines-s5-nested.json`)
+
+Run `scale5-2026-12-20T17-35-05-212Z`: 133,500 records (188,796 outputs with
+their leaves) in 10 orgs, 410 people; 240 s live; 3946 keystrokes typed, 1478
+settled. Typists: o01/u01 (typical, 4 places), o01/u02 (typical, 2 places),
+o01/u03 (typical, 6 places), o01/u04 (heavy, 20 places), o02/u01 (typical, 4
+places), o02/u02 (typical, 2 places), o02/u03 (typical, 6 places), o02/u04
+(heavy, 20 places).
+
+Per settled keystroke, outside failure and fifth-app windows:
+
+|         | settled | e2e p50 ms | e2e p95 ms | node p50 ms | node p95 ms | > 50 ms node | > 150 ms e2e | requests | node requests in the rig | targets | rows on the wire | row bytes before encoding | sent   | received (mean) | received p95 | failed |
+| ------- | ------- | ---------- | ---------- | ----------- | ----------- | ------------ | ------------ | -------- | ------------------------ | ------- | ---------------- | ------------------------- | ------ | --------------- | ------------ | ------ |
+| A1      | 227     | 6.2        | 48         | 1.3         | 14          | 0%           | 0%           | 33.6     | –                        | 33.6    | 49               | 8.5 KB                    | 4.8 KB | 13.1 KB         | 48.4 KB      | 0      |
+| A2      | 207     | 7.7        | 70         | 1.9         | 21          | 2%           | 1%           | 34.2     | –                        | 34.2    | 51               | 9.0 KB                    | 4.9 KB | 13.7 KB         | 52.0 KB      | 0      |
+| B0      | 230     | 213        | 1,388      | 84          | 476         | 52%          | 55%          | 1.0      | –                        | 33.8    | 6,776            | 1.5 MB                    | 2.3 KB | 8.1 MB          | 16.5 MB      | 0      |
+| B-FTS5  | 207     | 17         | 97         | 13          | 73          | 9%           | 2%           | 1.0      | –                        | 34.1    | 47               | 7.6 KB                    | 5.1 KB | 17.6 KB         | 82.2 KB      | 0      |
+| B-ES    | 230     | 23         | 275        | 20          | 248         | 22%          | 12%          | 1.0      | –                        | 34.1    | 47               | 7.8 KB                    | 5.1 KB | 17.7 KB         | 63.5 KB      | 0      |
+| B-Neo4j | 211     | 36         | 225        | 34          | 218         | 33%          | 8%           | 1.0      | –                        | 34.2    | 45               | 7.3 KB                    | 5.2 KB | 17.2 KB         | 53.9 KB      | 10     |
+
+What the omnibar showed, per settled keystroke (complete: every place answered;
+partial: some places answered and the rest were refused or failed; blank:
+nothing):
+
+|         | complete | partial | blank |
+| ------- | -------- | ------- | ----- |
+| A1      | 227      | 0       | 0     |
+| A2      | 207      | 0       | 0     |
+| B0      | 230      | 0       | 0     |
+| B-FTS5  | 207      | 0       | 0     |
+| B-ES    | 230      | 0       | 0     |
+| B-Neo4j | 201      | 4       | 6     |
+
+By typist (e2e p50 / p95 ms; node p95 ms; requests):
+
+|         | typical (2–6 places) | heavy (20 places)     |
+| ------- | -------------------- | --------------------- |
+| A1      | 4.7 / 34; 14; 16.9   | 10 / 80; 12; 84.6     |
+| A2      | 4.8 / 66; 21; 17.0   | 23 / 139; 25; 85.4    |
+| B0      | 41 / 1,387; 476; 1.0 | 486 / 1,454; 819; 1.0 |
+| B-FTS5  | 12 / 62; 43; 1.0     | 42 / 175; 107; 1.0    |
+| B-ES    | 17 / 203; 182; 1.0   | 38 / 383; 363; 1.0    |
+| B-Neo4j | 34 / 209; 205; 1.0   | 38 / 353; 346; 1.0    |
+
+By letters typed (e2e p95 ms):
+
+|         | 1     | 2     | 3     | 4   | 5     | 6+    |
+| ------- | ----- | ----- | ----- | --- | ----- | ----- |
+| A1      | 53    | 39    | 124   | 26  | 54    | 48    |
+| A2      | 70    | 139   | 34    | 179 | 66    | 69    |
+| B0      | 1,561 | 1,572 | 1,627 | 841 | 1,789 | 1,387 |
+| B-FTS5  | 99    | 116   | 175   | 252 | 102   | 78    |
+| B-ES    | 296   | 180   | 339   | 293 | 275   | 257   |
+| B-Neo4j | 225   | 390   | 367   | 90  | 299   | 206   |
+
+Freshness (probe writes a note with a new word, then searches):
+
+|         | probes | ack → findable p50 ms | p95 ms | max ms | never found | delete → gone p50 ms | p95 ms |
+| ------- | ------ | --------------------- | ------ | ------ | ----------- | -------------------- | ------ |
+| A1      | 89     | 0.8                   | 8.6    | 22     | 0           | 0.9                  | 11     |
+| A2      | 82     | 0.9                   | 7.4    | 24     | 0           | 1.5                  | 26     |
+| B0      | 86     | 3.9                   | 262    | 380    | 0           | 2.7                  | 165    |
+| B-FTS5  | 80     | 1.6                   | 20     | 59     | 0           | 2.4                  | 34     |
+| B-ES    | 83     | 43                    | 477    | 922    | 0           | 41                   | 273    |
+| B-Neo4j | 75     | 43                    | 172    | 3,936  | 0           | 43                   | 152    |
+
+Writes (every app's writes, applied to each architecture in order):
+
+|         | writes | failed attempts | ack p50 ms | ack p95 ms |
+| ------- | ------ | --------------- | ---------- | ---------- |
+| A1      | 4,015  | 0               | 1.8        | 16         |
+| A2      | 4,015  | 16              | 2.2        | 28         |
+| B0      | 8,382  | 0               | 1.4        | 12         |
+| B-FTS5  | 8,382  | 19              | 1.8        | 16         |
+| B-ES    | 8,382  | 0               | 1.6        | 12         |
+| B-Neo4j | 8,382  | 0               | 1.7        | 13         |
+
+Setup (spawn to ready; B includes the followers' first sweep):
+
+| process     | ms     |
+| ----------- | ------ |
+| A1 contacts | 541    |
+| A1 tasks    | 752    |
+| A2 contacts | 1,281  |
+| A2 tasks    | 1,378  |
+| A1 notes    | 1,390  |
+| A1 events   | 1,830  |
+| A2 notes    | 2,518  |
+| A2 events   | 2,517  |
+| B0          | 3,529  |
+| B-FTS5      | 11,998 |
+| B-ES        | 26,436 |
+| B-Neo4j     | 57,301 |
+
+CPU and memory (sampled every 3 s while live):
+
+| process                           | CPU % mean | CPU % max | RSS MB max |
+| --------------------------------- | ---------- | --------- | ---------- |
+| A1 notes                          | 0.6        | 1.8       | 60         |
+| A2 notes                          | 1.1        | 3.8       | 72         |
+| A1 events                         | 0.6        | 1.9       | 60         |
+| A2 events                         | 1.1        | 4.0       | 71         |
+| A1 contacts                       | 0.5        | 1.8       | 56         |
+| A2 contacts                       | 0.7        | 2.3       | 61         |
+| A1 tasks                          | 0.5        | 1.5       | 52         |
+| A2 tasks                          | 0.9        | 2.6       | 66         |
+| B0                                | 13.2       | 33.2      | 443        |
+| B-FTS5                            | 7.3        | 50.3      | 199        |
+| B-ES                              | 6.4        | 48.1      | 218        |
+| B-Neo4j                           | 5.8        | 54.0      | 165        |
+| container b3nd-search-es          | 52.3       | 108.0     | 1,466      |
+| container b3nd-search-neo4j-arena | 61.8       | 382.7     | 3,089      |
+| A1 bookmarks                      | 0.6        | 1.8       | 49         |
+| A2 bookmarks                      | 0.8        | 2.1       | 56         |
+
+Each architecture's processes together (containers apart):
+
+|         | processes | CPU % mean (sum) | RSS MB max (sum) |
+| ------- | --------- | ---------------- | ---------------- |
+| A1      | 5         | 2.7              | 277              |
+| A2      | 5         | 4.6              | 325              |
+| B0      | 1         | 13.2             | 443              |
+| B-FTS5  | 1         | 7.3              | 199              |
+| B-ES    | 1         | 6.4              | 218              |
+| B-Neo4j | 1         | 5.8              | 165              |
+
+Failure isolation:
+
+- **fail: kill A2 events backend → A2** (A2, 22 settled keystrokes in the
+  window): 18× partial: some answered, the rest refused or failed; 4× complete:
+  every place answered; e2e p50 15 ms, max 213 ms.
+  {"restartToReadyMs":907,"wallMs":914}
+  - partial: 6 of 8 answered, the rest refused or failed; 8 results shown; first
+    error: events @ o02/u02: TypeError: error sending request for url
+    (http://127.0.0.1:61285/api/events/search?place=o02%2Fu02&q=bram&limit=5):
+    client error (Connect): tcp connect error:
+  - partial: 6 of 8 answered, the rest refused or failed; 8 results shown; first
+    error: events @ o01/u02: TypeError: error sending request for url
+    (http://127.0.0.1:61285/api/events/search?place=o01%2Fu02&q=Railf&limit=5):
+    client error (Connect): tcp connect error
+- **fail: kill B-FTS5 search node → B-FTS5** (B-FTS5, 21 settled keystrokes in
+  the window): 17× blank: the one read failed; 4× complete: every place
+  answered; e2e p50 1.3 ms, max 26 ms.
+  {"restartToReadyMs":3408,"wallMs":3410,"note":"a restart declares and fills
+  every index again: a sweep of every record"}
+  - blank: the one read failed; 0 results shown; first error: the read:
+    TransportError: error sending request for url
+    (http://127.0.0.1:61452/api/v1/read?u=…
+  - blank: the one read failed; 0 results shown; first error: the read:
+    TransportError: error sending request for url
+    (http://127.0.0.1:61452/api/v1/read?u=…
+- **fail: pause the Neo4j container → B-Neo4j** (B-Neo4j, 19 settled keystrokes
+  in the window): 13× blank: every place refused; 6× complete: every place
+  answered; e2e p50 2,005 ms, max 2,019 ms.
+  {"pendingPeak":2052,"drainAfterUnpauseMs":988}
+  - blank: every place refused; 0 results shown; first error: notes @ o02/u03:
+    refused (deadline): neo4jSearch: Neo4j did not answer within the deadline of
+    2000 ms
+  - blank: every place refused; 0 results shown; first error: notes @ o01/u04:
+    refused (deadline): neo4jSearch: Neo4j did not answer within the deadline of
+    2000 ms
+
+Fifth app:
+
+```json
+{
+  "bookmarks": {
+    "records": 14200,
+    "A1 deploy to findable ms": 443,
+    "A2 deploy to findable ms": 748,
+    "B0 fill ms": 0,
+    "B-FTS5 fill ms": 10,
+    "B0 records written ms": 1967,
+    "B0 deploy to findable ms": 1986,
+    "B-FTS5 records written ms": 6916,
+    "B-FTS5 deploy to findable ms": 6918,
+    "B-ES fill ms": 6938,
+    "B-Neo4j fill ms": 8475,
+    "B-ES records written ms": 9140,
+    "B-ES deploy to findable ms": 9254,
+    "B-Neo4j records written ms": 10489,
+    "B-Neo4j deploy to findable ms": 10510
+  }
+}
+```
+
+Correctness: 16 people, 224 queries, every (app × place) they reach, all
+matches, against the driver's truth read through each declaration and `matches`:
+
+|         | targets | equal | rows missing | rows extra | reads failed |
+| ------- | ------- | ----- | ------------ | ---------- | ------------ |
+| A1      | 6,790   | 3,567 | 30           | 81,026     | 0            |
+| A2      | 6,790   | 6,790 | 0            | 0          | 0            |
+| B0      | 6,790   | 3,567 | 30           | 81,026     | 0            |
+| B-FTS5  | 6,790   | 6,790 | 0            | 0          | 0            |
+| B-ES    | 6,790   | 6,790 | 0            | 0          | 0            |
+| B-Neo4j | 6,790   | 6,790 | 0            | 0          | 0            |
+
+- A1: o01/u03 typed "tasen" in notes @ o01/t2: 2 missing (e.g. {"title":"Tasén
+  sti stusli","body":"fourisbrussu trou lailsivo stari cisbetoumen gourchainnum
+  bremerrobres gou), 0 extra
+- A1: o01/u01 typed "T" in notes @ o01/u01: 0 missing, 500 extra (e.g.
+  {"title":"Pimpai stusstomoum moraicair","body":"pis brin nelrir chemde
+  voufasstail bailchirpamma statalstu bri)
+- A1: o01/u01 typed "T" in notes @ o01/t3: 0 missing, 37 extra (e.g.
+  {"title":"Pousgomvor rusbimvos raifail","body":"chemde chor cailchaissem bous
+  sarsaimgoustrul chemde bous bous)
+- B0: o01/u03 typed "tasen" in notes @ o01/t2: 2 missing (e.g. {"title":"Tasén
+  sti stusli","body":"fourisbrussu trou lailsivo stari cisbetoumen gourchainnum
+  bremerrobres gou), 0 extra
+- B0: o01/u01 typed "T" in notes @ o01/u01: 0 missing, 500 extra (e.g.
+  {"title":"Pimpai stusstomoum moraicair","body":"pis brin nelrir chemde
+  voufasstail bailchirpamma statalstu bri)
+- B0: o01/u01 typed "T" in notes @ o01/t3: 0 missing, 37 extra (e.g.
+  {"title":"Pousgomvor rusbimvos raifail","body":"chemde chor cailchaissem bous
+  sarsaimgoustrul chemde bous bous)
+
+### Round 3: engines at 1×, 0.21 reference (`results/round3/engines-s1-released.json`)
+
+Run `scale1-2026-12-20T17-41-50-182Z`: 26,700 records (37,787 outputs with their
+leaves) in 2 orgs, 82 people; 240 s live; 3999 keystrokes typed, 1451 settled.
+Typists: o01/u01 (typical, 4 places), o01/u02 (typical, 2 places), o01/u03
+(typical, 6 places), o01/u04 (heavy, 20 places), o02/u01 (typical, 4 places),
+o02/u02 (typical, 2 places), o02/u03 (typical, 6 places), o02/u04 (heavy, 20
+places).
+
+Per settled keystroke, outside failure and fifth-app windows:
+
+|         | settled | e2e p50 ms | e2e p95 ms | node p50 ms | node p95 ms | > 50 ms node | > 150 ms e2e | requests | node requests in the rig | targets | rows on the wire | row bytes before encoding | sent   | received (mean) | received p95 | failed |
+| ------- | ------- | ---------- | ---------- | ----------- | ----------- | ------------ | ------------ | -------- | ------------------------ | ------- | ---------------- | ------------------------- | ------ | --------------- | ------------ | ------ |
+| A1      | 233     | 6.0        | 64         | 1.3         | 19          | 0%           | 1%           | 34.5     | –                        | 34.5    | 53               | 9.1 KB                    | 4.9 KB | 13.8 KB         | 58.5 KB      | 0      |
+| A2      | 218     | 7.1        | 66         | 1.4         | 14          | 0%           | 0%           | 34.8     | –                        | 34.8    | 41               | 7.7 KB                    | 5.0 KB | 12.4 KB         | 41.6 KB      | 0      |
+| B0      | 238     | 324        | 2,000      | 125         | 797         | 64%          | 64%          | 1.0      | –                        | 34.6    | 6,934            | 1.6 MB                    | 2.3 KB | 13.3 MB         | 28.9 MB      | 0      |
+| B-FTS5  | 216     | 16         | 94         | 12          | 76          | 9%           | 2%           | 1.0      | –                        | 35.2    | 47               | 7.6 KB                    | 5.2 KB | 61.8 KB         | 303.9 KB     | 0      |
+| B-ES    | 234     | 20         | 200        | 17          | 153         | 18%          | 7%           | 1.0      | –                        | 35.1    | 46               | 7.6 KB                    | 5.2 KB | 61.8 KB         | 326.3 KB     | 0      |
+| B-Neo4j | 212     | 32         | 208        | 28          | 190         | 28%          | 9%           | 1.0      | –                        | 35.2    | 49               | 8.1 KB                    | 5.2 KB | 65.3 KB         | 373.2 KB     | 0      |
+
+What the omnibar showed, per settled keystroke (complete: every place answered;
+partial: some places answered and the rest were refused or failed; blank:
+nothing):
+
+|         | complete | partial | blank |
+| ------- | -------- | ------- | ----- |
+| A1      | 233      | 0       | 0     |
+| A2      | 218      | 0       | 0     |
+| B0      | 238      | 0       | 0     |
+| B-FTS5  | 216      | 0       | 0     |
+| B-ES    | 234      | 0       | 0     |
+| B-Neo4j | 212      | 0       | 0     |
+
+By typist (e2e p50 / p95 ms; node p95 ms; requests):
+
+|         | typical (2–6 places)  | heavy (20 places)       |
+| ------- | --------------------- | ----------------------- |
+| A1      | 3.7 / 40; 12; 17.1    | 14 / 140; 22; 85.8      |
+| A2      | 4.9 / 45; 12; 17.4    | 13 / 106; 25; 86.5      |
+| B0      | 171 / 1,629; 497; 1.0 | 722 / 2,320; 1,125; 1.0 |
+| B-FTS5  | 12 / 78; 46; 1.0      | 28 / 182; 129; 1.0      |
+| B-ES    | 15 / 200; 150; 1.0    | 35 / 163; 153; 1.0      |
+| B-Neo4j | 23 / 170; 148; 1.0    | 45 / 314; 301; 1.0      |
+
+By letters typed (e2e p95 ms):
+
+|         | 1     | 2   | 3   | 4     | 5     | 6+    |
+| ------- | ----- | --- | --- | ----- | ----- | ----- |
+| A1      | 59    | 18  | 109 | 33    | 62    | 65    |
+| A2      | 144   | 69  | 77  | 146   | 49    | 51    |
+| B0      | 2,320 | 596 | 796 | 2,036 | 1,501 | 2,049 |
+| B-FTS5  | 281   | 69  | 55  | 378   | 73    | 94    |
+| B-ES    | 852   | 447 | 59  | 611   | 75    | 231   |
+| B-Neo4j | 190   | 287 | 240 | 170   | 209   | 175   |
+
+Freshness (probe writes a note with a new word, then searches):
+
+|         | probes | ack → findable p50 ms | p95 ms | max ms | never found | delete → gone p50 ms | p95 ms |
+| ------- | ------ | --------------------- | ------ | ------ | ----------- | -------------------- | ------ |
+| A1      | 93     | 0.8                   | 6.4    | 65     | 0           | 1.2                  | 13     |
+| A2      | 86     | 0.9                   | 12     | 168    | 0           | 1.4                  | 30     |
+| B0      | 86     | 2.8                   | 371    | 1,353  | 0           | 2.4                  | 416    |
+| B-FTS5  | 85     | 1.5                   | 13     | 42     | 0           | 2.1                  | 20     |
+| B-ES    | 86     | 43                    | 330    | 1,430  | 0           | 39                   | 442    |
+| B-Neo4j | 80     | 44                    | 144    | 1,403  | 0           | 43                   | 190    |
+
+Writes (every app's writes, applied to each architecture in order):
+
+|         | writes | failed attempts | ack p50 ms | ack p95 ms |
+| ------- | ------ | --------------- | ---------- | ---------- |
+| A1      | 4,055  | 0               | 1.9        | 14         |
+| A2      | 4,055  | 16              | 2.2        | 20         |
+| B0      | 7,741  | 0               | 1.2        | 12         |
+| B-FTS5  | 7,741  | 18              | 1.8        | 14         |
+| B-ES    | 7,741  | 0               | 1.5        | 12         |
+| B-Neo4j | 7,741  | 0               | 1.7        | 12         |
+
+Setup (spawn to ready; B includes the followers' first sweep):
+
+| process     | ms     |
+| ----------- | ------ |
+| A1 contacts | 339    |
+| A1 tasks    | 337    |
+| A2 contacts | 442    |
+| A1 notes    | 449    |
+| A2 tasks    | 436    |
+| A1 events   | 548    |
+| A2 notes    | 651    |
+| A2 events   | 656    |
+| B0          | 828    |
+| B-FTS5      | 2,368  |
+| B-ES        | 4,842  |
+| B-Neo4j     | 26,710 |
+
+CPU and memory (sampled every 3 s while live):
+
+| process                           | CPU % mean | CPU % max | RSS MB max |
+| --------------------------------- | ---------- | --------- | ---------- |
+| A1 notes                          | 0.6        | 1.3       | 60         |
+| A2 notes                          | 0.8        | 1.9       | 63         |
+| A1 events                         | 0.5        | 1.6       | 61         |
+| A2 events                         | 0.7        | 2.1       | 58         |
+| A1 contacts                       | 0.4        | 1.3       | 49         |
+| A2 contacts                       | 0.6        | 1.4       | 54         |
+| A1 tasks                          | 0.4        | 1.3       | 53         |
+| A2 tasks                          | 0.6        | 1.5       | 54         |
+| B0                                | 18.6       | 41.6      | 539        |
+| B-FTS5                            | 5.0        | 26.4      | 147        |
+| B-ES                              | 4.9        | 34.1      | 183        |
+| B-Neo4j                           | 4.4        | 28.0      | 150        |
+| container b3nd-search-es          | 47.2       | 127.1     | 1,466      |
+| container b3nd-search-neo4j-arena | 51.3       | 257.9     | 2,896      |
+| A1 bookmarks                      | 0.5        | 1.3       | 51         |
+| A2 bookmarks                      | 0.6        | 1.3       | 61         |
+
+Each architecture's processes together (containers apart):
+
+|         | processes | CPU % mean (sum) | RSS MB max (sum) |
+| ------- | --------- | ---------------- | ---------------- |
+| A1      | 5         | 2.4              | 274              |
+| A2      | 5         | 3.2              | 289              |
+| B0      | 1         | 18.6             | 539              |
+| B-FTS5  | 1         | 5.0              | 147              |
+| B-ES    | 1         | 4.9              | 183              |
+| B-Neo4j | 1         | 4.4              | 150              |
+
+Failure isolation:
+
+- **fail: kill A2 events backend → A2** (A2, 20 settled keystrokes in the
+  window): 14× partial: some answered, the rest refused or failed; 6× complete:
+  every place answered; e2e p50 7.6 ms, max 53 ms.
+  {"restartToReadyMs":319,"wallMs":320}
+  - partial: 12 of 16 answered, the rest refused or failed; 8 results shown;
+    first error: events @ o02/u01: TypeError: error sending request for url
+    (http://127.0.0.1:64124/api/events/search?place=o02%2Fu01&q=onubu&limit=5):
+    client error (Connect): tcp connect err
+  - partial: 60 of 80 answered, the rest refused or failed; 15 results shown;
+    first error: events @ o02/u04: TypeError: error sending request for url
+    (http://127.0.0.1:64124/api/events/search?place=o02%2Fu04&q=binul&limit=5):
+    client error (Connect): tcp connect er
+- **fail: kill B-FTS5 search node → B-FTS5** (B-FTS5, 18 settled keystrokes in
+  the window): 15× blank: the one read failed; 3× complete: every place
+  answered; e2e p50 2.2 ms, max 37 ms.
+  {"restartToReadyMs":2688,"wallMs":2690,"note":"a restart declares and fills
+  every index again: a sweep of every record"}
+  - blank: the one read failed; 0 results shown; first error: the read:
+    TransportError: error sending request for url
+    (http://127.0.0.1:64184/api/v1/read?u=…
+  - blank: the one read failed; 0 results shown; first error: the read:
+    TransportError: error sending request for url
+    (http://127.0.0.1:64184/api/v1/read?u=…
+- **fail: pause the Neo4j container → B-Neo4j** (B-Neo4j, 20 settled keystrokes
+  in the window): 14× blank: every place refused; 6× complete: every place
+  answered; e2e p50 2,017 ms, max 2,085 ms.
+  {"pendingPeak":1955,"drainAfterUnpauseMs":2506}
+  - blank: every place refused; 0 results shown; first error: notes @ o01/u02:
+    refused (deadline): neo4jSearch: Neo4j did not answer within the deadline of
+    2000 ms
+  - blank: every place refused; 0 results shown; first error: notes @ o01/u03:
+    refused (deadline): neo4jSearch: Neo4j did not answer within the deadline of
+    2000 ms
+
+Fifth app:
+
+```json
+{
+  "bookmarks": {
+    "records": 2840,
+    "A2 deploy to findable ms": 312,
+    "A1 deploy to findable ms": 312,
+    "B0 fill ms": 0,
+    "B-FTS5 fill ms": 0,
+    "B0 records written ms": 130,
+    "B0 deploy to findable ms": 139,
+    "B-FTS5 records written ms": 659,
+    "B-FTS5 deploy to findable ms": 664,
+    "B-ES fill ms": 806,
+    "B-Neo4j fill ms": 1262,
+    "B-ES records written ms": 1280,
+    "B-ES deploy to findable ms": 1397,
+    "B-Neo4j records written ms": 1612,
+    "B-Neo4j deploy to findable ms": 1750
+  }
+}
+```
+
+Correctness: 16 people, 224 queries, every (app × place) they reach, all
+matches, against the driver's truth read through each declaration and `matches`:
+
+|         | targets | equal | rows missing | rows extra | reads failed |
+| ------- | ------- | ----- | ------------ | ---------- | ------------ |
+| A1      | 6,790   | 3,426 | 181          | 94,129     | 0            |
+| A2      | 6,790   | 6,790 | 0            | 0          | 0            |
+| B0      | 6,790   | 3,426 | 181          | 94,129     | 0            |
+| B-FTS5  | 6,790   | 6,790 | 0            | 0          | 0            |
+| B-ES    | 6,790   | 6,790 | 0            | 0          | 0            |
+| B-Neo4j | 6,790   | 6,790 | 0            | 0          | 0            |
+
+- A1: o01/u01 typed "farpun" in notes @ o01/u01: 1 missing (e.g.
+  {"title":"Farpün baifopapes mai","body":"taistoulelbam bainide chemde tourur
+  bous stu be mar muntrom gosgascon), 0 extra
+- A1: o01/u01 typed "f" in notes @ o01/u01: 0 missing, 868 extra (e.g.
+  {"title":"Roulstul somtral toumomurfum","body":"brotun les som brourtrosbro
+  pivou trimrerploum ra brourtrosbro)
+- A1: o01/u01 typed "f" in notes @ o01/t3: 0 missing, 57 extra (e.g.
+  {"title":"Rairfuncoun plostum chor","body":"bous moumgoustraiboun bous chemde
+  painplour raistor bous mobrooun )
+- B0: o01/u01 typed "farpun" in notes @ o01/u01: 1 missing (e.g.
+  {"title":"Farpün baifopapes mai","body":"taistoulelbam bainide chemde tourur
+  bous stu be mar muntrom gosgascon), 0 extra
+- B0: o01/u01 typed "f" in notes @ o01/u01: 0 missing, 868 extra (e.g.
+  {"title":"Roulstul somtral toumomurfum","body":"brotun les som brourtrosbro
+  pivou trimrerploum ra brourtrosbro)
+- B0: o01/u01 typed "f" in notes @ o01/t3: 0 missing, 57 extra (e.g.
+  {"title":"Rairfuncoun plostum chor","body":"bous moumgoustraiboun bous chemde
+  painplour raistor bous mobrooun )
+
+### Round 3: strategies at 1×, nested (`results/round3/strategies-s1.json`)
+
+Run `scale1-2026-12-20T17-47-50-123Z`: 26,700 records (37,787 outputs with their
+leaves) in 2 orgs, 82 people; 240 s live; 4013 keystrokes typed, 1502 settled.
+Typists: o01/u01 (typical, 4 places), o01/u02 (typical, 2 places), o01/u03
+(typical, 6 places), o01/u04 (heavy, 20 places), o02/u01 (typical, 4 places),
+o02/u02 (typical, 2 places), o02/u03 (typical, 6 places), o02/u04 (heavy, 20
+places).
+
+Per settled keystroke, outside failure and fifth-app windows:
+
+|          | settled | e2e p50 ms | e2e p95 ms | node p50 ms | node p95 ms | > 50 ms node | > 150 ms e2e | requests | node requests in the rig | targets | rows on the wire | row bytes before encoding | sent   | received (mean) | received p95 | failed |
+| -------- | ------- | ---------- | ---------- | ----------- | ----------- | ------------ | ------------ | -------- | ------------------------ | ------- | ---------------- | ------------------------- | ------ | --------------- | ------------ | ------ |
+| A2       | 202     | 5.8        | 38         | 1.0         | 9.8         | 0%           | 0%           | 35.8     | –                        | 35.8    | 48               | 8.6 KB                    | 5.2 KB | 13.5 KB         | 41.2 KB      | 0      |
+| S-shared | 203     | 17         | 100        | 15          | 96          | 15%          | 2%           | 1.0      | 1.0                      | 35.3    | 46               | 7.4 KB                    | 5.3 KB | 17.6 KB         | 55.6 KB      | 0      |
+| S-app    | 205     | 13         | 81         | 11          | 71          | 10%          | 1%           | 1.0      | 4.3                      | 35.4    | 46               | 7.8 KB                    | 5.3 KB | 18.0 KB         | 63.1 KB      | 0      |
+| S-engine | 189     | 33         | 174        | 31          | 171         | 34%          | 7%           | 1.0      | 3.0                      | 35.9    | 44               | 7.1 KB                    | 5.4 KB | 17.4 KB         | 54.6 KB      | 3      |
+| S-shard2 | 208     | 14         | 71         | 12          | 54          | 6%           | 0%           | 1.0      | 1.9                      | 35.6    | 40               | 6.4 KB                    | 5.4 KB | 16.5 KB         | 49.7 KB      | 0      |
+| S-shard4 | 206     | 13         | 71         | 11          | 58          | 6%           | 0%           | 1.0      | 3.0                      | 35.6    | 52               | 8.2 KB                    | 5.3 KB | 18.6 KB         | 55.0 KB      | 0      |
+
+What the omnibar showed, per settled keystroke (complete: every place answered;
+partial: some places answered and the rest were refused or failed; blank:
+nothing):
+
+|          | complete | partial | blank |
+| -------- | -------- | ------- | ----- |
+| A2       | 202      | 0       | 0     |
+| S-shared | 203      | 0       | 0     |
+| S-app    | 205      | 0       | 0     |
+| S-engine | 186      | 3       | 0     |
+| S-shard2 | 208      | 0       | 0     |
+| S-shard4 | 206      | 0       | 0     |
+
+By typist (e2e p50 / p95 ms; node p95 ms; requests):
+
+|          | typical (2–6 places) | heavy (20 places)  |
+| -------- | -------------------- | ------------------ |
+| A2       | 3.4 / 30; 9.2; 17.6  | 14 / 63; 10; 87.2  |
+| S-shared | 13 / 65; 60; 1.0     | 42 / 179; 168; 1.0 |
+| S-app    | 8.6 / 49; 38; 1.0    | 30 / 217; 178; 1.0 |
+| S-engine | 25 / 144; 140; 1.0   | 90 / 431; 417; 1.0 |
+| S-shard2 | 9.8 / 45; 43; 1.0    | 27 / 129; 109; 1.0 |
+| S-shard4 | 9.3 / 63; 47; 1.0    | 31 / 114; 88; 1.0  |
+
+By letters typed (e2e p95 ms):
+
+|          | 1   | 2   | 3   | 4   | 5   | 6+  |
+| -------- | --- | --- | --- | --- | --- | --- |
+| A2       | 40  | 15  | 38  | 27  | 43  | 38  |
+| S-shared | 179 | 69  | 120 | 168 | 167 | 75  |
+| S-app    | 109 | 112 | 73  | 120 | 269 | 80  |
+| S-engine | 158 | 222 | 226 | 112 | 231 | 226 |
+| S-shard2 | 87  | 113 | 47  | 144 | 129 | 53  |
+| S-shard4 | 114 | 93  | 44  | 30  | 52  | 68  |
+
+Freshness (probe writes a note with a new word, then searches):
+
+|          | probes | ack → findable p50 ms | p95 ms | max ms | never found | delete → gone p50 ms | p95 ms |
+| -------- | ------ | --------------------- | ------ | ------ | ----------- | -------------------- | ------ |
+| A2       | 79     | 0.8                   | 8.7    | 23     | 0           | 1.2                  | 18     |
+| S-shared | 80     | 2.1                   | 19     | 104    | 0           | 1.8                  | 13     |
+| S-app    | 77     | 1.5                   | 21     | 106    | 0           | 2.0                  | 25     |
+| S-engine | 69     | 1.8                   | 16     | 68     | 0           | 2.2                  | 18     |
+| S-shard2 | 76     | 1.7                   | 22     | 56     | 0           | 2.0                  | 25     |
+| S-shard4 | 76     | 1.7                   | 14     | 21     | 0           | 2.0                  | 21     |
+
+Writes (every app's writes, applied to each architecture in order):
+
+|          | writes | failed attempts | ack p50 ms | ack p95 ms |
+| -------- | ------ | --------------- | ---------- | ---------- |
+| A2       | 4,068  | 17              | 1.9        | 13         |
+| S-shared | 4,068  | 17              | 2.9        | 19         |
+| S-app    | 4,068  | 17              | 3.2        | 19         |
+| S-engine | 4,068  | 17              | 3.0        | 17         |
+| S-shard2 | 4,068  | 17              | 3.2        | 21         |
+| S-shard4 | 4,068  | 16              | 3.2        | 23         |
+
+Setup (spawn to ready; B includes the followers' first sweep):
+
+| process              | ms     |
+| -------------------- | ------ |
+| A2 tasks             | 318    |
+| A2 contacts          | 318    |
+| A2 notes             | 532    |
+| A2 events            | 526    |
+| S-shared all         | 2,493  |
+| S-shared rig         | 105    |
+| S-shared (all nodes) | 2,605  |
+| S-app contacts       | 834    |
+| S-app tasks          | 934    |
+| S-app notes          | 1,656  |
+| S-app events         | 1,759  |
+| S-app rig            | 104    |
+| S-app (all nodes)    | 1,866  |
+| S-engine es          | 1,655  |
+| S-engine fts5        | 1,874  |
+| S-engine neo4j       | 12,916 |
+| S-engine rig         | 210    |
+| S-engine (all nodes) | 13,130 |
+| S-shard2 shard2      | 2,067  |
+| S-shard2 shard1      | 2,067  |
+| S-shard2 rig         | 104    |
+| S-shard2 (all nodes) | 2,175  |
+| S-shard4 shard1      | 938    |
+| S-shard4 shard2      | 938    |
+| S-shard4 shard4      | 1,764  |
+| S-shard4 shard3      | 1,764  |
+| S-shard4 rig         | 120    |
+| S-shard4 (all nodes) | 1,922  |
+
+CPU and memory (sampled every 3 s while live):
+
+| process                           | CPU % mean | CPU % max | RSS MB max |
+| --------------------------------- | ---------- | --------- | ---------- |
+| A2 notes                          | 0.8        | 3.3       | 65         |
+| A2 events                         | 0.7        | 1.8       | 64         |
+| A2 contacts                       | 0.6        | 1.4       | 54         |
+| A2 tasks                          | 0.6        | 2.0       | 55         |
+| S-shared all                      | 5.2        | 40.8      | 156        |
+| S-shared rig                      | 2.5        | 17.7      | 156        |
+| S-app notes                       | 1.7        | 6.5       | 90         |
+| S-app events                      | 1.5        | 4.3       | 83         |
+| S-app contacts                    | 1.2        | 3.5       | 69         |
+| S-app tasks                       | 1.3        | 3.5       | 70         |
+| S-app rig                         | 2.6        | 17.1      | 158        |
+| S-engine fts5                     | 3.8        | 40.8      | 146        |
+| S-engine neo4j                    | 1.5        | 4.1       | 77         |
+| S-engine es                       | 1.5        | 4.2       | 86         |
+| S-engine rig                      | 2.7        | 17.1      | 162        |
+| S-shard2 shard1                   | 3.2        | 29.9      | 135        |
+| S-shard2 shard2                   | 2.8        | 29.9      | 131        |
+| S-shard2 rig                      | 2.6        | 19.0      | 168        |
+| S-shard4 shard1                   | 1.8        | 12.1      | 91         |
+| S-shard4 shard2                   | 1.4        | 13.4      | 95         |
+| S-shard4 shard3                   | 1.9        | 19.9      | 140        |
+| S-shard4 shard4                   | 1.9        | 20.9      | 144        |
+| S-shard4 rig                      | 2.5        | 19.6      | 173        |
+| container b3nd-search-es          | 11.6       | 23.1      | 1,465      |
+| container b3nd-search-neo4j-arena | 34.1       | 321.8     | 2,821      |
+| A2 bookmarks                      | 0.7        | 1.7       | 54         |
+| S-app bookmarks                   | 1.6        | 3.5       | 132        |
+
+Each architecture's processes together (containers apart):
+
+|          | processes | CPU % mean (sum) | RSS MB max (sum) |
+| -------- | --------- | ---------------- | ---------------- |
+| A2       | 5         | 3.4              | 292              |
+| S-shared | 2         | 7.7              | 312              |
+| S-app    | 6         | 9.9              | 601              |
+| S-engine | 4         | 9.6              | 470              |
+| S-shard2 | 3         | 8.5              | 433              |
+| S-shard4 | 5         | 9.4              | 642              |
+
+Failure isolation:
+
+- **fail: kill the node holding notes → S-shard4** (S-shard4, 21 settled
+  keystrokes in the window): 14× blank: the one read failed; 7× complete: every
+  place answered; e2e p50 6.9 ms, max 110 ms. {"A2
+  notes":{"restartToReadyMs":427,"wallMs":428},"S-shared
+  all":{"restartToReadyMs":1138,"wallMs":1139},"S-app
+  notes":{"restartToReadyMs":733,"wallMs":733},"S-engine
+  fts5":{"restartToReadyMs":837,"wallMs":837},"S-shard2
+  shard1":{"restartToReadyMs":835,"wallMs":838},"S-shard4
+  shard3":{"restartToReadyMs":727,"wallMs":729}}
+  - blank: the one read failed; 0 results shown; first error: the read:
+    RequestError: read failed: HTTP 500 Internal Server Error: error sending
+    request for url (http://127.0.0.1:63812/api/v1/read?u=…
+  - blank: the one read failed; 0 results shown; first error: the read:
+    RequestError: read failed: HTTP 500 Internal Server Error: error sending
+    request for url (http://127.0.0.1:63812/api/v1/read?u=…
+- **fail: kill the node holding notes → S-shared** (S-shared, 21 settled
+  keystrokes in the window): 17× blank: the one read failed; 4× complete: every
+  place answered; e2e p50 8.4 ms, max 205 ms. {"A2
+  notes":{"restartToReadyMs":427,"wallMs":428},"S-shared
+  all":{"restartToReadyMs":1138,"wallMs":1139},"S-app
+  notes":{"restartToReadyMs":733,"wallMs":733},"S-engine
+  fts5":{"restartToReadyMs":837,"wallMs":837},"S-shard2
+  shard1":{"restartToReadyMs":835,"wallMs":838},"S-shard4
+  shard3":{"restartToReadyMs":727,"wallMs":729}}
+  - blank: the one read failed; 0 results shown; first error: the read:
+    RequestError: read failed: HTTP 500 Internal Server Error: error sending
+    request for url (http://127.0.0.1:63593/api/v1/read?u=…
+  - blank: the one read failed; 0 results shown; first error: the read:
+    RequestError: read failed: HTTP 500 Internal Server Error: error sending
+    request for url (http://127.0.0.1:63593/api/v1/read?u=…
+- **fail: kill the node holding notes → A2** (A2, 21 settled keystrokes in the
+  window): 17× partial: some answered, the rest refused or failed; 4× complete:
+  every place answered; e2e p50 6.4 ms, max 56 ms. {"A2
+  notes":{"restartToReadyMs":427,"wallMs":428},"S-shared
+  all":{"restartToReadyMs":1138,"wallMs":1139},"S-app
+  notes":{"restartToReadyMs":733,"wallMs":733},"S-engine
+  fts5":{"restartToReadyMs":837,"wallMs":837},"S-shard2
+  shard1":{"restartToReadyMs":835,"wallMs":838},"S-shard4
+  shard3":{"restartToReadyMs":727,"wallMs":729}}
+  - partial: 18 of 24 answered, the rest refused or failed; 0 results shown;
+    first error: notes @ o02/u03: TypeError: error sending request for url
+    (http://127.0.0.1:63569/api/notes/search?place=o02%2Fu03&q=selnai&limit=5):
+    client error (Connect): tcp connect erro
+  - partial: 60 of 80 answered, the rest refused or failed; 13 results shown;
+    first error: notes @ o02/u04: TypeError: error sending request for url
+    (http://127.0.0.1:63569/api/notes/search?place=o02%2Fu04&q=binul&limit=5):
+    client error (Connect): tcp connect erro
+- **fail: kill the node holding notes → S-engine** (S-engine, 18 settled
+  keystrokes in the window): 15× blank: the one read failed; 3× complete: every
+  place answered; e2e p50 6.9 ms, max 83 ms. {"A2
+  notes":{"restartToReadyMs":427,"wallMs":428},"S-shared
+  all":{"restartToReadyMs":1138,"wallMs":1139},"S-app
+  notes":{"restartToReadyMs":733,"wallMs":733},"S-engine
+  fts5":{"restartToReadyMs":837,"wallMs":837},"S-shard2
+  shard1":{"restartToReadyMs":835,"wallMs":838},"S-shard4
+  shard3":{"restartToReadyMs":727,"wallMs":729}}
+  - blank: the one read failed; 0 results shown; first error: the read:
+    RequestError: read failed: HTTP 500 Internal Server Error: error sending
+    request for url (http://127.0.0.1:63687/api/v1/read?u=…
+  - blank: the one read failed; 0 results shown; first error: the read:
+    RequestError: read failed: HTTP 500 Internal Server Error: error sending
+    request for url (http://127.0.0.1:63687/api/v1/read?u=…
+- **fail: kill the node holding notes → S-app** (S-app, 18 settled keystrokes in
+  the window): 16× blank: the one read failed; 2× complete: every place
+  answered; e2e p50 4.8 ms, max 35 ms. {"A2
+  notes":{"restartToReadyMs":427,"wallMs":428},"S-shared
+  all":{"restartToReadyMs":1138,"wallMs":1139},"S-app
+  notes":{"restartToReadyMs":733,"wallMs":733},"S-engine
+  fts5":{"restartToReadyMs":837,"wallMs":837},"S-shard2
+  shard1":{"restartToReadyMs":835,"wallMs":838},"S-shard4
+  shard3":{"restartToReadyMs":727,"wallMs":729}}
+  - blank: the one read failed; 0 results shown; first error: the read:
+    RequestError: read failed: HTTP 500 Internal Server Error: error sending
+    request for url (http://127.0.0.1:63625/api/v1/read?u=…
+  - blank: the one read failed; 0 results shown; first error: the read:
+    RequestError: read failed: HTTP 500 Internal Server Error: error sending
+    request for url (http://127.0.0.1:63625/api/v1/read?u=…
+- **fail: kill the node holding notes → S-shard2** (S-shard2, 18 settled
+  keystrokes in the window): 15× blank: the one read failed; 3× complete: every
+  place answered; e2e p50 8.6 ms, max 21 ms. {"A2
+  notes":{"restartToReadyMs":427,"wallMs":428},"S-shared
+  all":{"restartToReadyMs":1138,"wallMs":1139},"S-app
+  notes":{"restartToReadyMs":733,"wallMs":733},"S-engine
+  fts5":{"restartToReadyMs":837,"wallMs":837},"S-shard2
+  shard1":{"restartToReadyMs":835,"wallMs":838},"S-shard4
+  shard3":{"restartToReadyMs":727,"wallMs":729}}
+  - blank: the one read failed; 0 results shown; first error: the read:
+    RequestError: read failed: HTTP 500 Internal Server Error: error sending
+    request for url (http://127.0.0.1:63762/api/v1/read?u=…
+  - blank: the one read failed; 0 results shown; first error: the read:
+    RequestError: read failed: HTTP 500 Internal Server Error: error sending
+    request for url (http://127.0.0.1:63762/api/v1/read?u=…
+- **fail: stall the node holding notes → S-shard4** (S-shard4, 16 settled
+  keystrokes in the window): 14× complete: every place answered; 2× blank: the
+  one read failed; e2e p50 2,506 ms, max 10,004 ms. {"A2 notes":{},"S-shared
+  all":{},"S-app notes":{},"S-engine fts5":{},"S-shard2 shard1":{},"S-shard4
+  shard3":{}}
+  - blank: the one read failed; 0 results shown; first error: the read:
+    TimeoutError: read timed out after 10000ms
+  - blank: the one read failed; 0 results shown; first error: the read:
+    TimeoutError: read timed out after 10000ms
+- **fail: stall the node holding notes → A2** (A2, 18 settled keystrokes in the
+  window): 4× partial: some answered, the rest refused or failed; 14× complete:
+  every place answered; e2e p50 6,696 ms, max 10,004 ms. {"A2
+  notes":{},"S-shared all":{},"S-app notes":{},"S-engine fts5":{},"S-shard2
+  shard1":{},"S-shard4 shard3":{}}
+  - partial: 18 of 24 answered, the rest refused or failed; 21 results shown;
+    first error: notes @ o01/u03: TimeoutError: The operation was aborted due to
+    timeout
+  - partial: 6 of 8 answered, the rest refused or failed; 18 results shown;
+    first error: notes @ o02/u02: TimeoutError: The operation was aborted due to
+    timeout
+- **fail: stall the node holding notes → S-engine** (S-engine, 17 settled
+  keystrokes in the window): 5× blank: the one read failed; 12× complete: every
+  place answered; e2e p50 5,434 ms, max 10,007 ms. {"A2 notes":{},"S-shared
+  all":{},"S-app notes":{},"S-engine fts5":{},"S-shard2 shard1":{},"S-shard4
+  shard3":{}}
+  - blank: the one read failed; 0 results shown; first error: the read:
+    TimeoutError: read timed out after 10000ms
+  - blank: the one read failed; 0 results shown; first error: the read:
+    TimeoutError: read timed out after 10000ms
+- **fail: stall the node holding notes → S-shared** (S-shared, 18 settled
+  keystrokes in the window): 5× blank: the one read failed; 13× complete: every
+  place answered; e2e p50 6,584 ms, max 10,009 ms. {"A2 notes":{},"S-shared
+  all":{},"S-app notes":{},"S-engine fts5":{},"S-shard2 shard1":{},"S-shard4
+  shard3":{}}
+  - blank: the one read failed; 0 results shown; first error: the read:
+    TimeoutError: read timed out after 10000ms
+  - blank: the one read failed; 0 results shown; first error: the read:
+    TimeoutError: read timed out after 10000ms
+- **fail: stall the node holding notes → S-shard2** (S-shard2, 16 settled
+  keystrokes in the window): 5× blank: the one read failed; 11× complete: every
+  place answered; e2e p50 7,369 ms, max 10,012 ms. {"A2 notes":{},"S-shared
+  all":{},"S-app notes":{},"S-engine fts5":{},"S-shard2 shard1":{},"S-shard4
+  shard3":{}}
+  - blank: the one read failed; 0 results shown; first error: the read:
+    TimeoutError: read timed out after 10000ms
+  - blank: the one read failed; 0 results shown; first error: the read:
+    TimeoutError: read timed out after 10000ms
+- **fail: stall the node holding notes → S-app** (S-app, 18 settled keystrokes
+  in the window): 4× blank: the one read failed; 14× complete: every place
+  answered; e2e p50 5,208 ms, max 10,004 ms. {"A2 notes":{},"S-shared
+  all":{},"S-app notes":{},"S-engine fts5":{},"S-shard2 shard1":{},"S-shard4
+  shard3":{}}
+  - blank: the one read failed; 0 results shown; first error: the read:
+    TimeoutError: read timed out after 10000ms
+  - blank: the one read failed; 0 results shown; first error: the read:
+    TimeoutError: read timed out after 10000ms
+- **fail: pause the Neo4j container → S-engine** (S-engine, 19 settled
+  keystrokes in the window): 16× partial: some answered, the rest refused or
+  failed; 3× complete: every place answered; e2e p50 2,008 ms, max 2,027 ms.
+  {"pendingPeak":102,"drainAfterUnpauseMs":659}
+  - partial: 60 of 80 answered, the rest refused or failed; 0 results shown;
+    first error: events @ o02/u04: refused (deadline): neo4jSearch: Neo4j did
+    not answer within the deadline of 2000 ms
+  - partial: 60 of 80 answered, the rest refused or failed; 100 results shown;
+    first error: events @ o01/u04: refused (deadline): neo4jSearch: Neo4j did
+    not answer within the deadline of 2000 ms
+
+Fifth app:
+
+```json
+{
+  "bookmarks": {
+    "records": 2840,
+    "A2 deploy to findable ms": 312,
+    "S-engine fill ms": 1,
+    "S-shared fill ms": 9,
+    "S-shard2 fill ms": 9,
+    "S-shard4 fill ms": 9,
+    "S-app fill ms": 2,
+    "S-shard4 records written ms": 2109,
+    "S-shard4 deploy to findable ms": 2112,
+    "S-shard2 records written ms": 2291,
+    "S-shard2 deploy to findable ms": 2299,
+    "S-engine records written ms": 2497,
+    "S-engine deploy to findable ms": 2501,
+    "S-app records written ms": 2504,
+    "S-app deploy to findable ms": 2512,
+    "S-shared records written ms": 2716,
+    "S-shared deploy to findable ms": 2719
+  }
+}
+```
+
+Correctness: 16 people, 224 queries, every (app × place) they reach, all
+matches, against the driver's truth read through each declaration and `matches`:
+
+|          | targets | equal | rows missing | rows extra | reads failed |
+| -------- | ------- | ----- | ------------ | ---------- | ------------ |
+| A2       | 6,790   | 6,790 | 0            | 0          | 0            |
+| S-shared | 6,790   | 6,790 | 0            | 0          | 0            |
+| S-app    | 6,790   | 6,790 | 0            | 0          | 0            |
+| S-engine | 6,790   | 6,790 | 0            | 0          | 0            |
+| S-shard2 | 6,790   | 6,790 | 0            | 0          | 0            |
+| S-shard4 | 6,790   | 6,790 | 0            | 0          | 0            |
+
+### Round 3: strategies at 5×, nested (`results/round3/strategies-s5.json`)
+
+Run `scale5-2026-12-20T17-53-01-372Z`: 133,500 records (188,796 outputs with
+their leaves) in 10 orgs, 410 people; 240 s live; 3920 keystrokes typed, 1478
+settled. Typists: o01/u01 (typical, 4 places), o01/u02 (typical, 2 places),
+o01/u03 (typical, 6 places), o01/u04 (heavy, 20 places), o02/u01 (typical, 4
+places), o02/u02 (typical, 2 places), o02/u03 (typical, 6 places), o02/u04
+(heavy, 20 places).
+
+Per settled keystroke, outside failure and fifth-app windows:
+
+|          | settled | e2e p50 ms | e2e p95 ms | node p50 ms | node p95 ms | > 50 ms node | > 150 ms e2e | requests | node requests in the rig | targets | rows on the wire | row bytes before encoding | sent   | received (mean) | received p95 | failed |
+| -------- | ------- | ---------- | ---------- | ----------- | ----------- | ------------ | ------------ | -------- | ------------------------ | ------- | ---------------- | ------------------------- | ------ | --------------- | ------------ | ------ |
+| A2       | 174     | 7.5        | 115        | 1.5         | 18          | 0%           | 2%           | 34.0     | –                        | 34.0    | 50               | 8.6 KB                    | 4.9 KB | 13.3 KB         | 47.0 KB      | 0      |
+| S-shared | 178     | 22         | 148        | 20          | 141         | 24%          | 4%           | 1.0      | 1.0                      | 34.0    | 45               | 7.0 KB                    | 5.1 KB | 16.8 KB         | 52.2 KB      | 0      |
+| S-app    | 176     | 16         | 106        | 14          | 98          | 13%          | 3%           | 1.0      | 4.2                      | 33.9    | 40               | 6.4 KB                    | 5.1 KB | 16.1 KB         | 52.2 KB      | 0      |
+| S-engine | 154     | 46         | 416        | 44          | 383         | 43%          | 15%          | 1.0      | 3.0                      | 34.1    | 50               | 8.1 KB                    | 5.1 KB | 18.1 KB         | 70.5 KB      | 4      |
+| S-shard2 | 175     | 20         | 157        | 17          | 144         | 18%          | 7%           | 1.0      | 1.9                      | 34.3    | 43               | 6.9 KB                    | 5.2 KB | 16.8 KB         | 63.7 KB      | 0      |
+| S-shard4 | 171     | 20         | 156        | 18          | 150         | 18%          | 5%           | 1.0      | 3.0                      | 33.8    | 43               | 6.8 KB                    | 5.1 KB | 16.5 KB         | 52.2 KB      | 0      |
+
+What the omnibar showed, per settled keystroke (complete: every place answered;
+partial: some places answered and the rest were refused or failed; blank:
+nothing):
+
+|          | complete | partial | blank |
+| -------- | -------- | ------- | ----- |
+| A2       | 174      | 0       | 0     |
+| S-shared | 178      | 0       | 0     |
+| S-app    | 176      | 0       | 0     |
+| S-engine | 150      | 4       | 0     |
+| S-shard2 | 175      | 0       | 0     |
+| S-shard4 | 171      | 0       | 0     |
+
+By typist (e2e p50 / p95 ms; node p95 ms; requests):
+
+|          | typical (2–6 places) | heavy (20 places)  |
+| -------- | -------------------- | ------------------ |
+| A2       | 4.4 / 63; 18; 17.1   | 14 / 175; 17; 85.6 |
+| S-shared | 16 / 106; 97; 1.0    | 53 / 235; 231; 1.0 |
+| S-app    | 10 / 72; 66; 1.0     | 33 / 166; 147; 1.0 |
+| S-engine | 31 / 229; 225; 1.0   | 87 / 780; 769; 1.0 |
+| S-shard2 | 15 / 153; 132; 1.0   | 39 / 177; 155; 1.0 |
+| S-shard4 | 15 / 130; 109; 1.0   | 32 / 320; 257; 1.0 |
+
+By letters typed (e2e p95 ms):
+
+|          | 1     | 2   | 3   | 4     | 5   | 6+  |
+| -------- | ----- | --- | --- | ----- | --- | --- |
+| A2       | 122   | 57  | 133 | 99    | 246 | 113 |
+| S-shared | 215   | 228 | 490 | 235   | 125 | 145 |
+| S-app    | 134   | 206 | 33  | 119   | 166 | 91  |
+| S-engine | 1,223 | 360 | 416 | 1,516 | 503 | 307 |
+| S-shard2 | 152   | 199 | 182 | 195   | 190 | 148 |
+| S-shard4 | 450   | 328 | 79  | 156   | 156 | 141 |
+
+Freshness (probe writes a note with a new word, then searches):
+
+|          | probes | ack → findable p50 ms | p95 ms | max ms | never found | delete → gone p50 ms | p95 ms |
+| -------- | ------ | --------------------- | ------ | ------ | ----------- | -------------------- | ------ |
+| A2       | 67     | 0.9                   | 18     | 26     | 0           | 1.1                  | 32     |
+| S-shared | 68     | 1.7                   | 23     | 168    | 0           | 1.8                  | 32     |
+| S-app    | 68     | 1.7                   | 31     | 41     | 0           | 2.2                  | 28     |
+| S-engine | 59     | 1.7                   | 17     | 26     | 0           | 2.1                  | 69     |
+| S-shard2 | 66     | 2.0                   | 37     | 174    | 0           | 2.3                  | 34     |
+| S-shard4 | 67     | 1.7                   | 23     | 174    | 0           | 1.9                  | 23     |
+
+Writes (every app's writes, applied to each architecture in order):
+
+|          | writes | failed attempts | ack p50 ms | ack p95 ms |
+| -------- | ------ | --------------- | ---------- | ---------- |
+| A2       | 3,963  | 17              | 2.3        | 33         |
+| S-shared | 3,963  | 21              | 2.9        | 30         |
+| S-app    | 3,963  | 18              | 3.7        | 37         |
+| S-engine | 3,963  | 19              | 3.4        | 28         |
+| S-shard2 | 3,963  | 19              | 3.6        | 33         |
+| S-shard4 | 3,963  | 18              | 3.8        | 39         |
+
+Setup (spawn to ready; B includes the followers' first sweep):
+
+| process              | ms     |
+| -------------------- | ------ |
+| A2 contacts          | 839    |
+| A2 tasks             | 941    |
+| A2 notes             | 2,085  |
+| A2 events            | 2,238  |
+| S-shared all         | 13,110 |
+| S-shared rig         | 215    |
+| S-shared (all nodes) | 13,334 |
+| S-app contacts       | 2,990  |
+| S-app tasks          | 3,291  |
+| S-app notes          | 7,972  |
+| S-app events         | 8,187  |
+| S-app rig            | 206    |
+| S-app (all nodes)    | 8,399  |
+| S-engine es          | 6,701  |
+| S-engine fts5        | 11,544 |
+| S-engine neo4j       | 50,095 |
+| S-engine rig         | 208    |
+| S-engine (all nodes) | 50,312 |
+| S-shard2 shard2      | 7,277  |
+| S-shard2 shard1      | 9,128  |
+| S-shard2 rig         | 310    |
+| S-shard2 (all nodes) | 9,443  |
+| S-shard4 shard2      | 5,524  |
+| S-shard4 shard4      | 5,524  |
+| S-shard4 shard1      | 6,041  |
+| S-shard4 shard3      | 6,141  |
+| S-shard4 rig         | 103    |
+| S-shard4 (all nodes) | 6,249  |
+
+CPU and memory (sampled every 3 s while live):
+
+| process                           | CPU % mean | CPU % max | RSS MB max |
+| --------------------------------- | ---------- | --------- | ---------- |
+| A2 notes                          | 1.1        | 5.2       | 70         |
+| A2 events                         | 1.1        | 3.3       | 71         |
+| A2 contacts                       | 0.7        | 2.0       | 64         |
+| A2 tasks                          | 0.9        | 2.6       | 68         |
+| S-shared all                      | 8.3        | 60.9      | 195        |
+| S-shared rig                      | 3.0        | 20.0      | 171        |
+| S-app notes                       | 2.3        | 24.4      | 92         |
+| S-app events                      | 1.7        | 4.8       | 83         |
+| S-app contacts                    | 1.4        | 4.5       | 76         |
+| S-app tasks                       | 1.6        | 4.2       | 79         |
+| S-app rig                         | 3.2        | 23.5      | 164        |
+| S-engine fts5                     | 7.0        | 51.8      | 187        |
+| S-engine neo4j                    | 1.6        | 4.7       | 75         |
+| S-engine es                       | 1.5        | 3.9       | 80         |
+| S-engine rig                      | 3.4        | 21.5      | 161        |
+| S-shard2 shard1                   | 5.5        | 47.2      | 185        |
+| S-shard2 shard2                   | 4.5        | 37.3      | 172        |
+| S-shard2 rig                      | 3.8        | 25.7      | 164        |
+| S-shard4 shard1                   | 3.0        | 27.6      | 243        |
+| S-shard4 shard2                   | 2.5        | 18.7      | 230        |
+| S-shard4 shard3                   | 3.3        | 20.1      | 242        |
+| S-shard4 shard4                   | 2.9        | 29.8      | 229        |
+| S-shard4 rig                      | 3.8        | 32.3      | 173        |
+| container b3nd-search-es          | 16.0       | 48.3      | 1,465      |
+| container b3nd-search-neo4j-arena | 43.4       | 358.7     | 2,913      |
+| A2 bookmarks                      | 1.1        | 9.6       | 118        |
+| S-app bookmarks                   | 7.4        | 47.4      | 164        |
+
+Each architecture's processes together (containers apart):
+
+|          | processes | CPU % mean (sum) | RSS MB max (sum) |
+| -------- | --------- | ---------------- | ---------------- |
+| A2       | 5         | 4.9              | 391              |
+| S-shared | 2         | 11.4             | 366              |
+| S-app    | 6         | 17.6             | 657              |
+| S-engine | 4         | 13.6             | 503              |
+| S-shard2 | 3         | 13.9             | 521              |
+| S-shard4 | 5         | 15.4             | 1,117            |
+
+Failure isolation:
+
+- **fail: kill the node holding notes → S-app** (S-app, 25 settled keystrokes in
+  the window): 17× blank: the one read failed; 8× complete: every place
+  answered; e2e p50 7.6 ms, max 116 ms. {"A2
+  notes":{"restartToReadyMs":320,"wallMs":322},"S-shared
+  all":{"restartToReadyMs":4541,"wallMs":4542},"S-app
+  notes":{"restartToReadyMs":1966,"wallMs":1967},"S-engine
+  fts5":{"restartToReadyMs":2287,"wallMs":2287},"S-shard2
+  shard1":{"restartToReadyMs":2582,"wallMs":2582},"S-shard4
+  shard3":{"restartToReadyMs":1658,"wallMs":1658}}
+  - blank: the one read failed; 0 results shown; first error: the read:
+    RequestError: read failed: HTTP 500 Internal Server Error: error sending
+    request for url (http://127.0.0.1:54696/api/v1/read?u=…
+  - blank: the one read failed; 0 results shown; first error: the read:
+    RequestError: read failed: HTTP 500 Internal Server Error: error sending
+    request for url (http://127.0.0.1:54696/api/v1/read?u=…
+- **fail: kill the node holding notes → S-shard4** (S-shard4, 24 settled
+  keystrokes in the window): 15× blank: the one read failed; 9× complete: every
+  place answered; e2e p50 11 ms, max 81 ms. {"A2
+  notes":{"restartToReadyMs":320,"wallMs":322},"S-shared
+  all":{"restartToReadyMs":4541,"wallMs":4542},"S-app
+  notes":{"restartToReadyMs":1966,"wallMs":1967},"S-engine
+  fts5":{"restartToReadyMs":2287,"wallMs":2287},"S-shard2
+  shard1":{"restartToReadyMs":2582,"wallMs":2582},"S-shard4
+  shard3":{"restartToReadyMs":1658,"wallMs":1658}}
+  - blank: the one read failed; 0 results shown; first error: the read:
+    RequestError: read failed: HTTP 500 Internal Server Error: error sending
+    request for url (http://127.0.0.1:55312/api/v1/read?u=…
+  - blank: the one read failed; 0 results shown; first error: the read:
+    RequestError: read failed: HTTP 500 Internal Server Error: error sending
+    request for url (http://127.0.0.1:55312/api/v1/read?u=…
+- **fail: kill the node holding notes → S-shard2** (S-shard2, 26 settled
+  keystrokes in the window): 19× blank: the one read failed; 7× complete: every
+  place answered; e2e p50 9.9 ms, max 53 ms. {"A2
+  notes":{"restartToReadyMs":320,"wallMs":322},"S-shared
+  all":{"restartToReadyMs":4541,"wallMs":4542},"S-app
+  notes":{"restartToReadyMs":1966,"wallMs":1967},"S-engine
+  fts5":{"restartToReadyMs":2287,"wallMs":2287},"S-shard2
+  shard1":{"restartToReadyMs":2582,"wallMs":2582},"S-shard4
+  shard3":{"restartToReadyMs":1658,"wallMs":1658}}
+  - blank: the one read failed; 0 results shown; first error: the read:
+    RequestError: read failed: HTTP 500 Internal Server Error: error sending
+    request for url (http://127.0.0.1:55140/api/v1/read?u=…
+  - blank: the one read failed; 0 results shown; first error: the read:
+    RequestError: read failed: HTTP 500 Internal Server Error: error sending
+    request for url (http://127.0.0.1:55140/api/v1/read?u=…
+- **fail: kill the node holding notes → A2** (A2, 24 settled keystrokes in the
+  window): 14× partial: some answered, the rest refused or failed; 10× complete:
+  every place answered; e2e p50 7.2 ms, max 132 ms. {"A2
+  notes":{"restartToReadyMs":320,"wallMs":322},"S-shared
+  all":{"restartToReadyMs":4541,"wallMs":4542},"S-app
+  notes":{"restartToReadyMs":1966,"wallMs":1967},"S-engine
+  fts5":{"restartToReadyMs":2287,"wallMs":2287},"S-shard2
+  shard1":{"restartToReadyMs":2582,"wallMs":2582},"S-shard4
+  shard3":{"restartToReadyMs":1658,"wallMs":1658}}
+  - partial: 12 of 16 answered, the rest refused or failed; 40 results shown;
+    first error: notes @ o01/u01: TypeError: error sending request for url
+    (http://127.0.0.1:54490/api/notes/search?place=o01%2Fu01&q=2026-04&limit=5):
+    client error (Connect): tcp connect er
+  - partial: 12 of 16 answered, the rest refused or failed; 60 results shown;
+    first error: notes @ o02/u01: TypeError: error sending request for url
+    (http://127.0.0.1:54490/api/notes/search?place=o02%2Fu01&q=2&limit=5):
+    client error (Connect): tcp connect error: C
+- **fail: kill the node holding notes → S-shared** (S-shared, 23 settled
+  keystrokes in the window): 23× blank: the one read failed; e2e p50 6.7 ms, max
+  71 ms. {"A2 notes":{"restartToReadyMs":320,"wallMs":322},"S-shared
+  all":{"restartToReadyMs":4541,"wallMs":4542},"S-app
+  notes":{"restartToReadyMs":1966,"wallMs":1967},"S-engine
+  fts5":{"restartToReadyMs":2287,"wallMs":2287},"S-shard2
+  shard1":{"restartToReadyMs":2582,"wallMs":2582},"S-shard4
+  shard3":{"restartToReadyMs":1658,"wallMs":1658}}
+  - blank: the one read failed; 0 results shown; first error: the read:
+    RequestError: read failed: HTTP 500 Internal Server Error: error sending
+    request for url (http://127.0.0.1:54556/api/v1/read?u=…
+  - blank: the one read failed; 0 results shown; first error: the read:
+    RequestError: read failed: HTTP 500 Internal Server Error: error sending
+    request for url (http://127.0.0.1:54556/api/v1/read?u=…
+- **fail: kill the node holding notes → S-engine** (S-engine, 24 settled
+  keystrokes in the window): 17× blank: the one read failed; 7× complete: every
+  place answered; e2e p50 13 ms, max 45 ms. {"A2
+  notes":{"restartToReadyMs":320,"wallMs":322},"S-shared
+  all":{"restartToReadyMs":4541,"wallMs":4542},"S-app
+  notes":{"restartToReadyMs":1966,"wallMs":1967},"S-engine
+  fts5":{"restartToReadyMs":2287,"wallMs":2287},"S-shard2
+  shard1":{"restartToReadyMs":2582,"wallMs":2582},"S-shard4
+  shard3":{"restartToReadyMs":1658,"wallMs":1658}}
+  - blank: the one read failed; 0 results shown; first error: the read:
+    RequestError: read failed: HTTP 500 Internal Server Error: error sending
+    request for url (http://127.0.0.1:54924/api/v1/read?u=…
+  - blank: the one read failed; 0 results shown; first error: the read:
+    RequestError: read failed: HTTP 500 Internal Server Error: error sending
+    request for url (http://127.0.0.1:54924/api/v1/read?u=…
+- **fail: stall the node holding notes → S-engine** (S-engine, 18 settled
+  keystrokes in the window): 12× complete: every place answered; 6× blank: the
+  one read failed; e2e p50 6,937 ms, max 10,004 ms. {"A2 notes":{},"S-shared
+  all":{},"S-app notes":{},"S-engine fts5":{},"S-shard2 shard1":{},"S-shard4
+  shard3":{}}
+  - blank: the one read failed; 0 results shown; first error: the read:
+    TimeoutError: read timed out after 10000ms
+  - blank: the one read failed; 0 results shown; first error: the read:
+    TimeoutError: read timed out after 10000ms
+- **fail: stall the node holding notes → S-shard4** (S-shard4, 19 settled
+  keystrokes in the window): 15× complete: every place answered; 4× blank: the
+  one read failed; e2e p50 2,121 ms, max 10,007 ms. {"A2 notes":{},"S-shared
+  all":{},"S-app notes":{},"S-engine fts5":{},"S-shard2 shard1":{},"S-shard4
+  shard3":{}}
+  - blank: the one read failed; 0 results shown; first error: the read:
+    TimeoutError: read timed out after 10000ms
+  - blank: the one read failed; 0 results shown; first error: the read:
+    TimeoutError: read timed out after 10000ms
+- **fail: stall the node holding notes → A2** (A2, 19 settled keystrokes in the
+  window): 7× partial: some answered, the rest refused or failed; 12× complete:
+  every place answered; e2e p50 7,827 ms, max 10,007 ms. {"A2
+  notes":{},"S-shared all":{},"S-app notes":{},"S-engine fts5":{},"S-shard2
+  shard1":{},"S-shard4 shard3":{}}
+  - partial: 12 of 16 answered, the rest refused or failed; 2 results shown;
+    first error: notes @ o01/u01: TimeoutError: The operation was aborted due to
+    timeout
+  - partial: 60 of 80 answered, the rest refused or failed; 13 results shown;
+    first error: notes @ o02/u04: TimeoutError: The operation was aborted due to
+    timeout
+- **fail: stall the node holding notes → S-app** (S-app, 18 settled keystrokes
+  in the window): 6× blank: the one read failed; 12× complete: every place
+  answered; e2e p50 6,870 ms, max 10,004 ms. {"A2 notes":{},"S-shared
+  all":{},"S-app notes":{},"S-engine fts5":{},"S-shard2 shard1":{},"S-shard4
+  shard3":{}}
+  - blank: the one read failed; 0 results shown; first error: the read:
+    TimeoutError: read timed out after 10000ms
+  - blank: the one read failed; 0 results shown; first error: the read:
+    TimeoutError: read timed out after 10000ms
+- **fail: stall the node holding notes → S-shard2** (S-shard2, 18 settled
+  keystrokes in the window): 5× blank: the one read failed; 13× complete: every
+  place answered; e2e p50 7,438 ms, max 10,003 ms. {"A2 notes":{},"S-shared
+  all":{},"S-app notes":{},"S-engine fts5":{},"S-shard2 shard1":{},"S-shard4
+  shard3":{}}
+  - blank: the one read failed; 0 results shown; first error: the read:
+    TimeoutError: read timed out after 10000ms
+  - blank: the one read failed; 0 results shown; first error: the read:
+    TimeoutError: read timed out after 10000ms
+- **fail: stall the node holding notes → S-shared** (S-shared, 18 settled
+  keystrokes in the window): 7× blank: the one read failed; 11× complete: every
+  place answered; e2e p50 7,761 ms, max 10,026 ms. {"A2 notes":{},"S-shared
+  all":{},"S-app notes":{},"S-engine fts5":{},"S-shard2 shard1":{},"S-shard4
+  shard3":{}}
+  - blank: the one read failed; 0 results shown; first error: the read:
+    TimeoutError: read timed out after 10000ms
+  - blank: the one read failed; 0 results shown; first error: the read:
+    TimeoutError: read timed out after 10000ms
+- **fail: pause the Neo4j container → S-engine** (S-engine, 21 settled
+  keystrokes in the window): 6× complete: every place answered; 15× partial:
+  some answered, the rest refused or failed; e2e p50 2,006 ms, max 2,043 ms.
+  {"pendingPeak":101,"drainAfterUnpauseMs":425}
+  - partial: 18 of 24 answered, the rest refused or failed; 30 results shown;
+    first error: events @ o02/u03: refused (deadline): neo4jSearch: Neo4j did
+    not answer within the deadline of 2000 ms
+  - partial: 6 of 8 answered, the rest refused or failed; 2 results shown; first
+    error: events @ o01/u02: refused (deadline): neo4jSearch: Neo4j did not
+    answer within the deadline of 2000 ms
+
+Fifth app:
+
+```json
+{
+  "bookmarks": {
+    "records": 14200,
+    "A2 deploy to findable ms": 526,
+    "S-shard4 fill ms": 9,
+    "S-engine fill ms": 1,
+    "S-shard2 fill ms": 10,
+    "S-shared fill ms": 2,
+    "S-app fill ms": 2,
+    "S-shard4 records written ms": 20814,
+    "S-shard4 deploy to findable ms": 20849,
+    "S-app records written ms": 22469,
+    "S-app deploy to findable ms": 22479,
+    "S-shard2 records written ms": 22982,
+    "S-shard2 deploy to findable ms": 23005,
+    "S-engine records written ms": 23735,
+    "S-engine deploy to findable ms": 23739,
+    "S-shared records written ms": 24665,
+    "S-shared deploy to findable ms": 24668
+  }
+}
+```
+
+Correctness: 16 people, 224 queries, every (app × place) they reach, all
+matches, against the driver's truth read through each declaration and `matches`:
+
+|          | targets | equal | rows missing | rows extra | reads failed |
+| -------- | ------- | ----- | ------------ | ---------- | ------------ |
+| A2       | 6,790   | 6,790 | 0            | 0          | 0            |
+| S-shared | 6,790   | 6,790 | 0            | 0          | 0            |
+| S-app    | 6,790   | 6,790 | 0            | 0          | 0            |
+| S-engine | 6,790   | 6,790 | 0            | 0          | 0            |
+| S-shard2 | 6,790   | 6,790 | 0            | 0          | 0            |
+| S-shard4 | 6,790   | 6,790 | 0            | 0          | 0            |
 
 ### Round 2: engines at 1×, b3nd-move 0.21 (`results/round2/engines-s1-released.json`)
 
