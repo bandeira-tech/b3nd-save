@@ -7,6 +7,7 @@
 
 import { assert, assertEquals, assertThrows } from "@std/assert";
 import {
+  declarationHash,
   type Decoder,
   type IndexDeclaration,
   interpret,
@@ -253,5 +254,27 @@ Deno.test("parseIndexKey: name@version, or a SearchError", () => {
     const bad of ["app-a.notes", "app-a.notes@", "@1", "a@0", "a@01", "A@1"]
   ) {
     assertThrows(() => parseIndexKey(bad), SearchError, "name@version");
+  }
+});
+
+Deno.test("declarationHash: the content, not the record's spelling", async () => {
+  const hash = await declarationHash(notes);
+  assert(/^sha256:[0-9a-f]{64}$/.test(hash), hash);
+  // Keys in another order, and the record as bytes with other spacing.
+  const reordered = Object.fromEntries(Object.entries(notes).reverse());
+  assertEquals(await declarationHash(reordered), hash);
+  assertEquals(
+    await declarationHash(encoder.encode(JSON.stringify(notes, null, 2))),
+    hash,
+  );
+  // Anything it says differently is another hash, an empty except too.
+  for (
+    const other of [
+      { ...notes, text: [...notes.text].reverse() },
+      { ...notes, except: [] },
+      { ...notes, version: notes.version + 1 },
+    ]
+  ) {
+    assert(await declarationHash(other) !== hash, JSON.stringify(other));
   }
 });

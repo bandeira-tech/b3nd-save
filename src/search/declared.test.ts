@@ -16,11 +16,22 @@ import { MemoryStore } from "../memory/mod.ts";
 import { SqliteStore } from "../sqlite/store.ts";
 import type { SqliteExecutor } from "../sqlite/mod.ts";
 import {
+  declarationHash,
   type IndexDeclaration,
   type Interpreted,
   parseDeclaration,
 } from "./declaration.ts";
-import { declaredSearch, type Unnamed } from "./declared.ts";
+import type { FollowBackfillResult } from "./follow.ts";
+import {
+  type DeclarationLedger,
+  type DeclaredSearch,
+  declaredSearch,
+  type DeclaredSearchOptions,
+  type FillRun,
+  type IndexStatus,
+  type Unnamed,
+  withIndex,
+} from "./declared.ts";
 import {
   backfillFts,
   ftsSearch,
@@ -28,10 +39,14 @@ import {
   provisionFtsSearch,
 } from "./fts5.ts";
 import {
+  backfillElasticsearchSearch,
   elasticsearchSearch,
+  type ElasticsearchSearchExecutor,
+  type ElasticsearchSearchOptions,
   provisionElasticsearchSearch,
 } from "./elasticsearch.ts";
-import { isSearch } from "./locator.ts";
+import { isSearch, type SearchOrder } from "./locator.ts";
+import { searchConformance } from "./conformance.ts";
 import { searchable } from "./scan.ts";
 import { fetchExecutor } from "../../tests/helpers/elasticsearch-search-executor.ts";
 import { jsonText, SearchError } from "./text.ts";
@@ -109,46 +124,167 @@ function ftsOptions(
   };
 }
 
+/**
+ * A ledger kept in memory. A node that outlives its process keeps one in
+ * the data layer (see the test "a ledger kept as records").
+ */
+function memoryLedger(): DeclarationLedger & { hashes: Map<string, string> } {
+  const hashes = new Map<string, string>();
+  return {
+    hashes,
+    recorded: (key) => Promise.resolve(hashes.get(key) ?? null),
+    record(key, hash) {
+      if (hashes.has(key)) throw new Error(`${key} is recorded already`);
+      hashes.set(key, hash);
+      return Promise.resolve();
+    },
+  };
+}
+
+/** Run fill steps until the index is served; the number of steps. */
+async function fillAll(
+  node: DeclaredSearch,
+  key: string,
+  run: FillRun,
+): Promise<number> {
+  let steps = 0;
+  let state: IndexStatus;
+  do {
+    state = await node.fill(key, run);
+    steps++;
+    if (steps > 10_000) throw new Error("the fill does not finish");
+  } while (state.state === "filling");
+  return steps;
+}
+
+interface Made {
+  node: DeclaredSearch;
+  /** The store the records are kept in. */
+  records: ProtocolInterfaceNode;
+  /** A fill step for a declaration: the strategy's backfill, bound. */
+  run(d: Interpreted, budget: number): FillRun;
+  close(): void | Promise<void>;
+}
+
 /** Each way of answering, set up with the declarations it serves. */
 const WAYS: {
   name: string;
   make(
     declarations: IndexDeclaration[],
     unnamed: Unnamed,
-  ): Promise<{ node: ProtocolInterfaceNode; close(): void }>;
+    ledger?: DeclarationLedger,
+  ): Promise<Made>;
 }[] = [
   {
     name: "scan",
-    async make(declarations, unnamed) {
-      const node = declaredSearch(await memoryNode(), {
+    async make(declarations, unnamed, ledger = memoryLedger()) {
+      const records = await memoryNode();
+      const node = await declaredSearch(records, {
         declarations,
         decoders: {},
+        ledger,
         unnamed,
         layer: scanLayer,
       });
-      return { node, close: () => {} };
+      // A scan keeps no index: there is nothing to fill.
+      const run = () => () => Promise.resolve({ mark: null, records: 0 });
+      return { node, records, run, close: () => {} };
     },
   },
   {
     name: "fts5",
-    async make(declarations, unnamed) {
+    async make(declarations, unnamed, ledger = memoryLedger()) {
       const { db, executor } = sqlite();
       const store = new SqliteStore("t", executor);
       await store.provisionEntity(store.entitySupport(BYTES_ENTITY));
       const records = new SaveClient(mapToBytes, BYTES_ENTITY, store);
-      const node = declaredSearch(records, {
+      const node = await declaredSearch(records, {
         declarations,
         decoders: {},
+        ledger,
         unnamed,
         layer: (below, d) => {
           provisionFtsSearch(executor, tableFor(d.key), { prefixes: [] });
           return ftsSearch(below, ftsOptions(executor, d));
         },
       });
-      return { node, close: () => db.close() };
+      const run = (d: Interpreted, budget: number): FillRun => (from) =>
+        backfillFts(records, ftsOptions(executor, d), { from, budget });
+      return { node, records, run, close: () => db.close() };
     },
   },
 ];
+
+// Elasticsearch joins the ways when a cluster is named. Every index a test
+// makes is named under B3ND_ES_INDEX_PREFIX (a cluster may be shared) and
+// deleted after it.
+const ES_URL = Deno.env.get("B3ND_ES_URL");
+const ES_PREFIX = Deno.env.get("B3ND_ES_INDEX_PREFIX") ?? "b3nd-search-test-";
+
+/** The Elasticsearch index a declaration's search lives in. */
+const esIndexFor = (run: string, key: string) =>
+  `${ES_PREFIX}declare-${run}-${tableFor(key).replaceAll("_", "-")}`;
+
+function esOptions(
+  executor: ElasticsearchSearchExecutor,
+  run: string,
+  records: ProtocolInterfaceNode,
+  d: Interpreted,
+): ElasticsearchSearchOptions {
+  return {
+    executor,
+    index: esIndexFor(run, d.key),
+    textOf: d.textOf,
+    timeOf: d.timeOf ?? undefined,
+    store: records,
+    refresh: "wait_for",
+  };
+}
+
+if (ES_URL) {
+  WAYS.push({
+    name: "elasticsearch, live",
+    async make(declarations, unnamed, ledger = memoryLedger()) {
+      const executor = fetchExecutor(ES_URL);
+      const run = crypto.randomUUID().slice(0, 8);
+      // The operator provisions an index before it declares; these tests
+      // declare these keys.
+      const keys = ["app-a.notes@1", "app-a.notes@2", "app-b.notes@1"];
+      for (const key of keys) {
+        await provisionElasticsearchSearch(executor, esIndexFor(run, key));
+      }
+      const close = async () => {
+        for (const key of keys) {
+          await executor.deleteIndex(esIndexFor(run, key));
+        }
+      };
+      try {
+        const records = await memoryNode();
+        const node = await declaredSearch(records, {
+          declarations,
+          decoders: {},
+          ledger,
+          unnamed,
+          layer: (below, d) =>
+            inFront(
+              below,
+              elasticsearchSearch(esOptions(executor, run, records, d)),
+            ),
+        });
+        const fill = (d: Interpreted, budget: number): FillRun => (from) =>
+          backfillElasticsearchSearch(
+            records,
+            esOptions(executor, run, records, d),
+            { prefix: "mutable://app/accounts/", from, budget },
+          );
+        return { node, records, run: fill, close };
+      } catch (e) {
+        await close();
+        throw e;
+      }
+    },
+  });
+}
 
 async function uris(
   node: ProtocolInterfaceNode,
@@ -266,9 +402,10 @@ for (const way of WAYS) {
 }
 
 Deno.test("declaredSearch: a declared time answers x-order=recent, a page at a time", async () => {
-  const node = declaredSearch(await memoryNode(), {
+  const node = await declaredSearch(await memoryNode(), {
     declarations: [appA],
     decoders: {},
+    ledger: memoryLedger(),
     unnamed: "refuse",
     layer: (below, d) =>
       searchable(below, {
@@ -301,9 +438,10 @@ Deno.test("declaredSearch: a declared time answers x-order=recent, a page at a t
 Deno.test("declaredSearch: unnamed pass sends a bare search to the node behind", async () => {
   // Behind it, an older node that searches under its own text.
   const older = searchable(await memoryNode(), { textOf: jsonText });
-  const node = declaredSearch(older, {
+  const node = await declaredSearch(older, {
     declarations: [appB],
     decoders: {},
+    ledger: memoryLedger(),
     unnamed: "pass",
     layer: scanLayer,
   });
@@ -351,107 +489,374 @@ Deno.test("a search node that serves no declarations refuses one that names an i
 
 Deno.test("declaredSearch: a key declared twice, or an unserved unnamed, is refused at mount", async () => {
   const records = await memoryNode();
-  const base = { decoders: {}, layer: scanLayer };
-  let error: unknown;
-  try {
-    declaredSearch(records, {
-      ...base,
-      declarations: [appA, { ...appA }],
-      unnamed: "refuse",
-    });
-  } catch (e) {
-    error = e;
-  }
-  assert(String(error).includes("declared twice"));
-  error = undefined;
-  try {
-    declaredSearch(records, {
-      ...base,
-      declarations: [appA],
-      unnamed: { as: "app-b.notes@1" },
-    });
-  } catch (e) {
-    error = e;
-  }
-  assert(String(error).includes("not served"));
+  const base = { decoders: {}, layer: scanLayer, ledger: memoryLedger() };
+  await assertRejects(
+    () =>
+      declaredSearch(records, {
+        ...base,
+        declarations: [appA, { ...appA }],
+        unnamed: "refuse",
+      }),
+    Error,
+    "declared twice",
+  );
+  await assertRejects(
+    () =>
+      declaredSearch(records, {
+        ...base,
+        declarations: [appA],
+        unnamed: { as: "app-b.notes@1" },
+      }),
+    Error,
+    "not served",
+  );
+  // No ledger: no way to tell a rewritten version from a new one.
+  await assertRejects(
+    () =>
+      declaredSearch(records, {
+        decoders: {},
+        layer: scanLayer,
+        declarations: [appA],
+        unnamed: "refuse",
+      } as unknown as DeclaredSearchOptions),
+    Error,
+    "ledger is required",
+  );
 });
 
-Deno.test("declaredSearch (fts5): a new version is filled beside the old and served with it", async () => {
-  const { db, executor } = sqlite();
-  try {
-    const store = new SqliteStore("t", executor);
-    await store.provisionEntity(store.entitySupport(BYTES_ENTITY));
-    const records = new SaveClient(mapToBytes, BYTES_ENTITY, store);
-    const layer = (below: ProtocolInterfaceNode, d: Interpreted) => {
-      provisionFtsSearch(executor, tableFor(d.key), { prefixes: [] });
-      return ftsSearch(below, ftsOptions(executor, d));
-    };
+/** app-a's next version, which reads tags too. */
+const appA2: IndexDeclaration = {
+  ...appA,
+  version: 2,
+  text: ["/title", "/body", "/tags"],
+};
 
-    // Version 1 is served while the notes are written.
-    const v1 = declaredSearch(records, {
-      declarations: [appA],
-      decoders: {},
-      unnamed: "refuse",
-      layer,
-    });
-    await v1.receive([
-      ...notes,
-      [`${NOTES}4`, json({ title: "Trip", body: "", tags: ["travel"] })],
-    ]);
+for (const way of WAYS) {
+  Deno.test(`declaredSearch (${way.name}): a new version is declared while running, filled, served, and the old one retired`, async () => {
+    const made = await way.make([appA], "refuse");
+    const { node } = made;
+    try {
+      // Version 1 is served while the notes are written.
+      await node.receive([
+        ...notes,
+        [`${NOTES}4`, json({ title: "Trip", body: "", tags: ["travel"] })],
+      ]);
+      const ask = (index: string) =>
+        uris(node, `${NOTES}{id}?search=travel&x-search.index=${index}`);
 
-    // app-a declares version 2, which reads tags too. The operator mounts
-    // both, and fills version 2's index from what the store holds.
-    const appA2: IndexDeclaration = {
-      ...appA,
-      version: 2,
-      text: ["/title", "/body", "/tags"],
-    };
-    let below: Interpreted | null = null;
-    const both = declaredSearch(records, {
-      declarations: [appA, appA2],
-      decoders: {},
-      unnamed: "refuse",
-      layer: (inner, d) => {
-        if (d.key === "app-a.notes@2") below = d;
-        return layer(inner, d);
-      },
-    });
-    let mark: string | null = null;
-    do {
-      ({ mark } = await backfillFts(records, ftsOptions(executor, below!), {
-        from: mark ?? undefined,
-        budget: 2,
-      }));
-    } while (mark !== null);
+      // app-a declares version 2. It gets an index of its own, filling.
+      const d2 = await node.declare(appA2);
+      assertEquals(d2.key, "app-a.notes@2");
+      const filling = await assertRejects(
+        () => ask("app-a.notes@2"),
+        SearchError,
+        "is filling",
+      );
+      assert(filling.message.includes("never part-filled"), filling.message);
+      assert(filling.message.includes("it serves app-a.notes@1"));
+      // Version 1 answers as before meanwhile.
+      assertEquals(await ask("app-a.notes@1"), []);
 
-    const ask = (index: string) =>
-      uris(both, `${NOTES}{id}?search=travel&x-search.index=${index}`);
-    assertEquals(await ask("app-a.notes@1"), []);
-    assertEquals(await ask("app-a.notes@2"), [`${NOTES}4`]);
+      // A write during the fill reaches the new index too.
+      await node.receive([
+        [`${NOTES}5`, json({ title: "Travel plans", body: "", tags: [] })],
+      ]);
+      const steps = await fillAll(node, d2.key, made.run(d2, 2));
+      assert(steps >= 1);
+      assertEquals(await ask("app-a.notes@2"), [`${NOTES}4`, `${NOTES}5`]);
+      assertEquals(await ask("app-a.notes@1"), [`${NOTES}5`]);
 
-    // New writes reach both.
-    await both.receive([
-      [`${NOTES}5`, json({ title: "Travel plans", body: "", tags: [] })],
-    ]);
-    assertEquals(await ask("app-a.notes@1"), [`${NOTES}5`]);
-    assertEquals(await ask("app-a.notes@2"), [`${NOTES}4`, `${NOTES}5`]);
+      // Version 1 retired: a reader still asking for it is refused, told
+      // it is retired, and never answered under version 2.
+      await node.retire("app-a.notes@1");
+      const gone = await assertRejects(
+        () => ask("app-a.notes@1"),
+        SearchError,
+        "which is retired; it serves app-a.notes@2",
+      );
+      assertEquals((gone as SearchError).code, "INVALID_URI");
+      // Writes still reach version 2, through the layer that stood on 1.
+      await node.receive([
+        [`${NOTES}6`, json({ title: "x", body: "", tags: ["travel"] })],
+      ]);
+      assertEquals(await ask("app-a.notes@2"), [
+        `${NOTES}4`,
+        `${NOTES}5`,
+        `${NOTES}6`,
+      ]);
+      // Plain reads are untouched.
+      const [[, row]] = await node.read([`${NOTES}6`]);
+      assert(row instanceof Uint8Array);
+      assertEquals(
+        node.indexes().map(({ key, state }) => [key, state]),
+        [["app-a.notes@2", "serving"], ["app-a.notes@1", "retired"]],
+      );
+      await assertRejects(() => node.retire("app-a.notes@1"), Error, "retired");
+      await assertRejects(
+        () => node.fill("app-a.notes@1", made.run(d2, 2)),
+        Error,
+        "not filling here (retired)",
+      );
+    } finally {
+      await made.close();
+    }
+  });
 
-    // Version 1 retired: a reader still asking for it is refused.
-    const after = declaredSearch(records, {
-      declarations: [appA2],
-      decoders: {},
-      unnamed: "refuse",
-      layer,
-    });
+  Deno.test(`declaredSearch (${way.name}): a version is never rewritten`, async () => {
+    const ledger = memoryLedger();
+    const made = await way.make([], "refuse", ledger);
+    const { node } = made;
+    try {
+      await node.receive(notes);
+      const d = await node.declare(appA);
+      // Twice while it is declared: refused, whatever it says.
+      await assertRejects(
+        () => node.declare(appA),
+        Error,
+        "already declared here (filling)",
+      );
+      // Retired before it was ever served: nothing was recorded, so the
+      // key is free to say something else.
+      await node.retire(d.key);
+      assertEquals(ledger.hashes.size, 0);
+      const titles = { ...appA, text: ["/title"] };
+      const t = await node.declare(titles);
+      await fillAll(node, t.key, made.run(t, 3));
+      assertEquals(
+        ledger.hashes.get("app-a.notes@1"),
+        await declarationHash(titles),
+      );
+      assertEquals(
+        await uris(
+          node,
+          `${NOTES}{id}?search=forms&x-search.index=app-a.notes@1`,
+        ),
+        [],
+      );
+      // Served once: from now on app-a.notes@1 says exactly that.
+      await node.retire(t.key);
+      const rewritten = await assertRejects(
+        () => node.declare(appA),
+        Error,
+        "A version is never rewritten: declare app-a.notes@2",
+      );
+      assert(rewritten.message.includes(await declarationHash(titles)));
+      // The same content, keys in another order, comes back and fills.
+      const again = await node.declare({
+        time: titles.time,
+        text: titles.text,
+        covers: titles.covers,
+        version: 1,
+        name: "app-a.notes",
+      });
+      await fillAll(node, again.key, made.run(again, 3));
+      assertEquals(
+        await uris(
+          node,
+          `${NOTES}{id}?search=dentist&x-search.index=app-a.notes@1`,
+        ),
+        [`${NOTES}1`],
+      );
+    } finally {
+      await made.close();
+    }
+    // Another node over the same ledger refuses the rewrite at mount too.
     await assertRejects(
-      () =>
-        uris(after, `${NOTES}{id}?search=travel&x-search.index=app-a.notes@1`),
-      SearchError,
-      "it serves app-a.notes@2",
+      () => way.make([appA], "refuse", ledger),
+      Error,
+      "never rewritten",
     );
-  } finally {
-    db.close();
-  }
+  });
+
+  Deno.test(`declaredSearch (${way.name}): the filling state is visible to a reader`, async () => {
+    const made = await way.make([appB], { as: "app-b.notes@1" }, undefined);
+    const { node } = made;
+    try {
+      await node.receive(notes);
+      const d = await node.declare(appA);
+      let status = (await node.status()).details as Record<string, unknown>;
+      assertEquals(status.indexes, ["app-b.notes@1"]);
+      assertEquals(status.filling, {
+        "app-a.notes@1": { mark: null, records: 0 },
+      });
+      if (way.name !== "scan") {
+        // One step of two records: the fill stands at the second note.
+        const step = await node.fill(d.key, made.run(d, 2));
+        assertEquals(step.state, "filling");
+        assertEquals(step.mark, `${NOTES}2`);
+        status = (await node.status()).details as Record<string, unknown>;
+        assertEquals(status.filling, {
+          "app-a.notes@1": { mark: `${NOTES}2`, records: 2 },
+        });
+        await assertRejects(
+          () =>
+            uris(node, `${NOTES}{id}?search=dent&x-search.index=app-a.notes@1`),
+          SearchError,
+          `filling (2 records listed, at ${NOTES}2)`,
+        );
+      }
+      await fillAll(node, d.key, made.run(d, 2));
+      status = (await node.status()).details as Record<string, unknown>;
+      assertEquals(status.indexes, ["app-b.notes@1", "app-a.notes@1"]);
+      assertEquals(status.filling, {});
+      // A fill run that answers something else is refused, and changes
+      // nothing.
+      const d2 = await node.declare(appA2);
+      await assertRejects(
+        () =>
+          node.fill(
+            d2.key,
+            () =>
+              Promise.resolve({ mark: 3 } as unknown as FollowBackfillResult),
+          ),
+        Error,
+        "not { mark, records }",
+      );
+      assertEquals(
+        node.indexes().find((i) => i.key === d2.key)?.state,
+        "filling",
+      );
+      // The unnamed default retired: a bare search is refused, not sent
+      // to another index.
+      await node.retire("app-b.notes@1");
+      await assertRejects(
+        () => uris(node, `${NOTES}{id}?search=dent`),
+        SearchError,
+        "which is retired; it serves app-a.notes@1",
+      );
+      status = (await node.status()).details as Record<string, unknown>;
+      assertEquals(status.retired, ["app-b.notes@1"]);
+    } finally {
+      await made.close();
+    }
+  });
+}
+
+Deno.test("declaredSearch: a fill step holds back the writes it covers, and only those", async () => {
+  const records = await memoryNode();
+  const node = await declaredSearch(records, {
+    declarations: [],
+    decoders: {},
+    ledger: memoryLedger(),
+    unnamed: "refuse",
+    layer: scanLayer,
+  });
+  const d = await node.declare(appA);
+  let open!: () => void;
+  const gate = new Promise<void>((resolve) => open = resolve);
+  const order: string[] = [];
+  const step = node.fill(d.key, async () => {
+    order.push("fill begins");
+    await gate;
+    order.push("fill ends");
+    return { mark: null, records: 0 };
+  });
+  // Let the step begin.
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const covered = node.receive([[`${NOTES}7`, json({ title: "Covered" })]])
+    .then(() => order.push("covered write"));
+  const other = node.receive([[
+    "mutable://app/accounts/ana/files/7",
+    json({ title: "Not covered" }),
+  ]]).then(() => order.push("other write"));
+  await other;
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  open();
+  await Promise.all([step, covered]);
+  assertEquals(order, [
+    "fill begins",
+    "other write",
+    "fill ends",
+    "covered write",
+  ]);
+  // A second step while one goes is refused.
+  const d2 = await node.declare(appA2);
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => release = resolve);
+  const first = node.fill(d2.key, async () => {
+    await held;
+    return { mark: `${NOTES}1`, records: 1 };
+  });
+  await assertRejects(
+    () => node.fill(d2.key, () => Promise.resolve({ mark: null, records: 0 })),
+    Error,
+    "already going",
+  );
+  // Retired while its step runs: retire waits for the step, and the step
+  // does not serve it.
+  const retiring = node.retire(d2.key);
+  release();
+  await assertRejects(() => first, Error, "was retired while its fill ran");
+  await retiring;
+  assertEquals(node.indexes().map((i) => [i.key, i.state]), [
+    ["app-a.notes@1", "serving"],
+    ["app-a.notes@2", "retired"],
+  ]);
+});
+
+Deno.test("declaredSearch: a ledger kept as records, across a restart", async () => {
+  const records = await memoryNode();
+  // The operator keeps one record per key under a prefix of its own.
+  const at = (key: string) => `mutable://node/search/served/${key}`;
+  const ledger: DeclarationLedger = {
+    async recorded(key) {
+      const [[, payload]] = await records.read([at(key)]);
+      return payload instanceof Uint8Array
+        ? new TextDecoder().decode(payload)
+        : null;
+    },
+    async record(key, hash) {
+      const [result] = await records.receive([
+        [at(key), new TextEncoder().encode(hash)],
+      ]);
+      if (!result.accepted) throw new Error(result.error);
+    },
+  };
+  const first = await declaredSearch(records, {
+    declarations: [],
+    decoders: {},
+    ledger,
+    unnamed: "refuse",
+    layer: scanLayer,
+  });
+  // The declaration is data: the app wrote it, the operator reads it back.
+  const declaredAt = "mutable://app/apps/app-a/indexes/notes/1";
+  await records.receive([[declaredAt, json(appA)]]);
+  const [[, stored]] = await records.read([declaredAt]);
+  const d = await first.declare(parseDeclaration(stored));
+  await fillAll(
+    first,
+    d.key,
+    () => Promise.resolve({ mark: null, records: 0 }),
+  );
+
+  // The node restarts. The rewritten version is refused on the way up.
+  const rewritten = { ...appA, text: ["/title"] };
+  await assertRejects(
+    () =>
+      declaredSearch(records, {
+        declarations: [rewritten],
+        decoders: {},
+        ledger,
+        unnamed: "refuse",
+        layer: scanLayer,
+      }),
+    Error,
+    "never rewritten",
+  );
+  const second = await declaredSearch(records, {
+    declarations: [],
+    decoders: {},
+    ledger,
+    unnamed: "refuse",
+    layer: scanLayer,
+  });
+  await assertRejects(
+    () => second.declare(rewritten),
+    Error,
+    "never rewritten",
+  );
+  await second.declare(appA);
 });
 
 Deno.test("declaredSearch: a sealed note is found through the companion its app writes", async () => {
@@ -468,9 +873,10 @@ Deno.test("declaredSearch: a sealed note is found through the companion its app 
   const at = "mutable://app/apps/app-a/indexes/sealed-notes/1";
   await records.receive([[at, json(sealed)]]);
   const [[, stored]] = await records.read([at]);
-  const node = declaredSearch(records, {
+  const node = await declaredSearch(records, {
     declarations: [parseDeclaration(stored)],
     decoders: {},
+    ledger: memoryLedger(),
     unnamed: "refuse",
     layer: scanLayer,
   });
@@ -492,9 +898,154 @@ Deno.test("declaredSearch: a sealed note is found through the companion its app 
   );
 });
 
-// ── Elasticsearch, live: skipped unless B3ND_ES_URL is set ──────────
+// ── Declared while writes go on, then held to the conformance check ──
 
-const ES_URL = Deno.env.get("B3ND_ES_URL");
+/**
+ * A declaration that reads the conformance corpus exactly as the check's
+ * own `TextOf` and `TimeOf` do: every record under `mutable://app/orgs/`
+ * (the check's "outside" records among them), sealed ones left out, its
+ * time in `at` and not in its text.
+ */
+const corpus: IndexDeclaration = {
+  name: "app-a.corpus",
+  version: 1,
+  covers: ["mutable://app/orgs/{+rest}"],
+  except: ["mutable://app/orgs/{+rest}-sealed"],
+  text: ["/title", "/body", "/tags", "/n"],
+  time: ["/at"],
+};
+const CORPUS_KEY = "app-a.corpus@1";
+const CORPUS_ROOT = "mutable://app/orgs/";
+
+/** What the wire carries: a payload as JSON bytes, or null to delete. */
+const asBytes = (outputs: Output[]): Output[] =>
+  outputs.map(([uri, payload]) => [
+    uri,
+    payload === null ? null : json(payload),
+  ]);
+
+interface Rig {
+  node: DeclaredSearch;
+  run(d: Interpreted, budget: number): FillRun;
+  close(): Promise<void> | void;
+}
+
+/**
+ * Run the conformance check against a node that is already serving, and
+ * that takes `corpus` halfway through the check's first write. Writes go on
+ * in chunks while the fill runs a budget at a time; a search naming the
+ * index is asked after every step and must be refused while it fills. The
+ * check's reads wait for the fill, then name the index.
+ */
+async function conformsAfterLiveFill(
+  rig: () => Promise<Rig>,
+  options: {
+    seed: number;
+    orders: SearchOrder[];
+    chunk: number;
+    budget: number;
+  },
+): Promise<{ refused: number; writesWhileFilling: number; steps: number }> {
+  let made: Rig | undefined;
+  const seen = { refused: 0, writesWhileFilling: 0, steps: 0 };
+  try {
+    await searchConformance(async () => {
+      made = await rig();
+      const { node } = made;
+      let fill: Promise<void> | null = null;
+      let filling = false;
+      const refusedNow = async () => {
+        try {
+          await node.read([
+            `${CORPUS_ROOT}acme/{account}/notes/{id}?search=ana&x-search.index=${CORPUS_KEY}`,
+          ]);
+          return false;
+        } catch (e) {
+          if (e instanceof SearchError && e.message.includes("is filling")) {
+            return true;
+          }
+          throw e;
+        }
+      };
+      return {
+        async write(outputs) {
+          const bytes = asBytes(outputs);
+          for (let i = 0; i < bytes.length; i += options.chunk) {
+            if (fill === null && i >= bytes.length / 2) {
+              const d = await node.declare(corpus);
+              filling = true;
+              if (await refusedNow()) seen.refused++;
+              fill = (async () => {
+                let state: IndexStatus;
+                do {
+                  state = await node.fill(
+                    CORPUS_KEY,
+                    made!.run(d, options.budget),
+                  );
+                  seen.steps++;
+                  if (state.state === "filling" && await refusedNow()) {
+                    seen.refused++;
+                  }
+                } while (state.state === "filling");
+                filling = false;
+              })();
+            }
+            await node.receive(bytes.slice(i, i + options.chunk));
+            if (filling) seen.writesWhileFilling++;
+          }
+        },
+        async read(locators) {
+          await fill;
+          return await node.read(
+            locators.map((l) => isSearch(l) ? withIndex(l, CORPUS_KEY) : l),
+          );
+        },
+      };
+    }, { seed: options.seed, globs: true, orders: options.orders });
+  } finally {
+    await made?.close();
+  }
+  assert(seen.refused > 0, "a search was refused while the index filled");
+  assert(seen.writesWhileFilling > 0, "writes landed while the index filled");
+  assert(seen.steps > 1, "the fill took more than one step");
+  return seen;
+}
+
+Deno.test("declaredSearch (fts5): declared while writes go on, refused while filling, conformant after", async () => {
+  for (const seed of [1, 2, 3, 4]) {
+    await conformsAfterLiveFill(async () => {
+      const { db, executor } = sqlite();
+      const store = new SqliteStore("t", executor);
+      await store.provisionEntity(store.entitySupport(BYTES_ENTITY));
+      const records = new SaveClient(mapToBytes, BYTES_ENTITY, store);
+      const options = (d: Interpreted): FtsSearchOptions => ({
+        executor,
+        textOf: d.textOf,
+        scope: [CORPUS_ROOT, "mutable://app/accounts/"],
+        table: tableFor(d.key),
+      });
+      // A node already serving another app's index.
+      const node = await declaredSearch(records, {
+        declarations: [appB],
+        decoders: {},
+        ledger: memoryLedger(),
+        unnamed: "refuse",
+        layer: (below, d) => {
+          provisionFtsSearch(executor, tableFor(d.key), { prefixes: [] });
+          return ftsSearch(below, options(d));
+        },
+      });
+      return {
+        node,
+        run: (d, budget) => (from) =>
+          backfillFts(records, options(d), { from, budget }),
+        close: () => db.close(),
+      };
+    }, { seed, orders: ["relevance"], chunk: 9, budget: 5 });
+  }
+});
+
+// ── Elasticsearch, live: skipped unless B3ND_ES_URL is set ──────────
 
 /**
  * A node beside the store, put in front of it as `OPERATING.md` mounts
@@ -530,49 +1081,37 @@ function inFront(
 
 Deno.test({
   name:
-    "declaredSearch (elasticsearch, live): two declarations, two indexes, two answers",
+    "declaredSearch (elasticsearch, live): declared while writes go on, refused while filling, conformant after",
   ignore: !ES_URL,
   async fn() {
-    const executor = fetchExecutor(ES_URL!);
-    const run = crypto.randomUUID().slice(0, 8);
-    const made: string[] = [];
-    try {
-      const node = declaredSearch(await memoryNode(), {
-        declarations: [appA, appB],
-        decoders: {},
-        unnamed: "refuse",
-        layer: (below, d) => {
-          const index = `declare-${run}-${
-            tableFor(d.key).replaceAll("_", "-")
-          }`;
-          made.push(index);
-          return inFront(
-            below,
-            elasticsearchSearch({
-              executor,
-              index,
-              textOf: d.textOf,
-              store: below,
-              refresh: "wait_for",
-            }),
-          );
-        },
-      });
-      for (const index of made) {
+    for (const seed of [1, 2]) {
+      const seen = await conformsAfterLiveFill(async () => {
+        const executor = fetchExecutor(ES_URL!);
+        const run = crypto.randomUUID().slice(0, 8);
+        const index = esIndexFor(run, CORPUS_KEY);
         await provisionElasticsearchSearch(executor, index);
-      }
-      await node.receive(notes);
-      const ask = (index: string) =>
-        uris(node, `${NOTES}{id}?search=dentist&x-search.index=${index}`);
-      assertEquals(await ask("app-a.notes@1"), [`${NOTES}1`, `${NOTES}2`]);
-      assertEquals(await ask("app-b.notes@1"), [`${NOTES}1`]);
-      await assertRejects(
-        () => ask("app-a.notes@2"),
-        SearchError,
-        "does not serve",
-      );
-    } finally {
-      for (const index of made) await executor.deleteIndex(index);
+        const records = await memoryNode();
+        const options = (d: Interpreted) =>
+          esOptions(executor, run, records, d);
+        const node = await declaredSearch(records, {
+          declarations: [],
+          decoders: {},
+          ledger: memoryLedger(),
+          unnamed: "refuse",
+          layer: (below, d) => inFront(below, elasticsearchSearch(options(d))),
+        });
+        return {
+          node,
+          run: (d, budget) => (from) =>
+            backfillElasticsearchSearch(records, options(d), {
+              prefix: CORPUS_ROOT,
+              from,
+              budget,
+            }),
+          close: () => executor.deleteIndex(index),
+        };
+      }, { seed, orders: ["relevance", "recent"], chunk: 40, budget: 40 });
+      console.log(`seed ${seed}: ${JSON.stringify(seen)}`);
     }
   },
 });

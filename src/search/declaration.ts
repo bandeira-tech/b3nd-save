@@ -224,6 +224,38 @@ export function parseDeclaration(value: unknown): IndexDeclaration {
   return out;
 }
 
+/** JSON with every object's keys in code-unit order, recursively. */
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  if (value !== null && typeof value === "object") {
+    const keys = Object.keys(value).sort();
+    return `{${
+      keys.map((k) =>
+        `${JSON.stringify(k)}:${
+          canonical((value as Record<string, unknown>)[k])
+        }`
+      ).join(",")
+    }}`;
+  }
+  return JSON.stringify(value);
+}
+
+/**
+ * The content hash of a declaration: `sha256:` and the hex SHA-256 of its
+ * canonical JSON (keys sorted, no space), after `parseDeclaration`. Two
+ * declarations hash alike exactly when they say the same thing in the same
+ * words: the order of keys and the spacing of the record do not count, a
+ * key present and empty (`"except": []`) does. A node records it when it
+ * first serves `name@version`, and refuses that key with any other hash
+ * from then on, so a version is never rewritten.
+ */
+export async function declarationHash(value: unknown): Promise<string> {
+  const bytes = new TextEncoder().encode(canonical(parseDeclaration(value)));
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  return "sha256:" +
+    Array.from(digest, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 function at(value: unknown, tokens: string[]): unknown {
   let here = value;
   for (const token of tokens) {
