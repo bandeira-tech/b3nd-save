@@ -12,6 +12,9 @@
  *   - `ftsSearch`: an SQLite FTS5 index beside the store (D1, Durable
  *     Objects, any SQLite with FTS5), filled on `receive` and by
  *     `backfillFts`.
+ *   - `indexing` + `postingSearch`: an index kept as plain outputs under a
+ *     root of its own, read by seeking over ordered keys. Any store that
+ *     lists in order; a client can write it under blinded words.
  */
 
 export {
@@ -47,6 +50,16 @@ export {
   ftsSearchSchema,
   provisionFtsSearch,
 } from "./fts5.ts";
+export {
+  compileLayout,
+  decodeLeaf,
+  encodeLeaf,
+  indexing,
+  type IndexingOptions,
+  indexRecord,
+  type PostingLayout,
+} from "./postings.ts";
+export { postingSearch, type PostingSearchOptions } from "./posting-search.ts";
 export {
   type ConformanceOptions,
   CORPUS_TEMPLATE,

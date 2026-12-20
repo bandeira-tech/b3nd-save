@@ -65,12 +65,18 @@ Each of these answers searches and nothing else, all held to the same check
   whole-segment holes; a search wider than one scope entry is refused.
   `backfillFts` fills an index from what the node already holds, a budget at a
   time. An index made by another layout is refused, not searched.
-- **postings** (branch `feat/search-postings`): an index kept as plain outputs
-  under a root of its own, read by seeking through posting lists over ordered
-  keys. It runs on any store that lists in order, and a client that alone can
-  read a record's text can write its postings under blinded words. Its reads are
-  the cheapest of the three; its writes are not yet small enough for a store
-  that bills them.
+- **postings** (`indexing` + `postingSearch`, `postings.ts`,
+  `posting-search.ts`): an index kept as plain outputs under a root of its own,
+  read by seeking through posting lists over ordered keys. It runs on any store
+  that lists in order, and a client that alone can read a record's text can
+  write its postings under blinded words. Its reads are the cheapest of the
+  three. Its writes depend on the layout: with whole-word lists and the leaf
+  only (`heads: []`, `words: true`) a six-word note writes about 7 outputs and
+  rare, no-match and mistyped searches still read 0 to 7 rows; with word heads
+  `[1, 2, 3]` too, short prefixes get cheap and a save writes about 22 outputs.
+  Each output is a store row, and the SQLite store keeps a second index on `uri`
+  that triples what a row costs to write (dropped for new tables on
+  `perf/sqlite-one-index`).
 
 ## Measured
 
