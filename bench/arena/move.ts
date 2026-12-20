@@ -1,8 +1,9 @@
 /**
  * Which b3nd-move the arena speaks: `released` is JSR 0.21, whose HTTP
  * binding carries a listing's rows as JSON; `nested` is the unreleased
- * branch `fix/nested-bytes-all-transports`, imported from its local
- * worktree (see deno.json), whose client asks for rows as nested frames
+ * branch `fix/nested-bytes-all-transports`, copied from its local
+ * worktree by `deno task nested` into `.cache/` (not committed), whose
+ * client asks for rows as nested frames
  * (`Accept: …; outputs-frame=2`). Chosen by `--move=` (or `ARENA_MOVE`
  * in a worker), the same for every node and client of a run.
  */
@@ -13,6 +14,10 @@ if (asked !== "released" && asked !== "nested") {
   throw new Error(`--move= is released or nested, not ${asked}`);
 }
 export const MOVE: "released" | "nested" = asked;
+
+// The copy has no deno.json on purpose: a local folder whose deno.json
+// names @bandeira-tech/b3nd-move@0.21.0 is taken by Deno for the JSR
+// package itself, and "released" would then load the branch too.
 
 const [service, client, codecs, errors] = MOVE === "nested"
   ? await Promise.all([
