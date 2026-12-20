@@ -74,7 +74,7 @@ Deno.test("jsonText - strings and numbers of a JSON payload, keys left out", () 
 
 function naive(
   textOf: Parameters<Parameters<typeof searchConformance>[0]>[0],
-  flaw?: "stale" | "unordered" | "sealed" | "noRefusal" | "undeleted",
+  flaw?: "stale" | "unordered" | "sealed" | "noRefusal" | "undeleted" | "shape",
 ) {
   const rows = new Map<string, unknown>();
   const history = new Map<string, unknown[]>();
@@ -126,12 +126,17 @@ function naive(
         const cursor = params.get("cursor");
         if (cursor !== null) uris = uris.filter((u) => u > cursor);
         const limit = params.get("limit");
-        if (limit === null) return [locator, uris];
+        const records = path.includes("{")
+          ? params.get("format") === "records"
+          : params.get("format") !== "uris" && flaw !== "shape";
+        const shape = (list: string[]) =>
+          records ? list.map((uri) => [uri, rows.get(uri)]) : list;
+        if (limit === null) return [locator, shape(uris)];
         const page = uris.slice(0, Number(limit));
         const more = uris.length > page.length;
         params.set("cursor", page[page.length - 1] ?? "");
         return [locator, [
-          ...page,
+          ...shape(page),
           [`${path}?${params}`, { next: more ? page[page.length - 1] : null }],
         ]];
       }));
@@ -156,13 +161,14 @@ for (
     "sealed",
     "noRefusal",
     "undeleted",
+    "shape",
   ] as const
 ) {
   Deno.test(`searchConformance - a subject that is ${flaw} fails`, async () => {
     let failed = "";
     try {
       for (const seed of [1, 2, 3, 4]) {
-        await searchConformance((t) => naive(t, flaw), { seed });
+        await searchConformance((t) => naive(t, flaw), { seed, globs: true });
       }
     } catch (e) {
       failed = (e as Error).message;
@@ -176,6 +182,8 @@ for (
       noRefusal: /must be refused/,
       // What was deleted is still found.
       undeleted: /extra \["/,
+      // URIs where rows were asked for.
+      shape: /where it asked for records/,
     }[flaw];
     assertEquals(failed.startsWith("search conformance"), true, failed);
     assertEquals(why.test(failed), true, failed);
