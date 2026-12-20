@@ -44,6 +44,7 @@ import {
   parseSearchLocator,
   type SearchLocator,
 } from "./locator.ts";
+import { refuseOrder } from "./rank.ts";
 import {
   type CompiledLayout,
   compileLayout,
@@ -551,7 +552,10 @@ export function postingSearch(
         if (!isSearch(locator)) return null;
         const s = parseSearchLocator(locator);
         const segs = covered(c, s);
-        return segs === null ? null : search(s, segs);
+        if (segs === null) return null;
+        // Postings are read in URI order and keep no key to rank by.
+        refuseOrder(s, [], "postingSearch");
+        return search(s, segs);
       });
       const passed = locators.filter((_, i) => answers[i] === null);
       const through = passed.length > 0 ? inner.read<T>(passed) : [];

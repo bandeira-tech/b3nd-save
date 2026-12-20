@@ -28,6 +28,25 @@ import { parseUrl } from "../url.ts";
 import { parseSearch, type Search, SEARCH_PARAM, SearchError } from "./text.ts";
 
 /**
+ * The read param that asks for a ranked order instead of URI order
+ * (`rank.ts`). A node answers only the orders it declares and refuses the
+ * others; without it the order is ascending URI, as before.
+ */
+export const ORDER_PARAM = "x-order";
+
+/**
+ * The key of the row a ranked cursor names (`cursor=<uri>&x-after=<key>`):
+ * a number, or `none` for a row with no time.
+ */
+export const AFTER_PARAM = "x-after";
+
+/** Every value `x-order` takes. Any other value is refused. */
+export const SEARCH_ORDERS = ["relevance", "recent"] as const;
+
+/** A ranked order of a search (`rank.ts`). */
+export type SearchOrder = typeof SEARCH_ORDERS[number];
+
+/**
  * The literal text every URI a locator can answer starts with: the whole
  * URI for a plain locator, the text before the first wildcard segment for
  * a glob, the text before the first hole for a template. Query strings
@@ -65,8 +84,18 @@ export interface SearchLocator {
   locator: string;
   search: Search;
   limit?: number;
-  /** Rows after this URI only. */
+  /**
+   * Rows after this URI only, in URI order; in a ranked order, rows after
+   * the place of this URI with the key `after`.
+   */
   cursor?: string;
+  /** `x-order`: null for the floor, ascending URI. */
+  order: SearchOrder | null;
+  /**
+   * With an order and a cursor: the key of the cursor's row (`x-after`),
+   * null for a row with no time.
+   */
+  after?: number | null;
   /** What each row of the answer is. */
   rows: "uris" | "records";
   /** The locator without `search`, `limit`, `cursor` and `format`. */
@@ -97,6 +126,65 @@ function successor(prefix: string): string | null {
   return null;
 }
 
+/** Read `x-order` and `x-after`, refusing what they cannot mean. */
+function parseOrder(
+  params: URLSearchParams,
+  cursor: string | undefined,
+): { order: SearchOrder | null; after?: number | null } {
+  for (const key of [ORDER_PARAM, AFTER_PARAM]) {
+    if (params.getAll(key).length > 1) {
+      throw new SearchError(`A search takes ${key}= once`);
+    }
+  }
+  const asked = params.get(ORDER_PARAM);
+  let order: SearchOrder | null = null;
+  if (asked !== null) {
+    const known = SEARCH_ORDERS.find((o) => o === asked);
+    if (known === undefined) {
+      throw new SearchError(
+        `${ORDER_PARAM} takes ${
+          SEARCH_ORDERS.join(" or ")
+        }; ${asked} is not an order a search knows`,
+      );
+    }
+    order = known;
+  }
+  const raw = params.get(AFTER_PARAM);
+  if (raw === null) {
+    if (order !== null && cursor !== undefined) {
+      throw new SearchError(
+        `A cursor in ${ORDER_PARAM}=${order} needs ${AFTER_PARAM}=, the key of the row it names`,
+      );
+    }
+    return { order };
+  }
+  if (order === null) {
+    throw new SearchError(
+      `${AFTER_PARAM}= is a place in a ranked order; it needs ${ORDER_PARAM}=`,
+    );
+  }
+  if (cursor === undefined) {
+    throw new SearchError(`${AFTER_PARAM}= goes with cursor=`);
+  }
+  if (raw === "none") {
+    if (order !== "recent") {
+      throw new SearchError(
+        `${AFTER_PARAM}=none names a row with no time, which only ${ORDER_PARAM}=recent has`,
+      );
+    }
+    return { order, after: null };
+  }
+  const key = raw.trim() === "" ? NaN : Number(raw);
+  if (!Number.isFinite(key)) {
+    throw new SearchError(
+      `${AFTER_PARAM} must be a number${
+        order === "recent" ? " or none" : ""
+      }: ${raw}`,
+    );
+  }
+  return { order, after: key === 0 ? 0 : key };
+}
+
 /** Read a search locator. Throws `SearchError` for one that cannot be. */
 export function parseSearchLocator(locator: string): SearchLocator {
   const mark = locator.indexOf("?");
@@ -125,12 +213,22 @@ export function parseSearchLocator(locator: string): SearchLocator {
   for (const key of ["page", "sortBy", "sortOrder", "fields"]) {
     if (params.has(key)) {
       throw new SearchError(
-        `A search answers in URI order, a page at a time by cursor; it takes no ${key}=`,
+        `A search answers in URI order or in an ${ORDER_PARAM}, a page at a time by cursor; it takes no ${key}=`,
       );
     }
   }
+  const { order, after } = parseOrder(params, cursor);
   const rest = new URLSearchParams(params);
-  for (const key of [SEARCH_PARAM, "limit", "cursor", "format"]) {
+  for (
+    const key of [
+      SEARCH_PARAM,
+      "limit",
+      "cursor",
+      "format",
+      ORDER_PARAM,
+      AFTER_PARAM,
+    ]
+  ) {
     rest.delete(key);
   }
   const restQuery = rest.toString();
@@ -140,7 +238,7 @@ export function parseSearchLocator(locator: string): SearchLocator {
     const fn = rest.get("fn");
     if ([...rest.keys()].some((key) => key !== "fn")) {
       throw new SearchError(
-        `A template search takes fn, search, limit, cursor and format: ${locator}`,
+        `A template search takes fn, search, limit, cursor, format, ${ORDER_PARAM} and ${AFTER_PARAM}: ${locator}`,
       );
     }
     if (fn !== null && fn !== "ls" && fn !== "find") {
@@ -158,6 +256,8 @@ export function parseSearchLocator(locator: string): SearchLocator {
       search,
       limit,
       cursor,
+      order,
+      after,
       rows: format === "records" ? "records" : "uris",
       listing,
       plan: p,
@@ -184,6 +284,8 @@ export function parseSearchLocator(locator: string): SearchLocator {
     search,
     limit,
     cursor,
+    order,
+    after,
     rows: format === "uris" ? "uris" : "records",
     listing,
     plan: null,
@@ -214,14 +316,16 @@ export function compareUris(a: string, b: string): number {
 
 /**
  * The answer to a search, given the matching rows that come after the
- * cursor, ascending, and whether more matches follow them. Without
- * `limit` the rows are the answer. With it, at most `limit` rows, then
- * the cursor slot.
+ * cursor, in the order asked, and whether more matches follow them.
+ * Without `limit` the rows are the answer. With it, at most `limit` rows,
+ * then the cursor slot. A ranked search (`x-order`) gives the key of each
+ * row in `keys`, and its cursor carries the last one as `x-after`.
  */
 export function answerPage(
   asked: SearchLocator,
   rows: (string | Output)[],
   more: boolean,
+  keys?: (number | null)[],
 ): unknown[] {
   if (asked.limit === undefined) return rows;
   const page = rows.slice(0, asked.limit);
@@ -229,8 +333,19 @@ export function answerPage(
   const last = tail === null ? null : typeof tail === "string" ? tail : tail[0];
   const mark = asked.locator.indexOf("?");
   const params = new URLSearchParams(asked.locator.slice(mark + 1));
-  if (last !== null) params.set("cursor", last);
-  else params.delete("cursor");
+  if (last !== null) {
+    params.set("cursor", last);
+    if (asked.order !== null) {
+      const key = keys?.[page.length - 1];
+      if (key === undefined) {
+        throw new Error("answerPage: a ranked page needs the key of its rows");
+      }
+      params.set(AFTER_PARAM, key === null ? "none" : String(key));
+    }
+  } else {
+    params.delete("cursor");
+    params.delete(AFTER_PARAM);
+  }
   const again = `${asked.locator.slice(0, mark)}?${params}`;
   const next = last !== null && (more || rows.length > asked.limit)
     ? last

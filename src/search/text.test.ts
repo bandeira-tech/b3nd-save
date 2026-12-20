@@ -9,7 +9,9 @@ import {
   words,
 } from "./text.ts";
 import { searchConformance } from "./conformance.ts";
+import { compareRanked, relevance } from "./rank.ts";
 import type { Output } from "@bandeira-tech/b3nd-core/types";
+import type { SearchOrder } from "./locator.ts";
 
 Deno.test("fold - case, accents and compatibility forms do not count", () => {
   assertEquals(fold("José"), "jose");
@@ -72,9 +74,27 @@ Deno.test("jsonText - strings and numbers of a JSON payload, keys left out", () 
 // The check checks itself: a subject that does the obvious thing passes,
 // and subjects that get one thing wrong fail.
 
+type Flaw =
+  | "stale"
+  | "unordered"
+  | "sealed"
+  | "noRefusal"
+  | "undeleted"
+  | "shape"
+  // Answers x-order in URI order instead of refusing it.
+  | "silentOrder"
+  // Weighs a word by how many records say it, as BM25's idf does.
+  | "idf"
+  // Pages a ranked order by URI alone, as if the key were not there.
+  | "uriCursor"
+  // Answers recent oldest first.
+  | "oldestFirst";
+
 function naive(
   textOf: Parameters<Parameters<typeof searchConformance>[0]>[0],
-  flaw?: "stale" | "unordered" | "sealed" | "noRefusal" | "undeleted" | "shape",
+  flaw?: Flaw,
+  timeOf?: Parameters<Parameters<typeof searchConformance>[0]>[1],
+  offered: SearchOrder[] = timeOf === undefined ? [] : ["relevance", "recent"],
 ) {
   const rows = new Map<string, unknown>();
   const history = new Map<string, unknown[]>();
@@ -97,6 +117,12 @@ function naive(
         const params = new URLSearchParams(query);
         const raw = params.get("search") ?? "";
         if (flaw !== "noRefusal" || raw.trim() !== "") parseSearch(raw);
+        const order = params.get("x-order") as SearchOrder | null;
+        if (order !== null && flaw !== "silentOrder") {
+          if (!offered.includes(order)) {
+            throw new SearchError(`not an order this answers: ${order}`);
+          }
+        }
         const search = raw.trim() === ""
           ? { terms: ["zzzz"] }
           : parseSearch(raw);
@@ -124,7 +150,38 @@ function naive(
         uris.sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
         if (flaw === "unordered") uris.reverse();
         const cursor = params.get("cursor");
-        if (cursor !== null) uris = uris.filter((u) => u > cursor);
+        const ranked = order !== null && flaw !== "silentOrder";
+        const df = (term: string) =>
+          [...rows].filter(([u, p]) => words(textOf(u, p) ?? "").includes(term))
+            .length;
+        const keyOf = (uri: string): number | null => {
+          const payload = rows.get(uri);
+          if (order === "recent") {
+            const t = timeOf!(uri, payload);
+            return flaw === "oldestFirst" && t !== null ? -t : t;
+          }
+          const said = words(textOf(uri, payload)!);
+          if (flaw !== "idf") return relevance(said, search);
+          return search.terms.reduce(
+            (sum, term) => sum + (said.includes(term) ? 1e6 / df(term) : 0),
+            0,
+          );
+        };
+        const keys = new Map(uris.map((u) => [u, ranked ? keyOf(u) : null]));
+        if (ranked) {
+          uris.sort((a, b) => compareRanked(keys.get(a)!, a, keys.get(b)!, b));
+        }
+        if (cursor !== null) {
+          if (ranked && flaw !== "uriCursor") {
+            const raw = params.get("x-after")!;
+            const after = raw === "none" ? null : Number(raw);
+            uris = uris.filter((u) =>
+              compareRanked(keys.get(u)!, u, after, cursor) > 0
+            );
+          } else if (ranked) {
+            uris = uris.slice(uris.indexOf(cursor) + 1);
+          } else uris = uris.filter((u) => u > cursor);
+        }
         const limit = params.get("limit");
         const records = path.includes("{")
           ? params.get("format") === "records"
@@ -135,6 +192,10 @@ function naive(
         const page = uris.slice(0, Number(limit));
         const more = uris.length > page.length;
         params.set("cursor", page[page.length - 1] ?? "");
+        if (ranked && page.length > 0) {
+          const key = keys.get(page[page.length - 1]);
+          params.set("x-after", key === null ? "none" : String(key));
+        }
         return [locator, [
           ...shape(page),
           [`${path}?${params}`, { next: more ? page[page.length - 1] : null }],
@@ -162,6 +223,7 @@ for (
     "noRefusal",
     "undeleted",
     "shape",
+    "silentOrder",
   ] as const
 ) {
   Deno.test(`searchConformance - a subject that is ${flaw} fails`, async () => {
@@ -184,7 +246,65 @@ for (
       undeleted: /extra \["/,
       // URIs where rows were asked for.
       shape: /where it asked for records/,
+      silentOrder: /x-order=\w+ was answered; it must be refused/,
     }[flaw];
+    assertEquals(failed.startsWith("search conformance"), true, failed);
+    assertEquals(why.test(failed), true, failed);
+  });
+}
+
+Deno.test("searchConformance - the obvious ranked subject passes", async () => {
+  for (const seed of [1, 2, 3, 4, 5, 6]) {
+    const { found } = await searchConformance(
+      (t, time) => naive(t, undefined, time),
+      { seed, globs: true, orders: ["relevance", "recent"] },
+    );
+    if (found === 0) throw new Error("the corpus found nothing at all");
+    // One order declared: the other must be refused, and is.
+    await searchConformance(
+      (t, time) => naive(t, undefined, time, ["relevance"]),
+      { seed, orders: ["relevance"] },
+    );
+  }
+});
+
+Deno.test("searchConformance - an order answered and not declared fails", async () => {
+  let failed = "";
+  try {
+    await searchConformance((t, time) => naive(t, undefined, time), {
+      orders: ["relevance"],
+    });
+  } catch (e) {
+    failed = (e as Error).message;
+  }
+  assertEquals(/x-order=recent was answered/.test(failed), true, failed);
+});
+
+for (
+  const [flaw, why] of [
+    // Keys that move when other records are written skip or repeat rows
+    // nobody touched.
+    ["idf", /missing \["|twice \["/],
+    // A cursor without its key loses rows a rewrite moved, and the rows
+    // a page in the middle would have held.
+    ["uriCursor", /missing \["|twice \["|does not stop/],
+    ["oldestFirst", /out of order/],
+  ] as const
+) {
+  Deno.test(`searchConformance - a ranked subject that is ${flaw} fails`, async () => {
+    let failed = "";
+    try {
+      for (let seed = 1; seed <= 12; seed++) {
+        await searchConformance((t, time) => naive(t, flaw, time), {
+          seed,
+          globs: true,
+          searches: 200,
+          orders: ["relevance", "recent"],
+        });
+      }
+    } catch (e) {
+      failed = (e as Error).message;
+    }
     assertEquals(failed.startsWith("search conformance"), true, failed);
     assertEquals(why.test(failed), true, failed);
   });
