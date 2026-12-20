@@ -1,0 +1,601 @@
+/// <reference lib="deno.ns" />
+/**
+ * `elasticsearchSearch`, held to `searchConformance`.
+ *
+ * The unit tests run against an in-memory executor that answers the few
+ * queries the node asks (term, prefix, range, bool; sorted on `uri`,
+ * paged by `search_after`). The integration tests run the same check
+ * against a real cluster, and are skipped unless `B3ND_ES_URL` is set:
+ *
+ *     podman run -d --name b3nd-search-es -p 9200:9200 \
+ *       -e discovery.type=single-node -e xpack.security.enabled=false \
+ *       -e ES_JAVA_OPTS="-Xms512m -Xmx512m" \
+ *       docker.elastic.co/elasticsearch/elasticsearch:8.15.0
+ *     B3ND_ES_URL=http://localhost:9200 deno test -A src/search/elasticsearch.test.ts
+ *
+ * Each integration test works in an index of its own and deletes it.
+ */
+
+import { assert, assertEquals, assertRejects } from "@std/assert";
+import type {
+  Output,
+  ProtocolInterfaceNode,
+} from "@bandeira-tech/b3nd-core/types";
+import { mapToBytes, SaveClient } from "../clients/mod.ts";
+import { BYTES_ENTITY } from "../entity.ts";
+import { MemoryStore } from "../memory/mod.ts";
+import { fetchExecutor } from "../../tests/helpers/elasticsearch-search-executor.ts";
+import { searchConformance, type SearchSubject } from "./conformance.ts";
+import {
+  backfillElasticsearchSearch,
+  type ElasticsearchBulkItem,
+  elasticsearchSearch,
+  type ElasticsearchSearchDoc,
+  type ElasticsearchSearchExecutor,
+  type ElasticsearchSearchOptions,
+  type ElasticsearchSearchResponse,
+  provisionElasticsearchSearch,
+  searchDocId,
+  searchScopes,
+} from "./elasticsearch.ts";
+import { compareUris, isSearch } from "./locator.ts";
+import { SearchError, type TextOf } from "./text.ts";
+
+const encoder = new TextEncoder();
+
+/** What the wire carries: a payload as JSON bytes, or null to delete. */
+const asBytes = (outputs: Output[]): Output[] =>
+  outputs.map(([uri, payload]) => [
+    uri,
+    payload === null ? null : encoder.encode(JSON.stringify(payload)),
+  ]);
+
+// ── an executor in memory ───────────────────────────────────────────
+
+type Query = Record<string, Record<string, unknown>>;
+
+function test(doc: ElasticsearchSearchDoc, query: Query): boolean {
+  const [[kind, clause]] = Object.entries(query);
+  const [[field, value]] = Object.entries(clause);
+  const values = (f: string): string[] => {
+    const v = (doc as unknown as Record<string, string | string[]>)[f];
+    return Array.isArray(v) ? v : [v];
+  };
+  switch (kind) {
+    case "term":
+      return values(field).includes(value as string);
+    case "prefix":
+      return values(field).some((v) => v.startsWith(value as string));
+    case "range": {
+      const r = value as { gt?: string; lte?: string };
+      return values(field).some((v) =>
+        (r.gt === undefined || compareUris(v, r.gt) > 0) &&
+        (r.lte === undefined || compareUris(v, r.lte) <= 0)
+      );
+    }
+    case "bool": {
+      const all = [
+        ...((clause.filter ?? []) as Query[]),
+        ...((clause.must ?? []) as Query[]),
+      ];
+      return all.every((q) => test(doc, q));
+    }
+  }
+  throw new Error(`the fake executor does not answer ${kind}`);
+}
+
+interface Fake extends ElasticsearchSearchExecutor {
+  docs: Map<string, ElasticsearchSearchDoc>;
+  calls: { bulk: number; msearch: number; searches: number };
+  failBulk: boolean;
+}
+
+function fakeExecutor(): Fake {
+  const docs = new Map<string, ElasticsearchSearchDoc>();
+  const fake: Fake = {
+    docs,
+    calls: { bulk: 0, msearch: 0, searches: 0 },
+    failBulk: false,
+    createIndex: () => Promise.resolve("created"),
+    bulk(_index, ops) {
+      fake.calls.bulk++;
+      if (fake.failBulk) return Promise.reject(new Error("cluster is down"));
+      return Promise.resolve(ops.map((op): ElasticsearchBulkItem => {
+        if ("index" in op) {
+          const created = !docs.has(op.index.id);
+          docs.set(op.index.id, structuredClone(op.index.doc));
+          return { status: created ? 201 : 200 };
+        }
+        return { status: docs.delete(op.delete.id) ? 200 : 404 };
+      }));
+    },
+    msearch(_index, bodies) {
+      fake.calls.msearch++;
+      fake.calls.searches += bodies.length;
+      return Promise.resolve(bodies.map((body): ElasticsearchSearchResponse => {
+        assertEquals(body.sort, [{ uri: "asc" }]);
+        const after = (body.search_after as string[] | undefined)?.[0];
+        const hits = [...docs.entries()]
+          .filter(([, doc]) =>
+            test(doc, body.query as Query) &&
+            (after === undefined || compareUris(doc.uri, after) > 0)
+          )
+          .sort(([, a], [, b]) => compareUris(a.uri, b.uri))
+          .slice(0, body.size as number)
+          .map(([id, doc]) => ({ _id: id, sort: [doc.uri] }));
+        return { hits: { hits } };
+      }));
+    },
+  };
+  return fake;
+}
+
+// ── a store, and the search node beside it ──────────────────────────
+
+async function memoryNode(): Promise<ProtocolInterfaceNode> {
+  const store = new MemoryStore();
+  await store.provisionEntity(store.entitySupport(BYTES_ENTITY));
+  return new SaveClient(mapToBytes, BYTES_ENTITY, store);
+}
+
+/**
+ * Writes go to the store and to the search node; `?search=` reads go to
+ * the search node and everything else to the store, as a rig routes them.
+ */
+function subjectOf(
+  store: ProtocolInterfaceNode,
+  search: ProtocolInterfaceNode,
+): SearchSubject {
+  return {
+    async write(outputs) {
+      const bytes = asBytes(outputs);
+      const kept = await store.receive(bytes);
+      const indexed = await search.receive(bytes);
+      for (const r of [...kept, ...indexed]) {
+        if (!r.accepted) throw new Error(`not accepted: ${r.error}`);
+      }
+    },
+    async read(locators) {
+      const searches = locators.filter(isSearch);
+      const others = locators.filter((l) => !isSearch(l));
+      const found = searches.length > 0 ? await search.read(searches) : [];
+      const kept = others.length > 0 ? await store.read(others) : [];
+      let s = 0;
+      let o = 0;
+      return locators.map((l) => isSearch(l) ? found[s++] : kept[o++]);
+    },
+  };
+}
+
+async function setup(
+  executor: ElasticsearchSearchExecutor,
+  index: string,
+  textOf?: TextOf,
+  extra: Partial<ElasticsearchSearchOptions> = {},
+) {
+  const store = await memoryNode();
+  await provisionElasticsearchSearch(executor, index);
+  const options: ElasticsearchSearchOptions = {
+    executor,
+    index,
+    textOf,
+    store,
+    ...extra,
+  };
+  const search = elasticsearchSearch(options);
+  return { store, search, options, subject: subjectOf(store, search) };
+}
+
+const SEEDS = [1, 2, 3, 4, 5, 6];
+const ALL = { globs: true, rewrite: true, deletes: true };
+
+const NOTES = "mutable://app/orgs/acme/u1/notes/";
+
+// ── unit ────────────────────────────────────────────────────────────
+
+Deno.test("elasticsearch search: the check passes over the fake executor", async () => {
+  for (const seed of SEEDS) {
+    const fake = fakeExecutor();
+    const { found } = await searchConformance(
+      async (textOf) => (await setup(fake, "t", textOf)).subject,
+      { seed, ...ALL },
+    );
+    assert(found > 0, `seed ${seed} found nothing`);
+  }
+});
+
+Deno.test("elasticsearch search: a small page turns many rounds and still passes", async () => {
+  for (const seed of SEEDS.slice(0, 3)) {
+    const fake = fakeExecutor();
+    await searchConformance(
+      async (textOf) => (await setup(fake, "t", textOf, { page: 3 })).subject,
+      { seed, ...ALL },
+    );
+  }
+});
+
+Deno.test("elasticsearch search: a doc id is a hash, whatever the URI's length", async () => {
+  const long = NOTES + "x".repeat(5_000);
+  const id = await searchDocId(long);
+  assertEquals(id.length, 43);
+  assert(/^[A-Za-z0-9_-]+$/.test(id));
+  assert(id !== await searchDocId(long + "y"));
+  assertEquals(searchScopes("mutable://app/a/b"), [
+    "mutable:/",
+    "mutable://",
+    "mutable://app/",
+    "mutable://app/a/",
+  ]);
+});
+
+Deno.test("elasticsearch search: a document holds the library's folded words", async () => {
+  const fake = fakeExecutor();
+  const { search } = await setup(fake, "t");
+  await search.receive([[`${NOTES}1`, { title: "José ﬁle Café" }]]);
+  const [doc] = [...fake.docs.values()];
+  assertEquals(doc.uri, `${NOTES}1`);
+  assertEquals(doc.words, ["jose", "file", "cafe"]);
+  assert(doc.scopes.includes(NOTES));
+});
+
+Deno.test("elasticsearch search: null text, no words and a delete take the document out", async () => {
+  const fake = fakeExecutor();
+  const { search } = await setup(
+    fake,
+    "t",
+    (uri, payload) => uri.endsWith("sealed") ? null : String(payload),
+  );
+  const results = await search.receive([
+    [`${NOTES}a`, "ana"],
+    [`${NOTES}b`, "bia"],
+    [`${NOTES}c`, "caio"],
+  ]);
+  assert(results.every((r) => r.accepted));
+  assertEquals(fake.docs.size, 3);
+  await search.receive([
+    [`${NOTES}a`, null],
+    [`${NOTES}b`, " ,, "],
+    [`${NOTES}never`, null],
+  ]);
+  assertEquals([...fake.docs.values()].map((d) => d.uri), [`${NOTES}c`]);
+  await search.receive([[`${NOTES}sealed`, "x"]]);
+  assertEquals(fake.docs.size, 1);
+});
+
+Deno.test("elasticsearch search: a URI with a lone surrogate is refused, the rest indexed", async () => {
+  const fake = fakeExecutor();
+  const { search } = await setup(fake, "t");
+  const results = await search.receive([
+    [`${NOTES}\ud800x`, { t: "ana" }],
+    [`${NOTES}\u{1F600}`, { t: "ana" }],
+  ]);
+  assertEquals(results.map((r) => r.accepted), [false, true]);
+  assertEquals(fake.docs.size, 1);
+});
+
+Deno.test("elasticsearch search: a failed bulk answers not accepted, it does not throw", async () => {
+  const fake = fakeExecutor();
+  const { search } = await setup(fake, "t");
+  fake.failBulk = true;
+  const results = await search.receive([[`${NOTES}1`, { t: "ana" }]]);
+  assertEquals(results[0].accepted, false);
+  assert(results[0].error?.includes("cluster is down"));
+});
+
+Deno.test("elasticsearch search: anything but a search is refused", async () => {
+  const { search } = await setup(fakeExecutor(), "t");
+  for (const locator of [`${NOTES}1`, `${NOTES}**?fn=find`]) {
+    const e = await assertRejects(() => search.read([locator]), SearchError);
+    assertEquals(e.code, "INVALID_URI");
+  }
+  await assertRejects(
+    () => search.read([`${NOTES}{id}?search=`]),
+    SearchError,
+  );
+});
+
+Deno.test("elasticsearch search: rows need a store; URIs do not", async () => {
+  const fake = fakeExecutor();
+  const search = elasticsearchSearch({ executor: fake, index: "t" });
+  await search.receive([[`${NOTES}1`, { t: "ana" }]]);
+  const [[, uris]] = await search.read([`${NOTES}{id}?search=an`]);
+  assertEquals(uris, [`${NOTES}1`]);
+  await assertRejects(
+    () => search.read([`${NOTES}{id}?search=an&format=records`]),
+    SearchError,
+    "no store",
+  );
+  await assertRejects(
+    () => search.read([`mutable://app/orgs/acme/**?fn=find&search=an`]),
+    SearchError,
+    "no store",
+  );
+});
+
+Deno.test("elasticsearch search: rows are the store's current records, checked again", async () => {
+  const fake = fakeExecutor();
+  const { store, search } = await setup(fake, "t");
+  const records: Output[] = [
+    [`${NOTES}1`, { t: "ana one" }],
+    [`${NOTES}2`, { t: "ana two" }],
+    [`${NOTES}3`, { t: "ana three" }],
+  ];
+  await store.receive(asBytes(records));
+  await search.receive(records);
+  // The store moves on and the index misses it: 2 no longer says "ana",
+  // 3 is gone.
+  await store.receive(asBytes([[`${NOTES}2`, { t: "bia" }], [
+    `${NOTES}3`,
+    null,
+  ]]));
+  const [[, rows]] = await search.read<Output[]>([
+    `${NOTES}{id}?search=ana&format=records`,
+  ]);
+  assertEquals(rows.map(([uri]) => uri), [`${NOTES}1`]);
+  // URIs come from the index alone, which still says all three.
+  const [[, uris]] = await search.read([`${NOTES}{id}?search=ana`]);
+  assertEquals((uris as string[]).length, 3);
+});
+
+/** Searches of every shape, over one corpus. */
+function batchCorpus(): { records: Output[]; locators: string[] } {
+  const records: Output[] = [];
+  const said = ["ana dentist", "ana tuesday", "bia dentist", "café ana"];
+  for (const org of ["acme", "beta"]) {
+    for (const account of ["u1", "u2"]) {
+      for (let i = 0; i < 30; i++) {
+        records.push([
+          `mutable://app/orgs/${org}/${account}/notes/${
+            String(i).padStart(2, "0")
+          }`,
+          { t: said[(i + account.length + org.length) % said.length] },
+        ]);
+      }
+    }
+  }
+  const locators = [
+    "mutable://app/orgs/acme/u1/notes/{id}?search=ana&limit=5",
+    "mutable://app/orgs/beta/{account}/notes/{id}?search=dent&limit=3&cursor=mutable://app/orgs/beta/u1/notes/20",
+    "mutable://app/orgs/{org}/u2/notes/{id}?search=caf%20an&format=records",
+    "mutable://app/orgs/acme/**?fn=find&search=tue&limit=4",
+    "mutable://app/orgs/beta/**?fn=find&format=uris&search=bia",
+    "mutable://app/orgs/acme/u1/notes/{id}?search=zzz&limit=2",
+  ];
+  return { records, locators };
+}
+
+Deno.test("elasticsearch search: a batch answers what each locator answers alone, in one _msearch a round", async () => {
+  const fake = fakeExecutor();
+  const { store, search } = await setup(fake, "t");
+  const { records, locators } = batchCorpus();
+  await store.receive(asBytes(records));
+  await search.receive(asBytes(records));
+
+  const alone: unknown[] = [];
+  for (const locator of locators) {
+    const [[asked, answer]] = await search.read([locator]);
+    assertEquals(asked, locator);
+    alone.push(answer);
+  }
+  fake.calls.msearch = 0;
+  fake.calls.searches = 0;
+  const batch = await search.read(locators);
+  assertEquals(batch.map(([l]) => l), locators);
+  assertEquals(batch.map(([, a]) => a), alone);
+  // Every search here fills in one round: one round trip for six searches.
+  assertEquals(fake.calls.msearch, 1);
+  assertEquals(fake.calls.searches, locators.length);
+});
+
+Deno.test("elasticsearch search: backfill repairs what the node missed, a budget at a time", async () => {
+  const fake = fakeExecutor();
+  const { store, search, options, subject } = await setup(fake, "t");
+  const records: Output[] = Array.from({ length: 45 }, (_, i) => [
+    `${NOTES}${String(i).padStart(2, "0")}`,
+    { t: i % 3 === 0 ? "ana" : "bia" },
+  ]);
+  // The store keeps these; the node never hears of them.
+  await store.receive(asBytes(records));
+  const ask = async () => {
+    const [[, uris]] = await subject.read([`${NOTES}{id}?search=ana`]);
+    return (uris as string[]).length;
+  };
+  assertEquals(await ask(), 0);
+
+  let mark: string | null = null;
+  let runs = 0;
+  do {
+    const run: { mark: string | null; records: number } =
+      await backfillElasticsearchSearch(store, options, {
+        prefix: NOTES,
+        from: mark ?? undefined,
+        budget: 10,
+      });
+    mark = run.mark;
+    runs++;
+    assert(runs < 20, "backfill does not finish");
+  } while (mark !== null);
+  assert(runs >= 5, `${runs} runs for 45 records at 10 a run`);
+  assertEquals(await ask(), 15);
+
+  // The store deletes some and the node misses it; a backfill takes them out.
+  await store.receive([[`${NOTES}00`, null], [`${NOTES}03`, null]]);
+  await search.receive([]); // nothing reaches the node
+  assertEquals(await ask(), 15);
+  const done = await backfillElasticsearchSearch(store, options, {
+    prefix: NOTES,
+  });
+  assertEquals(done.mark, null);
+  assertEquals(done.removed, 2);
+  assertEquals(await ask(), 13);
+  // In step: a run again writes nothing away.
+  assertEquals(
+    (await backfillElasticsearchSearch(store, options, { prefix: NOTES }))
+      .removed,
+    0,
+  );
+});
+
+Deno.test("elasticsearch search: observe yields nothing and ends when aborted", async () => {
+  const { search } = await setup(fakeExecutor(), "t");
+  const abort = new AbortController();
+  const seen: unknown[] = [];
+  const done = (async () => {
+    for await (const uris of search.observe([`${NOTES}*`], abort.signal)) {
+      seen.push(uris);
+    }
+  })();
+  abort.abort();
+  await done;
+  assertEquals(seen, []);
+  assertEquals((await search.status()).status, "healthy");
+});
+
+// ── integration ─────────────────────────────────────────────────────
+
+const ES_URL = Deno.env.get("B3ND_ES_URL");
+
+/** An index of its own for one test, deleted after it. */
+async function withIndex(
+  fn: (
+    executor: ReturnType<typeof fetchExecutor>,
+    index: string,
+  ) => Promise<void>,
+): Promise<void> {
+  const executor = fetchExecutor(ES_URL!);
+  const index = `b3nd-search-test-${crypto.randomUUID().slice(0, 8)}`;
+  try {
+    await fn(executor, index);
+  } finally {
+    await executor.deleteIndex(index);
+  }
+}
+
+Deno.test({
+  name: "elasticsearch search (integration): the check passes, every seed",
+  ignore: !ES_URL,
+  async fn() {
+    const counts: string[] = [];
+    for (const seed of SEEDS) {
+      await withIndex(async (executor, index) => {
+        const { searches, found } = await searchConformance(
+          async (textOf) => (await setup(executor, index, textOf)).subject,
+          { seed, ...ALL },
+        );
+        assert(found > 0, `seed ${seed} found nothing`);
+        counts.push(`seed ${seed}: ${searches} searches, ${found} found`);
+      });
+    }
+    console.log(counts.join("\n"));
+  },
+});
+
+Deno.test({
+  name: "elasticsearch search (integration): a small page, many rounds",
+  ignore: !ES_URL,
+  async fn() {
+    for (const seed of [7, 8]) {
+      await withIndex(async (executor, index) => {
+        await searchConformance(
+          async (textOf) =>
+            (await setup(executor, index, textOf, { page: 3 })).subject,
+          { seed, ...ALL },
+        );
+      });
+    }
+  },
+});
+
+Deno.test({
+  name:
+    "elasticsearch search (integration): URIs come back in code-point order, astral too",
+  ignore: !ES_URL,
+  async fn() {
+    await withIndex(async (executor, index) => {
+      const { subject } = await setup(executor, index);
+      const tails = [
+        "z",
+        "é",
+        "ࠀ",
+        "퟿",
+        "",
+        "￿",
+        "\u{10000}",
+        "\u{1F600}",
+        "\u{1F600}a",
+      ];
+      // Written in JavaScript's UTF-16 order, which differs.
+      const uris = tails.map((t) => NOTES + t).sort();
+      await subject.write(uris.map((uri) => [uri, { t: "ana" }]));
+      const want = [...uris].sort(compareUris);
+      assert(JSON.stringify(want) !== JSON.stringify(uris));
+      // One at a time, by cursor, and all at once.
+      const got: string[] = [];
+      let at: string | null = `${NOTES}{id}?search=ana&limit=1`;
+      while (at !== null) {
+        const [[, page]] = await subject.read([at]);
+        const answer = page as unknown[];
+        const slot = answer[answer.length - 1] as [string, { next: unknown }];
+        got.push(...(answer.slice(0, -1) as string[]));
+        at = slot[1].next === null ? null : slot[0];
+      }
+      assertEquals(got, want);
+      const [[, all]] = await subject.read([`${NOTES}{id}?search=ana`]);
+      assertEquals(all, want);
+    });
+  },
+});
+
+Deno.test({
+  name:
+    "elasticsearch search (integration): a batch answers what each locator answers alone",
+  ignore: !ES_URL,
+  async fn() {
+    await withIndex(async (executor, index) => {
+      const { store, search } = await setup(executor, index);
+      const { records, locators } = batchCorpus();
+      await store.receive(asBytes(records));
+      await search.receive(asBytes(records));
+      const alone: unknown[] = [];
+      for (const locator of locators) {
+        alone.push((await search.read([locator]))[0][1]);
+      }
+      const batch = await search.read(locators);
+      assertEquals(batch.map(([l]) => l), locators);
+      assertEquals(batch.map(([, a]) => a), alone);
+    });
+  },
+});
+
+Deno.test({
+  name: "elasticsearch search (integration): backfill fills and repairs",
+  ignore: !ES_URL,
+  async fn() {
+    await withIndex(async (executor, index) => {
+      const { store, options, subject } = await setup(executor, index);
+      const records: Output[] = Array.from({ length: 30 }, (_, i) => [
+        `${NOTES}${String(i).padStart(2, "0")}`,
+        { t: i % 3 === 0 ? "ana" : "bia" },
+      ]);
+      await store.receive(asBytes(records));
+      let mark: string | null = null;
+      do {
+        ({ mark } = await backfillElasticsearchSearch(store, options, {
+          prefix: NOTES,
+          from: mark ?? undefined,
+          budget: 7,
+        }));
+      } while (mark !== null);
+      const ask = async () =>
+        ((await subject.read([`${NOTES}{id}?search=ana`]))[0][1] as string[])
+          .length;
+      assertEquals(await ask(), 10);
+      await store.receive([[`${NOTES}00`, null]]);
+      const { removed } = await backfillElasticsearchSearch(store, options, {
+        prefix: NOTES,
+      });
+      assertEquals(removed, 1);
+      assertEquals(await ask(), 9);
+    });
+  },
+});

@@ -18,6 +18,9 @@
  *   - `neo4jSearch`: a Neo4j graph of the URI tree and its words beside
  *     the store, filled on `receive` and by `backfillNeo4j`; a batch of
  *     searches is one statement per round.
+ *   - `elasticsearchSearch`: an Elasticsearch index kept as a projection
+ *     beside a store, filled on `receive` and by
+ *     `backfillElasticsearchSearch`; rows are read from the store.
  */
 
 export {
@@ -76,6 +79,24 @@ export {
   orderKey,
   provisionNeo4jSearch,
 } from "./neo4j.ts";
+export {
+  backfillElasticsearchSearch,
+  type ElasticsearchBackfillResult,
+  type ElasticsearchBackfillRun,
+  type ElasticsearchBulkItem,
+  type ElasticsearchBulkOp,
+  type ElasticsearchRefresh,
+  elasticsearchSearch,
+  type ElasticsearchSearchDoc,
+  type ElasticsearchSearchExecutor,
+  elasticsearchSearchIndexBody,
+  type ElasticsearchSearchOptions,
+  elasticsearchSearchQuery,
+  type ElasticsearchSearchResponse,
+  provisionElasticsearchSearch,
+  searchDocId,
+  searchScopes,
+} from "./elasticsearch.ts";
 export {
   type ConformanceOptions,
   CORPUS_TEMPLATE,
