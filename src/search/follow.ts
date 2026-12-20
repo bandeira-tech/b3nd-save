@@ -2,122 +2,86 @@
  * @module
  * A follower keeps a search index in step with a store by following the
  * store's changes. Writers write to the store and return; the follower
- * reads what changed and hands it to the search node, seconds later.
+ * learns what changed from the store's `observe`, reads it, and hands it
+ * to the search node, moments later.
  *
- * It learns what changed from one of two sources, named by `source`:
- *
- *   - `"observe"`: the `SaveClient` its writers write through, in this
- *     process. Every start sweeps the whole prefix.
- *   - `"journal"`: the store's journal (`../journal.ts`), read with ordinary
- *     reads from a saved cursor. It sees writes from every client and every
- *     process, and a restart resumes from the cursor (see "Following a
- *     journal" below).
+ * It knows only `observe`. What supplies it (an emitter in the writers'
+ * process, the store's journal, a listing every few seconds, a Postgres
+ * replication slot) is the store's business: see `../observe/mod.ts` and
+ * `../../OBSERVE.md`. What the follower does with a supplier depends only
+ * on what the stream says, and it says it in the locator grammar.
  *
  *     const follower = followStore({
- *       source: "observe",
- *       store: records,                  // reads, and observes its writes
+ *       store: records,                  // read, and observe
  *       prefix: "mutable://app/",
  *       target: search,                  // indexes what it receives
  *       backfill: (run) => backfillElasticsearchSearch(records, options, run),
- *       mark: await loadMark(),          // null the first time
- *       saveMark: (mark) => keepMark(mark),
+ *       position: await loadPosition(),  // null the first time
+ *       savePosition: (p) => keepPosition(p),
  *       batch: 200,
  *       retry: 1000,
  *     });
  *     follower.lag();      // what it has seen and not yet indexed
  *     await follower.stop();
  *
- * ## Order: subscribe, sweep, drain
+ * ## How it starts
  *
- * 1. **Subscribe.** It observes `<prefix>**` first. From then on every
- *    write the store emits lands in a pending set, keyed by URI.
- * 2. **Sweep.** It runs the caller's `backfill` a `batch` at a time over
- *    the whole prefix, persisting the backfill's mark after each run. A
- *    write made before the subscription is in the store, so the sweep reads
- *    it; one made after is pending. Nothing falls between the two.
- * 3. **Drain.** It takes pending URIs, oldest first, reads each from the
- *    store as it is now, and hands the target `[uri, payload]`, or
- *    `[uri, null]` when the URI no longer reads. While a sweep runs, one
- *    batch is drained after each backfill run, so live writes do not wait
- *    for the sweep to end.
+ * It observes `<prefix>**?cursor=<token>`: the resume point it saved, or
+ * an empty cursor the first time ("from now, and say where now is").
+ *
+ *   - **A supplier that resumes** replays every change after the cursor,
+ *     then goes on live, ending each batch with a resume point. Nothing
+ *     is swept, unless the position says a sweep was under way: then it
+ *     goes on from its mark to the end, once (what changed behind the mark
+ *     since is in the stream after the cursor).
+ *   - **A gap** (the bare pattern, in place of a replay: the first time,
+ *     or a cursor the supplier no longer holds) starts a sweep of the
+ *     whole prefix from the head, every read of it made after the gap.
+ *     A gap met while running does the same, and throws away a sweep in
+ *     hand: what it read before the gap does not count.
+ *   - **A supplier that refuses the cursor** (its iterator throws before
+ *     it yields anything: `SaveClient`'s emitter does) is observed again
+ *     with the bare pattern, and the whole prefix is swept from the mark
+ *     to the end and round to it: every start, since nothing is replayed.
+ *     The subscription is open before the sweep's first read, so a write
+ *     made before it is in the store, where the sweep reads it, and one
+ *     made after it is in the stream. Nothing falls between the two.
+ *
+ * ## Drain
+ *
+ * Changed URIs land in a pending set, keyed by URI. It takes them oldest
+ * first, `batch` at a time, reads each from the store as it is now, and
+ * hands the target `[uri, payload]`, or `[uri, null]` when the URI no
+ * longer reads. While a sweep runs, one batch is drained after each
+ * backfill run, so live writes do not wait for the sweep to end. It asks
+ * the stream for more only while fewer than `batch` URIs are pending, so
+ * a supplier that is read on demand (a journal) is read at the pace the
+ * target takes; an emitter buffers what it is not asked for.
  *
  * A pending change is handed on once. It leaves the pending set when it is
  * drained, or when a backfill run that began after it was seen covers its
- * URI (that run read the store after the write), whichever comes first. Two
- * writes of one URI before it is drained are one pending change.
+ * URI (that run read the store after the change), whichever comes first.
+ * Two changes to one URI before it is drained are one pending change.
  *
- * ## The mark, and why a restart sweeps it all
+ * ## The position
  *
- * No store here keeps a log of its changes: a write made while no follower
- * was subscribed leaves nothing behind but the store's current state, and it
- * may lie anywhere under the prefix, before the mark as well as after it.
- * So the mark is where a sweep stands, not how far the changes were
- * followed. A follower started from a mark sweeps from the mark to the end
- * of the prefix, then from its head round to the mark: one full circle,
- * started where the last one stopped. A follower that keeps being stopped
- * mid-sweep still covers the whole prefix over its restarts, rather than
- * the head over and over. `saveMark(null)` means "start at the head"; it is
- * saved when a circle completes.
+ * It saves one `FollowPosition`: the last resume point up to which every
+ * change is handed on (none, behind a supplier that gives none), and
+ * whether a sweep is owed and where it stands. It moves the resume point
+ * only when nothing is pending, so a restart may hand a change on again;
+ * it never skips one. The position is saved before the first run of a
+ * sweep, so a follower stopped in it owes the sweep.
  *
- * ## Following a journal
- *
- * With `source: "journal"` the pending set is filled by tailing the
- * journal (`tailJournal`: a listing of `journal.prefix` after the cursor,
- * `batch` entries at a time, every `journal.poll` ms once it has reached
- * the newest), each entry's changed URI read with `journal.changeOf`. The
- * drain is the same. What it saves is one `JournalPosition`: the cursor up
- * to which every change is handed on, and whether a sweep is owed and
- * where it stands. Where it starts:
- *
- *   - **no position**: at the journal's newest entry, with a sweep of the
- *     whole prefix. A change after that entry is in the journal; one
- *     before it is in the store, where the sweep reads it. The position is
- *     saved before the first backfill run.
- *   - **a position**: at its cursor, with no sweep, unless the journal no
- *     longer holds the entry after it (retention let it go: `compacted`)
- *     or holds nothing as far as it (a journal that was cleared: `reset`);
- *     either way it sweeps the whole prefix from the head, the journal read
- *     from the oldest entry it still holds.
- *   - **a position with a sweep owed**: the sweep goes on from its mark to
- *     the end, once. Not round to the head: whatever changed behind the
- *     mark since the sweep began is in the journal after the cursor.
- *
- * A gap met while running (the follower fell behind retention) starts a
- * sweep of everything the same way. A journal's numbers are gap-free (see
- * `../journal.ts`), so a gap only ever means entries let go, never a write
- * still in flight. The cursor moves only when nothing tailed is pending,
- * so a restart may hand a change on again; it never skips one.
- *
- * ## What observe guarantees, store by store
- *
- * Every store in this package is observed through `SaveClient`, which emits
- * after the store's write or delete resolves, for writes made through that
- * same `SaveClient` object, in this process:
- *
- *   - not lossy within the process: each iterator buffers every event,
- *     without bound, until it is read;
- *   - not coalesced: one URI per yield, one yield per write or delete,
- *     repeats kept (the follower folds them by URI);
- *   - no replay: nothing written before the iterator's first `next()`;
- *   - blind to every other writer: another `SaveClient` over the same
- *     store, another process, or SQL run on the database emits nothing here.
- *
- * So the follower must share the `SaveClient` its writers write through.
- * Writes it cannot observe are found only by a sweep, which runs when it
- * starts or when its subscription breaks. The search nodes do not observe:
- * `elasticsearchSearch` yields nothing, `neo4jSearch` rejects; the
- * wrappers (`ftsSearch`, `indexing`, `searchable`, `postingSearch`) pass
- * `observe` to the node behind. A remote node's observe has the guarantees
- * of its transport, which this module does not check.
+ * A subscription that ends while it runs is opened again: from the last
+ * resume point heard, with no sweep, when the supplier resumes; with the
+ * bare pattern and a sweep, when it does not.
  *
  * ## Lag
  *
  * `lag()` reports what the follower can know: changes it has seen and not
  * yet handed on, and how long the oldest has waited since it was seen;
- * whether a sweep is running, why, and how far it is. A change it never
- * observed is not in these numbers: until a sweep reaches it, it is
- * invisible. Under a journal it also reports its cursor; what has been
- * journalled past it is not counted until it is tailed.
+ * whether a sweep is running, why, and how far it is. A change the stream
+ * has not yielded is not in these numbers.
  *
  * ## Targets
  *
@@ -134,13 +98,7 @@ import type {
   ProtocolInterfaceNode,
   ReceiveResult,
 } from "@bandeira-tech/b3nd-core/types";
-import {
-  journalHead,
-  journalStart,
-  seqKey,
-  seqOf,
-  tailJournal,
-} from "../journal.ts";
+import { elementOf } from "../observe/mod.ts";
 import { compareUris } from "./locator.ts";
 
 /** One backfill run, as the follower asks for it. */
@@ -163,7 +121,23 @@ export interface FollowBackfillResult {
   removed?: number;
 }
 
-interface FollowCommon {
+/** Where a follower stands, as it saves it, all in one piece. */
+export interface FollowPosition {
+  /**
+   * The resume point, as the store's `observe` yielded it, up to which
+   * every change is handed on; null: none (the supplier gives none, or a
+   * gap has not been followed by one yet).
+   */
+  resume: string | null;
+  /** True while a sweep is owed: one ran and has not reached the end. */
+  sweeping: boolean;
+  /** Where that sweep stands: the last URI done; null: at the head. */
+  sweepMark: string | null;
+}
+
+export interface FollowOptions {
+  /** The node whose changes are followed: read, and observe `<prefix>**`. */
+  store: Pick<ProtocolInterfaceNode, "read" | "observe">;
   /**
    * What is followed: URIs under this prefix. Ends in "/", and holds no
    * wildcard.
@@ -176,89 +150,35 @@ interface FollowCommon {
    * time: the strategy's `backfill*`, bound to its store and options.
    */
   backfill: (run: FollowRun) => Promise<FollowBackfillResult>;
+  /** Where it stood, as `savePosition` kept it; null: never followed. */
+  position: FollowPosition | null;
+  /** Keep the position, so a restart starts from it. */
+  savePosition: (position: FollowPosition) => Promise<void>;
   /** URIs read and handed on per round, and records per backfill run. */
   batch: number;
   /** Milliseconds to wait after a round fails before trying again. */
   retry: number;
 }
 
-/**
- * Follow what one `SaveClient` emits, in this process. Every start sweeps
- * the whole prefix (see the module comment).
- */
-export interface FollowObserveOptions extends FollowCommon {
-  source: "observe";
-  /** The node whose changes are followed: read, and observe `<prefix>**`. */
-  store: Pick<ProtocolInterfaceNode, "read" | "observe">;
-  /** Where the last sweep stood, as `saveMark` kept it; null: the head. */
-  mark: string | null;
-  /** Keep the sweep's mark, so a restart starts its sweep there. */
-  saveMark: (mark: string | null) => Promise<void>;
-}
-
-/** The journal a follower tails (see `../journal.ts`). */
-export interface FollowJournal {
-  /** The journal's prefix, as `store` reads it: ends in "/". */
-  prefix: string;
-  /**
-   * The URI an entry says changed, read from the entry as `store` answers
-   * it: the inverse of the journal's `entry`.
-   */
-  changeOf: (entry: Output) => string;
-  /** Milliseconds between tails once one has reached the newest entry. */
-  poll: number;
-}
-
-/** Where a journal follower stands, as it saves it, all in one piece. */
-export interface JournalPosition {
-  /**
-   * The journal entry up to which every change is handed on, or
-   * `journalStart(prefix)`.
-   */
-  cursor: string;
-  /** True while a sweep is owed: one ran and has not reached the end. */
-  sweeping: boolean;
-  /** Where that sweep stands: the last URI done; null: at the head. */
-  sweepMark: string | null;
-}
-
-/**
- * Follow the store's journal: writes from any client and any process,
- * resumed from a cursor. A start sweeps only the first time, when the
- * journal no longer holds the cursor (retention), or to finish a sweep
- * that was stopped.
- */
-export interface FollowJournalOptions extends FollowCommon {
-  source: "journal";
-  /** The node the records and the journal are read from. */
-  store: Pick<ProtocolInterfaceNode, "read">;
-  journal: FollowJournal;
-  /** Where it stood, as `savePosition` kept it; null: never followed. */
-  position: JournalPosition | null;
-  /** Keep the position, so a restart resumes from it. */
-  savePosition: (position: JournalPosition) => Promise<void>;
-}
-
-export type FollowOptions = FollowObserveOptions | FollowJournalOptions;
-
 /** What the follower knows about how far behind the index is. */
 export interface FollowLag {
-  /** What it follows: one client's observe, or the store's journal. */
-  source: "observe" | "journal";
-  /** True while its subscription to the store is open (observe only). */
+  /** True while its subscription to the store is open. */
   observing: boolean;
   /**
-   * Journal only: the entry up to which every change is handed on, as
-   * last saved; null under observe.
+   * True when the open subscription resumes: it took a cursor, or has
+   * yielded a resume point.
    */
-  cursor: string | null;
+  resumable: boolean;
+  /** The resume point last saved; null: none. */
+  resume: string | null;
   /** Sweeps begun since it started. */
   sweeps: number;
   /**
-   * Why the running sweep runs: `start` (observe: every start; journal:
-   * the first), `resumed` (one stopped before its end), `compacted` (the
-   * journal no longer held the cursor), `reset` (the journal is behind the
-   * cursor), `resubscribed` (observe: the subscription broke); null: none.
+   * Why the running sweep runs: `start` (a supplier that does not resume:
+   * every start), `resumed` (one stopped before its end), `gap` (the
+   * stream said it could not account for what came before: the first
+   * time, a cursor let go), `resubscribed` (a subscription that does not
+   * resume broke); null: none.
    */
   sweepCause: SweepCause | null;
   /** Distinct URIs seen changing and not yet handed on. */
@@ -274,10 +194,9 @@ export interface FollowLag {
   /** How long the running sweep has run; null: none is running. */
   sweepMs: number | null;
   /**
-   * Observe: observing, no sweep running, nothing pending: every change
-   * it saw is indexed; says nothing of changes it could not observe.
-   * Journal: no sweep running, nothing pending, and its last tail reached
-   * the newest entry: every change journalled by then is indexed.
+   * Observing, answered, no sweep running, nothing pending: every change
+   * the stream has yielded is indexed. Says nothing of changes it has not
+   * yielded yet.
    */
   inStep: boolean;
   /** Changes handed on and accepted since it started. */
@@ -291,13 +210,16 @@ export interface Follower {
   lag(): FollowLag;
   /**
    * Resolves the next time the follower is in step (see `FollowLag`) with
-   * every change its subscription has delivered by then; rejects if it is
+   * every change its subscription has yielded by then. Behind a supplier
+   * that yields resume points, it also waits for two idle batches after
+   * the call: the second comes from a look that began after the call, so
+   * every change made before the call has been yielded. Rejects if it is
    * stopped first.
    */
   caughtUp(): Promise<void>;
   /**
-   * Stop after the step in hand. What is pending is dropped: the next
-   * follower's sweep finds it. The mark saved last is where it starts.
+   * Stop after the step in hand. What is pending is dropped; the position
+   * saved last is where the next follower starts.
    */
   stop(): Promise<void>;
 }
@@ -310,20 +232,14 @@ interface Seen {
   at: number;
 }
 
-export type SweepCause =
-  | "start"
-  | "resumed"
-  | "compacted"
-  | "reset"
-  | "resubscribed";
+export type SweepCause = "start" | "resumed" | "gap" | "resubscribed";
 
 interface Sweep {
   /** Where the sweep started; null: the head. */
   start: string | null;
   /**
-   * True: from `start` to the end, once (journal: what came before `start`
-   * since the cursor is in the journal). False: the end and round to
-   * `start` (observe).
+   * True: from `start` to the end, once (the stream holds what changed
+   * behind `start`). False: the end and round to `start`.
    */
   once: boolean;
   cause: SweepCause;
@@ -354,18 +270,11 @@ function literalPrefix(who: string, what: string, prefix: unknown): string {
 function settle(options: FollowOptions): FollowOptions {
   const who = "followStore";
   const o = options ?? ({} as FollowOptions);
-  if (o.source !== "observe" && o.source !== "journal") {
-    throw new Error(
-      `${who}: source is required: "observe" or "journal": ${
-        (o as { source?: unknown }).source
-      }`,
-    );
-  }
   const store = o.store as Partial<ProtocolInterfaceNode> | undefined;
-  if (!store || typeof store.read !== "function") {
-    throw new Error(`${who}: store is required, with read`);
-  }
-  if (o.source === "observe" && typeof store.observe !== "function") {
+  if (
+    !store || typeof store.read !== "function" ||
+    typeof store.observe !== "function"
+  ) {
     throw new Error(`${who}: store is required, with read and observe`);
   }
   if (!o.target || typeof o.target.receive !== "function") {
@@ -375,55 +284,30 @@ function settle(options: FollowOptions): FollowOptions {
   if (typeof o.backfill !== "function") {
     throw new Error(`${who}: backfill is required`);
   }
-  if (o.source === "observe") {
-    if (o.mark === undefined) {
-      throw new Error(`${who}: mark is required (null: sweep from the head)`);
-    }
-    if (o.mark !== null && typeof o.mark !== "string") {
-      throw new Error(`${who}: mark must be a URI or null: ${o.mark}`);
-    }
-    if (typeof o.saveMark !== "function") {
-      throw new Error(`${who}: saveMark is required`);
-    }
-  } else {
-    const j = o.journal;
-    if (!j || typeof j !== "object") {
-      throw new Error(`${who}: journal is required`);
-    }
-    const at = literalPrefix(who, "journal.prefix", j.prefix);
-    if (at.startsWith(prefix)) {
+  if (o.position === undefined) {
+    throw new Error(`${who}: position is required (null: never followed)`);
+  }
+  if (o.position !== null) {
+    const p = o.position;
+    if (
+      typeof p !== "object" || typeof p.sweeping !== "boolean" ||
+      (p.sweepMark !== null && typeof p.sweepMark !== "string") ||
+      (p.resume !== null && typeof p.resume !== "string")
+    ) {
       throw new Error(
-        `${who}: journal.prefix ${at} lies inside the prefix it follows`,
+        `${who}: position must be { resume, sweeping, sweepMark } or null: ${
+          JSON.stringify(p)
+        }`,
       );
     }
-    if (typeof j.changeOf !== "function") {
-      throw new Error(`${who}: journal.changeOf is required`);
-    }
-    if (typeof j.poll !== "number" || !(j.poll >= 0)) {
+    if (p.resume !== null && elementOf(`${prefix}**`, p.resume) !== "resume") {
       throw new Error(
-        `${who}: journal.poll must be milliseconds, 0 or more: ${j.poll}`,
+        `${who}: position.resume ${p.resume} is not a resume point of ${prefix}**`,
       );
     }
-    if (o.position === undefined) {
-      throw new Error(`${who}: position is required (null: never followed)`);
-    }
-    if (o.position !== null) {
-      const p = o.position;
-      if (
-        typeof p !== "object" || typeof p.sweeping !== "boolean" ||
-        (p.sweepMark !== null && typeof p.sweepMark !== "string")
-      ) {
-        throw new Error(
-          `${who}: position must be { cursor, sweeping, sweepMark } or null: ${
-            JSON.stringify(p)
-          }`,
-        );
-      }
-      seqOf(at, p.cursor);
-    }
-    if (typeof o.savePosition !== "function") {
-      throw new Error(`${who}: savePosition is required`);
-    }
+  }
+  if (typeof o.savePosition !== "function") {
+    throw new Error(`${who}: savePosition is required`);
   }
   if (!Number.isInteger(o.batch) || o.batch < 1) {
     throw new Error(`${who}: batch must be a whole number above 0: ${o.batch}`);
@@ -438,15 +322,13 @@ function settle(options: FollowOptions): FollowOptions {
 
 /**
  * Follow `store` under `prefix` and hand what changes to `target`. It
- * starts at once. Observe: subscribe, sweep from `mark` round to it, then
- * drain what was seen. Journal: resume from `position`, sweeping only when
- * it must, then tail and drain. See the module comment for the order and
- * the guarantees.
+ * starts at once, from `position`. See the module comment for the order
+ * and the guarantees.
  */
 export function followStore(options: FollowOptions): Follower {
   const o = settle(options);
   const { prefix, batch } = o;
-  const journal = o.source === "journal" ? o : null;
+  const pattern = `${prefix}**`;
   const stopping = new AbortController();
   const { signal } = stopping;
 
@@ -454,27 +336,41 @@ export function followStore(options: FollowOptions): Follower {
   /** Taken out of `pending` for the round in hand. */
   const inFlight = new Map<string, Seen>();
   let seq = 0;
-  let observing = false;
-  let broken = false;
   let indexed = 0;
   let lastError: string | null = null;
   let sweep: Sweep | null = null;
   let sweeps = 0;
+  /** Where a sweep of a supplier that does not resume starts, once. */
+  let startMark = o.position?.sweeping ? o.position.sweepMark : null;
+
+  // The open subscription.
+  let subscriptions = 0;
+  let observing = false;
+  /** It ended while the follower runs. */
+  let broken = false;
+  /** It was asked with the bare pattern. */
+  let bare = false;
+  /** It has yielded something. */
+  let answered = false;
+  /** The last one ended asked with a cursor and having yielded nothing. */
+  let refused = false;
+  /** It took a cursor, or has yielded a resume point. */
+  let resumable = false;
+  /** The last resume point yielded; null: none since the last gap. */
+  let heard: string | null = o.position?.resume ?? null;
+  /** The resume point up to which every change is handed on. */
+  let safe: string | null = heard;
+  /** Batches of only a resume point: the supplier reached its head. */
+  let idles = 0;
+  /** Gaps met: a backfill run begun before one does not count. */
+  let gaps = 0;
+
   let waiters: {
     resolve: () => void;
     reject: (e: Error) => void;
-    /** Journal: the tail that must reach the end before this resolves. */
-    tail: number;
+    /** The idle batches that must have come before this resolves. */
+    idles: number;
   }[] = [];
-
-  // Journal only. `tailed` is the furthest entry read into `pending`;
-  // `safe` the furthest up to which every change is handed on.
-  let tailed = "";
-  let safe = "";
-  let atEnd = false;
-  /** Tails begun, and the last one of them that reached the newest entry. */
-  let tails = 0;
-  let endedTail = 0;
   let saved: string | null = null;
 
   let wake: (() => void) | null = null;
@@ -483,7 +379,18 @@ export function followStore(options: FollowOptions): Follower {
     wake = null;
     w?.();
   };
-  signal.addEventListener("abort", poke, { once: true });
+  /** Resolves the reader waiting for the pending set to shrink. */
+  let roomy: (() => void) | null = null;
+  const freeRoom = () => {
+    if (pending.size >= batch && resumable && !signal.aborted) return;
+    const r = roomy;
+    roomy = null;
+    r?.();
+  };
+  signal.addEventListener("abort", () => {
+    poke();
+    freeRoom();
+  }, { once: true });
 
   const pause = (ms: number) =>
     new Promise<void>((resolve) => {
@@ -495,21 +402,6 @@ export function followStore(options: FollowOptions): Follower {
       };
       const timer = setTimeout(done, ms);
       signal.addEventListener("abort", done, { once: true });
-    });
-
-  /** `pause`, cut short by `poke` too. */
-  const nap = (ms: number) =>
-    new Promise<void>((resolve) => {
-      if (signal.aborted) return resolve();
-      const done = () => {
-        clearTimeout(timer);
-        signal.removeEventListener("abort", done);
-        if (wake === done) wake = null;
-        resolve();
-      };
-      const timer = setTimeout(done, ms);
-      signal.addEventListener("abort", done, { once: true });
-      wake = done;
     });
 
   function newSweep(
@@ -527,6 +419,13 @@ export function followStore(options: FollowOptions): Follower {
       records: 0,
       began: Date.now(),
     };
+  }
+
+  /** A sweep of the whole prefix, from the mark saved or `at`, round to it. */
+  function circle(at: string | null, cause: SweepCause): Sweep {
+    const start = startMark ?? at;
+    startMark = null;
+    return newSweep(start, false, cause);
   }
 
   function note(uri: string): void {
@@ -550,30 +449,103 @@ export function followStore(options: FollowOptions): Follower {
   }
 
   /**
-   * Open the subscription. Its first `next()` is asked before this
-   * returns: an async generator such as `SaveClient.observe` registers
-   * its listener then, so writes from here on are seen.
+   * The stream cannot account for what came before: sweep everything from
+   * the head, every read after this point.
    */
-  function subscribe(store: Pick<ProtocolInterfaceNode, "observe">): void {
-    const iterator = store.observe([`${prefix}**`], signal)
-      [Symbol.asyncIterator]();
+  function gap(): void {
+    gaps++;
+    heard = null;
+    safe = null;
+    startMark = null;
+    sweep = newSweep(null, true, "gap");
+    poke();
+  }
+
+  /** One yielded batch: changed URIs, resume points, gaps, in order. */
+  function take(values: readonly string[]): void {
+    let uris = 0;
+    let gapped = false;
+    let point: string | null = null;
+    for (const value of values) {
+      const kind = elementOf(pattern, value);
+      if (kind === "gap") {
+        gap();
+        gapped = true;
+      } else if (kind === "resume") point = value;
+      else {
+        uris++;
+        note(value);
+      }
+    }
+    if (point !== null) {
+      resumable = true;
+      heard = point;
+      if (uris === 0 && !gapped) idles++;
+      poke();
+    }
+  }
+
+  /**
+   * Wait while the pending set is full, so a supplier that resumes (and so
+   * holds what it is not asked for) is read on demand. One that does not
+   * buffers what it is not asked for in memory either way: it is read at
+   * once, and repeats fold in the pending set.
+   */
+  const room = () =>
+    new Promise<void>((resolve) => {
+      if (signal.aborted || !resumable || pending.size < batch) {
+        return resolve();
+      }
+      roomy = resolve;
+    });
+
+  /**
+   * Open a subscription: with `cursor` (a resume point, or "" for now),
+   * or the bare pattern for null. Its first `next()` is asked before this
+   * returns: an async generator such as `SaveClient.observe` registers its
+   * listener then, so writes from here on are seen.
+   */
+  function subscribe(cursor: string | null): void {
+    const locator = cursor === null
+      ? pattern
+      : cursor === ""
+      ? `${pattern}?cursor=`
+      : cursor;
+    subscriptions++;
     observing = true;
     broken = false;
-    let next = iterator.next();
+    bare = cursor === null;
+    answered = false;
+    resumable = cursor !== null;
+    let iterator!: AsyncIterator<readonly string[]>;
+    let next: Promise<IteratorResult<readonly string[]>>;
+    try {
+      iterator = o.store.observe([locator], signal)[Symbol.asyncIterator]();
+      next = iterator.next();
+    } catch (e) {
+      next = Promise.reject(e);
+    }
     (async () => {
+      let quit = false;
       try {
         for (;;) {
           const step = await next;
           if (step.done) break;
-          for (const uri of step.value) note(uri);
+          answered = true;
+          take(step.value);
+          await room();
+          if (signal.aborted) {
+            quit = true;
+            break;
+          }
           next = iterator.next();
         }
       } catch (e) {
         if (!signal.aborted) lastError = `observe: ${describe(e)}`;
       } finally {
         observing = false;
-        // A stream that ends while the follower runs may have lost events:
-        // subscribe again and sweep again.
+        refused = !bare && !answered;
+        if (quit) iterator!.return?.().catch(() => {});
         if (!signal.aborted) {
           broken = true;
           poke();
@@ -582,17 +554,52 @@ export function followStore(options: FollowOptions): Follower {
     })();
   }
 
-  /** Journal: keep where it stands, when that has moved. */
+  function open(): void {
+    const p = o.position;
+    if (p !== null && p.resume !== null) {
+      subscribe(p.resume);
+      if (p.sweeping) {
+        sweep = newSweep(p.sweepMark, true, "resumed");
+        startMark = null;
+      }
+    } else subscribe("");
+  }
+
+  /** Open the subscription again after it ended. */
+  function reopen(): void {
+    if (bare) {
+      subscribe(null);
+      sweep = circle(sweep?.at ?? null, "resubscribed");
+    } else if (refused) {
+      // No resume here: every start sweeps it all, round from the mark.
+      heard = safe = null;
+      subscribe(null);
+      sweep = circle(
+        sweep?.at ?? null,
+        subscriptions === 1 ? "start" : "resubscribed",
+      );
+    } else subscribe(heard ?? "");
+  }
+
+  /** Keep where it stands, when that has moved. */
   async function persist(): Promise<void> {
-    if (journal === null) return;
-    const position: JournalPosition = {
-      cursor: safe,
-      sweeping: sweep !== null,
-      sweepMark: sweep?.at ?? null,
+    if (pending.size === 0 && inFlight.size === 0 && heard !== null) {
+      safe = heard;
+    }
+    // A sweep owed and not yet begun (the stream has not answered) is
+    // still owed.
+    const position: FollowPosition = {
+      resume: safe,
+      sweeping: sweep !== null || startMark !== null,
+      sweepMark: sweep !== null ? sweep.at : startMark,
     };
     const key = JSON.stringify(position);
     if (key === saved) return;
-    await journal.savePosition(position);
+    try {
+      await o.savePosition(position);
+    } catch (e) {
+      throw new Error(`savePosition: ${describe(e)}`);
+    }
     saved = key;
   }
 
@@ -600,17 +607,28 @@ export function followStore(options: FollowOptions): Follower {
   async function sweepStep(s: Sweep): Promise<void> {
     const from = s.at;
     const before = seq;
+    const began = gaps;
     const run: FollowRun = { prefix, budget: batch };
     if (from !== null) run.from = from;
-    const result = await o.backfill(run);
+    let result: FollowBackfillResult;
+    try {
+      result = await o.backfill(run);
+    } catch (e) {
+      throw new Error(`backfill: ${describe(e)}`);
+    }
     if (
       result === null || typeof result !== "object" ||
       (result.mark !== null && typeof result.mark !== "string")
     ) {
       throw new Error(
-        `backfill answered ${JSON.stringify(result)}, not { mark, records }`,
+        `backfill: it answered ${
+          JSON.stringify(result)
+        }, not { mark, records }`,
       );
     }
+    s.records += Number(result.records) || 0;
+    // A gap came while it ran: its reads may be older than the gap.
+    if (began !== gaps || sweep !== s) return;
     const to = result.mark;
     // Changes seen before this run began, inside what it covered: the run
     // read the store after them, so they are in step.
@@ -621,7 +639,6 @@ export function followStore(options: FollowOptions): Follower {
         (to === null || compareUris(uri, to) <= 0)
       ) pending.delete(uri);
     }
-    s.records += Number(result.records) || 0;
     let done = false;
     if (to === null) {
       if (s.wrapped || s.once) done = true;
@@ -635,9 +652,7 @@ export function followStore(options: FollowOptions): Follower {
     ) {
       done = true;
     } else s.at = to;
-    if (sweep === s && done) sweep = null;
-    if (journal !== null) await persist();
-    else await (o as FollowObserveOptions).saveMark(done ? null : s.at);
+    if (done) sweep = null;
   }
 
   /** Read up to `batch` pending URIs and hand them on. False: it failed. */
@@ -699,35 +714,45 @@ export function followStore(options: FollowOptions): Follower {
   }
 
   function inStep(): boolean {
-    const quiet = sweep === null && pending.size === 0 && inFlight.size === 0;
-    return journal === null ? quiet && observing && !broken : quiet && atEnd;
+    return sweep === null && pending.size === 0 && inFlight.size === 0 &&
+      observing && !broken && (bare || answered);
   }
 
   function release(): void {
     if (!inStep() || waiters.length === 0) return;
-    const ready = waiters.filter((w) => endedTail >= w.tail);
+    const ok = (w: { idles: number }) => !resumable || idles >= w.idles;
+    const ready = waiters.filter(ok);
     if (ready.length === 0) return;
-    waiters = waiters.filter((w) => endedTail < w.tail);
+    waiters = waiters.filter((w) => !ok(w));
     for (const w of ready) w.resolve();
   }
 
-  async function observeLoop(o: FollowObserveOptions): Promise<void> {
-    subscribe(o.store);
-    sweep = newSweep(o.mark, false, "start");
+  async function run(): Promise<void> {
+    open();
     while (!signal.aborted) {
       if (broken) {
-        await pause(o.retry);
+        // A cursor refused is the answer of a supplier that does not
+        // resume: fall back at once. Anything else may be passing.
+        if (!refused) await pause(o.retry);
         if (signal.aborted) break;
-        subscribe(o.store);
-        sweep = newSweep(sweep?.at ?? null, false, "resubscribed");
+        reopen();
       }
       let failed = false;
-      if (sweep !== null) {
+      try {
+        await persist();
+      } catch (e) {
+        lastError = describe(e);
+        failed = true;
+      }
+      const s = sweep;
+      if (!failed && s !== null) {
         try {
-          await sweepStep(sweep);
+          await sweepStep(s);
           lastError = null;
+          // Kept as soon as the run is done, stopping or not.
+          await persist();
         } catch (e) {
-          lastError = `backfill: ${describe(e)}`;
+          lastError = `${describe(e)}`;
           failed = true;
         }
       }
@@ -736,6 +761,13 @@ export function followStore(options: FollowOptions): Follower {
         if (await drainStep()) {
           if (!failed) lastError = null;
         } else failed = true;
+      }
+      freeRoom();
+      try {
+        await persist();
+      } catch (e) {
+        lastError = describe(e);
+        failed = true;
       }
       if (failed) {
         await pause(o.retry);
@@ -744,136 +776,15 @@ export function followStore(options: FollowOptions): Follower {
       release();
       if (sweep === null && pending.size === 0 && !broken) {
         await new Promise<void>((resolve) => {
-          if (signal.aborted || pending.size > 0 || broken) resolve();
-          else wake = resolve;
+          if (signal.aborted || pending.size > 0 || broken || sweep !== null) {
+            resolve();
+          } else wake = resolve;
         });
       }
     }
   }
 
-  /** Journal: sweep the whole prefix, the journal read from `cursor` on. */
-  function sweepFrom(cursor: string, cause: SweepCause): void {
-    tailed = safe = cursor;
-    atEnd = false;
-    sweep = newSweep(null, true, cause);
-  }
-
-  /**
-   * Journal: where to start. The first time, at the journal's newest entry
-   * with a sweep of everything (whatever changes after that entry is in
-   * the journal). Then at the saved cursor, unless the journal no longer
-   * holds the entry after it or is behind it, which takes a sweep too.
-   */
-  async function open(o: FollowJournalOptions): Promise<void> {
-    const j = o.journal;
-    const p = o.position;
-    if (p === null) {
-      const head = await journalHead(o.store, j.prefix);
-      sweepFrom(head ?? journalStart(j.prefix), "start");
-    } else {
-      const page = await tailJournal(o.store, {
-        prefix: j.prefix,
-        after: p.cursor,
-        limit: 1,
-      });
-      let reset = false;
-      if (page.continuous && page.entries.length === 0) {
-        const head = await journalHead(o.store, j.prefix);
-        reset = (head === null ? 0 : seqOf(j.prefix, head)) <
-          seqOf(j.prefix, p.cursor);
-        if (reset) sweepFrom(head ?? journalStart(j.prefix), "reset");
-      }
-      if (!page.continuous) {
-        const first = seqOf(j.prefix, page.entries[0][0]);
-        sweepFrom(seqKey(j.prefix, first - 1), "compacted");
-      } else if (!reset) {
-        tailed = safe = p.cursor;
-        sweep = p.sweeping ? newSweep(p.sweepMark, true, "resumed") : null;
-      }
-    }
-    await persist();
-  }
-
-  /** Journal: read one page of entries into the pending set. */
-  async function tailStep(o: FollowJournalOptions): Promise<void> {
-    const j = o.journal;
-    const tail = ++tails;
-    const page = await tailJournal(o.store, {
-      prefix: j.prefix,
-      after: tailed,
-      limit: batch,
-    });
-    if (!page.continuous) {
-      // The journal let go of entries before this follower read them:
-      // what changed then is known only to a sweep of everything.
-      const first = seqOf(j.prefix, page.entries[0][0]);
-      sweepFrom(seqKey(j.prefix, first - 1), "compacted");
-    }
-    for (const entry of page.entries) note(j.changeOf(entry));
-    tailed = page.last;
-    atEnd = page.end;
-    if (page.end) endedTail = tail;
-  }
-
-  async function journalLoop(o: FollowJournalOptions): Promise<void> {
-    while (!signal.aborted) {
-      try {
-        await open(o);
-        lastError = null;
-        break;
-      } catch (e) {
-        lastError = `journal: ${describe(e)}`;
-        await pause(o.retry);
-      }
-    }
-    while (!signal.aborted) {
-      let failed = false;
-      if (sweep !== null) {
-        try {
-          await sweepStep(sweep);
-          lastError = null;
-        } catch (e) {
-          lastError = `backfill: ${describe(e)}`;
-          failed = true;
-        }
-      }
-      if (signal.aborted) break;
-      // Tail only while the pending set is short, so it stays bounded.
-      if (pending.size < batch) {
-        try {
-          await tailStep(o);
-        } catch (e) {
-          lastError = `journal: ${describe(e)}`;
-          failed = true;
-        }
-      }
-      if (signal.aborted) break;
-      if (pending.size > 0) {
-        if (await drainStep()) {
-          if (!failed) lastError = null;
-        } else failed = true;
-      }
-      if (pending.size === 0 && inFlight.size === 0) safe = tailed;
-      try {
-        await persist();
-      } catch (e) {
-        lastError = `savePosition: ${describe(e)}`;
-        failed = true;
-      }
-      if (failed) {
-        await pause(o.retry);
-        continue;
-      }
-      release();
-      if (sweep === null && pending.size === 0 && atEnd) {
-        await nap(o.journal.poll);
-      }
-    }
-  }
-
-  const running = journal !== null
-    ? journalLoop(journal)
-    : observeLoop(o as FollowObserveOptions);
+  const running = run();
 
   return {
     lag(): FollowLag {
@@ -887,11 +798,11 @@ export function followStore(options: FollowOptions): Follower {
         }
       }
       return {
-        source: o.source,
         observing,
-        cursor: journal === null || saved === null
+        resumable,
+        resume: saved === null
           ? null
-          : (JSON.parse(saved) as JournalPosition).cursor,
+          : (JSON.parse(saved) as FollowPosition).resume,
         sweeps,
         sweepCause: sweep?.cause ?? null,
         pending: uris.size,
@@ -912,12 +823,7 @@ export function followStore(options: FollowOptions): Follower {
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
       if (signal.aborted) throw new Error("the follower is stopped");
       await new Promise<void>((resolve, reject) => {
-        // Journal: in step after a tail that begins from now on.
-        waiters.push({
-          resolve,
-          reject,
-          tail: journal === null ? 0 : tails + 1,
-        });
+        waiters.push({ resolve, reject, idles: idles + 2 });
         release();
         poke();
       });

@@ -1,13 +1,14 @@
 /// <reference lib="deno.ns" />
 /**
- * `followStore` with `source: "journal"`: it follows writes made through
- * any client and in any process, resumes from its cursor without a sweep,
- * and sweeps only when it must: the first time, when the journal has let go
- * of its cursor, when the journal is behind its cursor, and to finish a
+ * `followStore` over a node whose `observe` the store's journal supplies
+ * (`observeJournal`): it follows writes made through any client and in any
+ * process, resumes from its resume point without a sweep, and sweeps only
+ * when the stream says there is a gap: the first time, when the journal
+ * has let go of the cursor, when the journal is behind it; and to finish a
  * sweep that was stopped. Held to `searchConformance` in `follow.test.ts`.
  */
 
-import { assert, assertEquals, assertThrows } from "@std/assert";
+import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import type {
   Output,
   ProtocolInterfaceNode,
@@ -16,7 +17,8 @@ import type {
 import { mapToBytes, SaveClient } from "../clients/mod.ts";
 import { BYTES_ENTITY } from "../entity.ts";
 import type { EntityStore } from "../entity-store.ts";
-import { journalled, seqKey } from "../journal.ts";
+import { journalled, observeJournal, seqKey } from "../journal.ts";
+import { resumePoint, withObserve } from "../observe/mod.ts";
 import { MemoryStore } from "../memory/mod.ts";
 import { SqliteStore } from "../sqlite/store.ts";
 import {
@@ -28,16 +30,18 @@ import {
 import {
   type FollowBackfillResult,
   type Follower,
-  type FollowJournalOptions,
+  type FollowOptions,
+  type FollowPosition,
   type FollowRun,
   followStore,
-  type JournalPosition,
 } from "./follow.ts";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const APP = JOURNAL_LAYOUT.scope;
 const J = JOURNAL_LAYOUT.prefix;
+/** The resume point after entry `seq`. */
+const at = (seq: number) => resumePoint(`${APP}**`, seqKey(J, seq));
 
 async function within<T>(p: Promise<T>, ms: number, what: () => string) {
   let timer: number | undefined;
@@ -68,6 +72,22 @@ async function memoryJournal(retain: number) {
 
 const client = (store: EntityStore) =>
   new SaveClient(mapToBytes, BYTES_ENTITY, store);
+
+/** A client over `store` whose observe the journal supplies. */
+function observed(store: EntityStore, limit = 4): ProtocolInterfaceNode {
+  const plain = client(store);
+  return withObserve(
+    plain,
+    observeJournal({
+      node: plain,
+      journals: [JOURNAL_LAYOUT],
+      changeOf,
+      limit,
+      poll: 5,
+      nudge: null,
+    }),
+  );
+}
 
 async function put(
   node: ProtocolInterfaceNode,
@@ -134,24 +154,22 @@ function sweeping(
 interface Run {
   follower: Follower;
   runs: FollowRun[];
-  positions: JournalPosition[];
+  positions: FollowPosition[];
 }
 
 function follow(
   reader: ProtocolInterfaceNode,
   target: Pick<ProtocolInterfaceNode, "receive">,
-  position: JournalPosition | null,
-  extra: Partial<FollowJournalOptions> = {},
+  position: FollowPosition | null,
+  extra: Partial<FollowOptions> = {},
 ): Run {
   const runs: FollowRun[] = [];
-  const positions: JournalPosition[] = [];
+  const positions: FollowPosition[] = [];
   const follower = followStore({
-    source: "journal",
     store: reader,
     prefix: APP,
     target,
     backfill: sweeping(reader, target, runs),
-    journal: { prefix: J, changeOf, poll: 5 },
     position,
     savePosition: (p) => {
       positions.push(p);
@@ -193,88 +211,72 @@ function assertInStep(
   );
 }
 
-Deno.test("follow journal - every knob is required; none has a default", async () => {
-  const reader = client(await memoryJournal(10));
+Deno.test("follow journal - every knob of observeJournal is required; none has a default", () => {
   const full = {
-    source: "journal" as const,
-    store: reader,
-    prefix: APP,
-    target: index().target,
-    backfill: () => Promise.resolve({ mark: null, records: 0 }),
-    journal: { prefix: J, changeOf, poll: 5 },
-    position: null,
-    savePosition: () => Promise.resolve(),
-    batch: 4,
-    retry: 5,
+    node: client(new MemoryStore()),
+    journals: [JOURNAL_LAYOUT],
+    changeOf,
+    limit: 4,
+    poll: 5,
+    nudge: null,
   };
   for (
     const key of [
-      "source",
-      "store",
-      "prefix",
-      "target",
-      "backfill",
-      "journal",
-      "position",
-      "savePosition",
-      "batch",
-      "retry",
+      "node",
+      "journals",
+      "changeOf",
+      "limit",
+      "poll",
+      "nudge",
     ] as const
   ) {
-    const partial: Partial<FollowJournalOptions> = { ...full };
+    const partial: Partial<typeof full> = { ...full };
     delete partial[key];
     assertThrows(
-      () => followStore(partial as FollowJournalOptions),
+      () => observeJournal(partial as typeof full),
       Error,
       key,
       `without ${key}`,
     );
   }
-  for (const key of ["prefix", "changeOf", "poll"] as const) {
-    const journal: Partial<FollowJournalOptions["journal"]> = {
-      ...full.journal,
-    };
-    delete journal[key];
-    assertThrows(
-      () =>
-        followStore({
-          ...full,
-          journal: journal as FollowJournalOptions["journal"],
-        }),
-      Error,
-      key,
-    );
-  }
-  // A journal inside the followed prefix, a cursor of another journal.
-  assertThrows(
-    () =>
-      followStore({
-        ...full,
-        journal: { ...full.journal, prefix: `${APP}j/` },
-      }),
+});
+
+Deno.test("follow journal - a prefix no journal holds is refused; a narrower one is served", async () => {
+  const store = await memoryJournal(100);
+  const writer = client(store);
+  const reader = observed(store);
+  const stop = new AbortController();
+  const iterate = (locator: string) =>
+    reader.observe([locator], stop.signal)[Symbol.asyncIterator]();
+  await assertRejects(
+    () => iterate("mutable://other/**?cursor=").next(),
     Error,
-    "inside",
+    "no journal",
   );
-  assertThrows(
-    () =>
-      followStore({
-        ...full,
-        position: {
-          cursor: "mutable://elsewhere/0000000000000001",
-          sweeping: false,
-          sweepMark: null,
-        },
-      }),
-    Error,
-    "not an entry",
-  );
+  const narrow = iterate(`${APP}a/**?cursor=`);
+  // A gap, then the resume point at the newest entry.
+  assertEquals((await narrow.next()).value, [
+    `${APP}a/**`,
+    resumePoint(`${APP}a/**`, seqKey(J, 0)),
+  ]);
+  await put(writer, [[`${APP}b/1`, "b"], [`${APP}a/1`, "a"], [
+    `${APP}a/1`,
+    "A",
+  ]]);
+  // Only what lies under it, once per page.
+  assertEquals((await narrow.next()).value, [
+    `${APP}a/1`,
+    resumePoint(`${APP}a/**`, seqKey(J, 3)),
+  ]);
+  stop.abort();
+  await narrow.return?.();
 });
 
 Deno.test("follow journal - writes through two other clients are followed; observe sees neither", async () => {
   const store = await memoryJournal(1000);
   const a = client(store);
   const b = client(store);
-  const reader = client(store);
+  const reader = observed(store);
   const idx = index();
   const { follower } = follow(reader, idx.target, null);
   await caughtUp(follower);
@@ -287,15 +289,19 @@ Deno.test("follow journal - writes through two other clients are followed; obser
   assertInStep(idx.held, await holding(reader));
   assertEquals(idx.held.get(`${APP}a/1`), null);
   const lag = follower.lag();
-  assertEquals([lag.source, lag.sweeps, lag.observing], ["journal", 1, false]);
-  assertEquals(lag.cursor, seqKey(J, 5));
+  assertEquals(
+    [lag.resumable, lag.sweeps, lag.sweepCause, lag.observing],
+    [true, 1, null, true],
+  );
+  assertEquals(lag.resume, at(5));
   await follower.stop();
 
-  // The reader's own observe saw none of it.
+  // A client's own emitter saw none of it.
   const seen: string[] = [];
   const stop = new AbortController();
+  const plain = client(store);
   const listening = (async () => {
-    for await (const uris of reader.observe([`${APP}**`], stop.signal)) {
+    for await (const uris of plain.observe([`${APP}**`], stop.signal)) {
       seen.push(...uris);
     }
   })();
@@ -314,11 +320,14 @@ Deno.test("follow journal - two writer processes, followed from a third", async 
   try {
     const sqlite = new SqliteStore("t", mine.executor);
     await sqlite.provisionEntity(sqlite.entitySupport(BYTES_ENTITY));
-    const reader = client(journalled(sqlite, {
-      journals: [JOURNAL_LAYOUT],
-      entry: journalEntry,
-      retain: 1_000_000,
-    }));
+    const reader = observed(
+      journalled(sqlite, {
+        journals: [JOURNAL_LAYOUT],
+        entry: journalEntry,
+        retain: 1_000_000,
+      }),
+      50,
+    );
     const idx = index();
     // Started first, on an empty store: everything after comes from the tail.
     const { follower, runs } = follow(reader, idx.target, null, { batch: 50 });
@@ -364,7 +373,7 @@ Deno.test("follow journal - two writer processes, followed from a third", async 
     for (const [uri, v] of left) assertEquals(idx.held.get(uri), v, uri);
     assertInStep(idx.held, await holding(reader));
     // 2 writers × (300 writes + 60 deletes), one gap-free sequence.
-    assertEquals(lag.cursor, seqKey(J, 720));
+    assertEquals(lag.resume, at(720));
   } finally {
     mine.close();
   }
@@ -373,7 +382,7 @@ Deno.test("follow journal - two writer processes, followed from a third", async 
 Deno.test("follow journal - a restart resumes from the cursor: no sweep, only what changed", async () => {
   const store = await memoryJournal(1000);
   const writer = client(store);
-  const reader = client(store);
+  const reader = observed(store);
   await put(
     writer,
     Array.from({ length: 40 }, (_, i) => [`${APP}n/${i}`, `v${i}`]),
@@ -384,11 +393,7 @@ Deno.test("follow journal - a restart resumes from the cursor: no sweep, only wh
   assert(one.runs.length > 0, "the first start sweeps");
   await one.follower.stop();
   const saved = one.positions[one.positions.length - 1];
-  assertEquals(saved, {
-    cursor: seqKey(J, 40),
-    sweeping: false,
-    sweepMark: null,
-  });
+  assertEquals(saved, { resume: at(40), sweeping: false, sweepMark: null });
 
   // While no follower runs: rewrites, new records, deletes.
   await put(writer, [[`${APP}n/3`, "three"], [`${APP}n/40`, "new"]]);
@@ -409,13 +414,13 @@ Deno.test("follow journal - a restart resumes from the cursor: no sweep, only wh
       [`${APP}n/7`, null],
     ],
   );
-  assertEquals(lag.cursor, seqKey(J, 44));
+  assertEquals(lag.resume, at(44));
 });
 
 Deno.test("follow journal - a cursor older than retention sweeps everything", async () => {
   const store = await memoryJournal(5);
   const writer = client(store);
-  const reader = client(store);
+  const reader = observed(store);
   await put(
     writer,
     Array.from({ length: 10 }, (_, i) => [`${APP}n/${i}`, `v${i}`]),
@@ -439,7 +444,8 @@ Deno.test("follow journal - a cursor older than retention sweeps everything", as
   assertEquals(two.runs[0].from, undefined, "from the head");
   assertEquals(lag.sweeps, 1);
   assert(sawCause, "the sweep was saved as owed before it ran");
-  assertEquals(lag.cursor, seqKey(J, 19));
+  assertEquals(lag.sweepCause, null);
+  assertEquals(lag.resume, at(19));
   // The sweep lists what is; the delete before retention is the backfill's
   // to take out (a strategy's backfill removes what the store no longer
   // holds). What the journal still had is handed on.
@@ -452,12 +458,12 @@ Deno.test("follow journal - a cursor older than retention sweeps everything", as
 Deno.test("follow journal - a journal behind the cursor sweeps everything", async () => {
   const store = await memoryJournal(100);
   const writer = client(store);
-  const reader = client(store);
+  const reader = observed(store);
   await put(writer, [[`${APP}n/1`, "one"], [`${APP}n/2`, "two"]]);
   const idx = index();
   // A cursor from a journal that is not this one.
   const { follower, runs } = follow(reader, idx.target, {
-    cursor: seqKey(J, 500),
+    resume: at(500),
     sweeping: false,
     sweepMark: null,
   });
@@ -466,14 +472,14 @@ Deno.test("follow journal - a journal behind the cursor sweeps everything", asyn
   await follower.stop();
   assert(runs.length > 0);
   assertEquals(lag.sweeps, 1);
-  assertEquals(lag.cursor, seqKey(J, 2));
+  assertEquals(lag.resume, at(2));
   assertInStep(idx.held, await holding(reader));
 });
 
 Deno.test("follow journal - a sweep stopped midway goes on from its mark, once", async () => {
   const store = await memoryJournal(1000);
   const writer = client(store);
-  const reader = client(store);
+  const reader = observed(store);
   await put(
     writer,
     Array.from(
@@ -502,7 +508,7 @@ Deno.test("follow journal - a sweep stopped midway goes on from its mark, once",
   const saved = one.positions[one.positions.length - 1];
   assertEquals(saved.sweeping, true);
   assertEquals(saved.sweepMark, `${APP}n/07`);
-  assertEquals(saved.cursor, seqKey(J, 20));
+  assertEquals(saved.resume, at(20));
 
   // Behind the mark and past it, while stopped.
   await put(writer, [[`${APP}n/01`, "early"], [`${APP}n/15`, "late"]]);

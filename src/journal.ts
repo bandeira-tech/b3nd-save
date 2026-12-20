@@ -79,6 +79,13 @@ import type { EntityStore } from "./entity-store.ts";
 import type { EntityMeta, EntityRecord } from "./entity.ts";
 import { storageFailure } from "./errors.ts";
 import type { StoreWriteResult } from "./types.ts";
+import {
+  type Nudge,
+  type Observe,
+  parseObserveLocator,
+  resumePoint,
+  waiter,
+} from "./observe/mod.ts";
 
 /** Digits in an entry's sequence number: enough for every safe integer. */
 export const SEQ_DIGITS = 16;
@@ -497,6 +504,145 @@ export async function tailJournal(
     last: entries.length > 0 ? entries[entries.length - 1][0] : after,
     continuous: first === null || first === from + 1,
     end: entries.length < limit,
+  };
+}
+
+// ── Observing through a journal ──────────────────────────────────────
+
+/** What `observeJournal` needs: where the journals are, how to read them. */
+export interface JournalObserveOptions {
+  /** Where the journal is read from: any node over the same database. */
+  node: Pick<ProtocolInterfaceNode, "read">;
+  /**
+   * The journals the store keeps, as given to `journalled`. An observed
+   * prefix is served by the journal whose scope holds it.
+   */
+  journals: JournalLayout[];
+  /** The URI an entry names, read from the entry as `node` answers it. */
+  changeOf: (entry: Output) => string;
+  /** Entries read per tail. */
+  limit: number;
+  /** Milliseconds between looks once a look has reached the newest entry. */
+  poll: number;
+  /** What may wake it before `poll` is up; null: only the poll. */
+  nudge: Nudge | null;
+}
+
+/** The holes' values when `prefix` lies at or under `t`, else null. */
+function covering(t: Template, prefix: string): Map<string, string> | null {
+  const parts = prefix.split("/");
+  const n = t.segments.length - 1;
+  if (parts.length - 1 < n) return null;
+  const filled = new Map<string, string>();
+  for (let i = 0; i < n; i++) {
+    const m = HOLE.exec(t.segments[i]);
+    if (m) {
+      if (parts[i] === "") return null;
+      filled.set(m[1], parts[i]);
+    } else if (parts[i] !== t.segments[i]) return null;
+  }
+  return filled;
+}
+
+/**
+ * `observe` supplied by the store's journal: guarantee `resumable` (see
+ * `./observe/mod.ts`). Observing `<prefix>**?cursor=<entry URI>` yields the
+ * URI each entry after that one names, in sequence order, a page at a
+ * time, each page ending in a resume point at its last entry; then it
+ * looks again every `poll` ms (or when nudged) and yields an idle resume
+ * point each time it finds nothing new. With no cursor or an empty one it
+ * starts at the newest entry, after a gap. A cursor the journal no longer
+ * holds (retention let it go), one past the newest entry (a journal
+ * cleared), or one that is not an entry of this journal is answered with
+ * a gap and the oldest entry kept.
+ *
+ * A URI changed twice within a page is yielded once. Across a resume it
+ * may be yielded again (at least once); never skipped.
+ */
+export function observeJournal(options: JournalObserveOptions): Observe {
+  const who = "observeJournal";
+  const o = options ?? ({} as JournalObserveOptions);
+  if (!o.node || typeof o.node.read !== "function") {
+    throw new Error(`${who}: node is required, with read`);
+  }
+  const layouts = compile(o.journals);
+  if (typeof o.changeOf !== "function") {
+    throw new Error(`${who}: changeOf is required`);
+  }
+  if (!Number.isInteger(o.limit) || o.limit < 1) {
+    throw new Error(`${who}: limit must be a whole number above 0`);
+  }
+  if (typeof o.poll !== "number" || !(o.poll >= 0)) {
+    throw new Error(`${who}: poll must be milliseconds, 0 or more`);
+  }
+  if (
+    o.nudge === undefined || (o.nudge !== null && typeof o.nudge !== "function")
+  ) {
+    throw new Error(`${who}: nudge is required (null: only the poll)`);
+  }
+  const { node, changeOf, limit } = o;
+
+  function journalOf(prefix: string): string {
+    for (const { scope, prefix: at } of layouts) {
+      const values = covering(scope, prefix);
+      if (values !== null) return fill(at, values);
+    }
+    throw new Error(`${who}: no journal's scope holds ${prefix}`);
+  }
+
+  return async function* (locators, signal) {
+    if (locators.length !== 1) {
+      throw new Error(`${who}: observe one locator at a time`);
+    }
+    const { pattern, prefix, cursor } = parseObserveLocator(locators[0]);
+    const at = journalOf(prefix);
+    const wait = waiter(o.poll, o.nudge, signal);
+    const head = async () => (await journalHead(node, at)) ?? journalStart(at);
+
+    let after: string;
+    let from: number | null = null;
+    if (cursor !== null && cursor !== "") {
+      try {
+        from = seqOf(at, cursor);
+      } catch {
+        from = null;
+      }
+    }
+    if (from === null) {
+      after = await head();
+      yield [pattern, resumePoint(pattern, after)];
+    } else after = cursor!;
+
+    let first = from !== null;
+    while (!signal.aborted) {
+      const page = await tailJournal(node, { prefix: at, after, limit });
+      const batch: string[] = [];
+      if (!page.continuous) batch.push(pattern);
+      else if (first && page.entries.length === 0) {
+        // Nothing after the cursor: a journal behind it was cleared.
+        const newest = await head();
+        if (seqOf(at, newest) < from!) {
+          after = newest;
+          yield [pattern, resumePoint(pattern, after)];
+          first = false;
+          continue;
+        }
+      }
+      first = false;
+      const seen = new Set<string>();
+      for (const entry of page.entries) {
+        const uri = changeOf(entry);
+        if (uri.startsWith(prefix) && !seen.has(uri)) {
+          seen.add(uri);
+          batch.push(uri);
+        }
+      }
+      after = page.last;
+      if (batch.length > 0 || page.end) {
+        yield [...batch, resumePoint(pattern, after)];
+      }
+      if (page.end) await wait();
+    }
   };
 }
 

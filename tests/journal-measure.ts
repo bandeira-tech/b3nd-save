@@ -7,8 +7,9 @@
  *   2. the first follow: no position, so it sweeps everything;
  *   3. stop, change K records (rewrites and deletes), restart from the
  *      saved position: the journal is tailed from the cursor;
- *   4. change K more, restart sweeping (`source: "observe"`, which sweeps
- *      the whole prefix on every start).
+ *   4. change K more, restart sweeping (observing the client's emitter,
+ *      which refuses a cursor, so the follower sweeps the whole prefix on
+ *      every start).
  *
  * Rows are every row the follower's SQLite connection handed back (the
  * records, the journal, the FTS tables), counted at the executor. The
@@ -20,13 +21,14 @@
 import type { Output } from "@bandeira-tech/b3nd-core/types";
 import { mapToBytes, SaveClient } from "../src/clients/mod.ts";
 import { BYTES_ENTITY } from "../src/entity.ts";
-import { journalled } from "../src/journal.ts";
+import { journalled, observeJournal } from "../src/journal.ts";
+import { withObserve } from "../src/observe/mod.ts";
 import { SqliteStore } from "../src/sqlite/store.ts";
 import {
   alreadyKept,
   type Follower,
+  type FollowPosition,
   followStore,
-  type JournalPosition,
 } from "../src/search/follow.ts";
 import {
   backfillFts,
@@ -179,14 +181,23 @@ async function measure(n: number) {
         },
       };
     };
-    let position: JournalPosition | null = null;
+    let position: FollowPosition | null = null;
+    const journalReader = withObserve(
+      reader,
+      observeJournal({
+        node: reader,
+        journals: [JOURNAL_LAYOUT],
+        changeOf,
+        limit: BATCH,
+        poll: 50,
+        nudge: null,
+      }),
+    );
     const fromJournal = () => {
       const c = common();
       const follower = followStore({
         ...c.knobs,
-        source: "journal",
-        store: reader,
-        journal: { prefix: JOURNAL_LAYOUT.prefix, changeOf, poll: 50 },
+        store: journalReader,
         position,
         savePosition: (p) => {
           position = p;
@@ -199,10 +210,9 @@ async function measure(n: number) {
       const c = common();
       const follower = followStore({
         ...c.knobs,
-        source: "observe",
         store: reader,
-        mark: null,
-        saveMark: () => Promise.resolve(),
+        position: null,
+        savePosition: () => Promise.resolve(),
       });
       return { follower, runs: c.count };
     };
