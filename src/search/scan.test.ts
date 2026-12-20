@@ -127,19 +127,47 @@ Deno.test("searchable: the check passes over the SQLite store, in any order", as
   }
 });
 
+/** A node that answers every listing with its first two rows swapped. */
+function swapping(inner: ProtocolInterfaceNode): ProtocolInterfaceNode {
+  return {
+    ...inner,
+    receive: (outputs) => inner.receive(outputs),
+    read: async <T = unknown>(locators: string[]) => {
+      const answers = await inner.read<T>(locators);
+      return answers.map(([locator, answer]): Output<T> => {
+        if (!Array.isArray(answer) || answer.length < 3) {
+          return [locator, answer];
+        }
+        const rows = [...answer];
+        [rows[0], rows[1]] = [rows[1], rows[0]];
+        return [locator, rows as T];
+      });
+    },
+  };
+}
+
 Deno.test("searchable: a node that does not list in code-point order is refused, not trusted", async () => {
-  // The memory store sorts with localeCompare, which puts "u_9" before
-  // "u1"; code-point order puts it after.
-  const node = searchable(await memoryNode(), { ordered: true });
+  const node = searchable(swapping(await memoryNode()), { ordered: true });
   await node.receive(asBytes([
     ["mutable://m/u1/a", { t: "ana" }],
-    ["mutable://m/u_9/a", { t: "ana" }],
+    ["mutable://m/u2/a", { t: "ana" }],
+    ["mutable://m/u3/a", { t: "ana" }],
   ]));
   await assertRejects(
     () => node.read(["mutable://m/**?fn=find&search=ana"]),
     Error,
     "not code-point order",
   );
+});
+
+Deno.test("searchable: the memory store lists in code-point order, so it may be trusted", async () => {
+  // "u_9" sorts after "u1" by code point and before it by locale.
+  for (const seed of SEEDS) {
+    await searchConformance(
+      async (textOf) => subject(await memoryNode(), textOf, { ordered: true }),
+      { seed, globs: true },
+    );
+  }
 });
 
 /** A node that keeps what it was asked, round by round. */

@@ -19,12 +19,15 @@
  *
  *   - `ordered: true`: the node lists a region in code-point order of URI
  *     when asked with `sortBy=uri`, and its cursor means "after" in that
- *     order (the SQLite store in a UTF-8 database does). Then the walk
+ *     order (the SQLite store in a UTF-8 database does, and so does every
+ *     store that orders a listing through `applyReadParams`, memory among
+ *     them). Then the walk
  *     starts at the cursor and stops as soon as it holds `limit + 1`
  *     matches, so a dense search reads about as many records as it
  *     answers. A page that comes back out of that order is refused.
  *   - otherwise (the default): the node may list in any order it pages
- *     consistently (the memory store sorts with `localeCompare`). Then no
+ *     consistently (a node across the network, whose order is not known).
+ *     Then no
  *     record can be ruled out before it is read, so every search reads its
  *     whole region and keeps the first `limit + 1` matches in code-point
  *     order. Exact, and as costly as the region.
