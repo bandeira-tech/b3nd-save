@@ -11,7 +11,7 @@ import { SqliteStore } from "../sqlite/store.ts";
 import type { SqliteExecutor, SqliteExecutorResult } from "../sqlite/mod.ts";
 import { nodeKeys, type OrderedKeys } from "../template/seek.ts";
 import { searchConformance } from "./conformance.ts";
-import { listedKeys, postingSearch } from "./posting-search.ts";
+import { postingSearch } from "./posting-search.ts";
 import {
   compileLayout,
   indexing,
@@ -152,7 +152,7 @@ const BY_ACCOUNT: PostingLayout = {
 Deno.test("postings - conformance on a memory node", async () => {
   for (const seed of [1, 2, 3, 4]) {
     const { found } = await searchConformance(async (textOf) => {
-      const s = subject(await memoryNode(), BY_ORG, textOf, listedKeys);
+      const s = subject(await memoryNode(), BY_ORG, textOf, nodeKeys);
       return { write: s.write, read: s.read };
     }, { seed, globs: true });
     assert(found > 0);

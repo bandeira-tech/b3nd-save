@@ -35,8 +35,8 @@ import type {
   Output,
   ProtocolInterfaceNode,
 } from "@bandeira-tech/b3nd-core/types";
-import { arrayKeys, type OrderedKeys, sortKeys } from "../template/seek.ts";
-import { TemplateError, upperBound } from "../template/template.ts";
+import type { OrderedKeys } from "../template/seek.ts";
+import { upperBound } from "../template/template.ts";
 import {
   answerPage,
   compareUris,
@@ -59,9 +59,8 @@ import {
 
 export interface PostingSearchOptions extends PostingLayout {
   /**
-   * How to read keys in order from a node: `nodeKeys` for a node whose
-   * listings run in code-point order from a cursor (SQLite),
-   * `listedKeys` for one that does not.
+   * How to read keys in code-point order from a node: `nodeKeys`, or a
+   * store's own seek. Keys answered out of order are refused.
    */
   keys: (node: ProtocolInterfaceNode) => OrderedKeys;
   /** Most keys asked for in one question. Default 256. */
@@ -118,37 +117,6 @@ function coalesce(inner: ProtocolInterfaceNode): ProtocolInterfaceNode {
     },
     observe: (locators, signal) => inner.observe(locators, signal),
     status: () => inner.status(),
-  };
-}
-
-/**
- * Keys in order from a node that lists, but not in code-point order from
- * a cursor (the memory store sorts with `localeCompare`). Each stretch
- * under one `under` is listed whole once, sorted here, and answered from
- * that. Exact, and as costly as the node's listing.
- */
-export function listedKeys(node: ProtocolInterfaceNode): OrderedKeys {
-  const lists = new Map<string, Promise<OrderedKeys>>();
-  return async (range) => {
-    const { under } = range;
-    if (/[*?#]/.test(under)) {
-      throw new TemplateError(
-        `A listing locator reads "*", "?" and "#" as its own marks, so keys under ${under} cannot be asked for through a node's read`,
-      );
-    }
-    let list = lists.get(under);
-    if (list === undefined) {
-      list = node.read<unknown>([`${under}?fn=find&format=uris`]).then(
-        ([[, answer]]) =>
-          arrayKeys(sortKeys(
-            (Array.isArray(answer) ? answer : []).filter((
-              key,
-            ): key is string => typeof key === "string"),
-          )),
-      );
-      lists.set(under, list);
-    }
-    return (await list)(range);
   };
 }
 
