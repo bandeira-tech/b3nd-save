@@ -336,6 +336,167 @@ order.
 Wall times are a local container on one virtual machine; compare rows within a
 table, not across them.
 
+### Omnibar
+
+An omnibar sends one `read` per keystroke, holding one search locator per grant
+the user's key holds, each with `limit=5`. `tests/search-omnibar-measure.ts`
+measures every way of answering on one fixture. The 16,302-record fixture above
+is not in this repository, so this one is built to its description: 16,302
+records under one org. One tenant holds 5,000 records (2,000 notes, 3,000
+events) and 3,000 sibling leaves of its events that no search reads. Each of 40
+other members holds 200 (80 notes, 60 events, 60 sibling leaves), and a shared
+folder holds 302. Words are drawn as in the other measures, with a person's name
+in every note and event and a date in each.
+
+- **Batches.** One locator is the tenant's notes. Five add the tenant's events,
+  the shared folder, a glob over the whole org, and one other member's notes.
+  Twenty and fifty add other members' notes and events.
+- **Typing.** Each keystroke adds a letter, in four roles: a name (`G` …
+  `Gesum`), a topic then a name (`s` … `stos Ga`), a date (`2` … `2026-03`), and
+  a word that 3 of the tenant's notes say and about half of everyone else's
+  notes say (`q` … `quorvex`: rare here, dense elsewhere).
+- **Runs.** Each run types the whole sequence, one read per keystroke: 30 runs
+  after 3 to warm. Rows are asked for (`format=records` on the templates). Every
+  answer was checked against `matches` before it was timed.
+- **Where it ran.** Scan, FTS5 and postings ran in the measuring process over an
+  in-memory SQLite store, as inside a Durable Object. Elasticsearch 8.15 and
+  Neo4j 5.26 ran in local containers on one virtual machine, over HTTP on the
+  loopback address, and read their rows from the same SQLite store. The
+  Elasticsearch cluster was shared with other agents' runs, so its p95 may carry
+  their load.
+
+p50 / p95 ms per keystroke, typing a name. `*` marks a p95 above 50 ms, a line
+proposed for an omnibar, not a requirement anyone set. FTS5 is shown without
+prefix lists and with `prefixes: [1, 2, 3]` (see
+[OPERATING](OPERATING.md#short-searches)); postings use heads 1, 2, 3 and
+whole-word lists, under one partition per org.
+
+| way of answering            | locators | `G`         | `Ge`        | `Ges`       | `Gesu`      | `Gesum`     |
+| --------------------------- | -------- | ----------- | ----------- | ----------- | ----------- | ----------- |
+| scan                        | 1        | 0.2 / 0.2   | 0.6 / 0.6   | 3.4 / 3.6   | 5.0 / 5.5   | 4.9 / 5.2   |
+| scan                        | 5        | 0.9 / 1.0   | 3.1 / 3.3   | 14.7 / 15.9 | 18.9 / 20.5 | 18.9 / 20.8 |
+| scan                        | 20       | 4.6 / 5.4   | 9.9 / 11.3  | 23.6 / 27.1 | 28.2 / 31.9 | 27.7 / 31.0 |
+| scan                        | 50       | 10.9 / 11.5 | 21.7 / 23.2 | 39.7 / 42.5 | 44.3 / 48.6 | 44.2 / 46.0 |
+| FTS5                        | 1        | 0.7 / 0.8   | 0.3 / 0.4   | 0.3 / 0.4   | 0.1 / 0.2   | 0.1 / 0.2   |
+| FTS5                        | 5        | 3.7 / 3.9   | 1.9 / 2.2   | 2.0 / 2.1   | 1.3 / 1.4   | 1.3 / 1.4   |
+| FTS5                        | 20       | 14.8 / 19.3 | 4.8 / 7.4   | 3.0 / 4.1   | 2.2 / 3.2   | 2.2 / 2.8   |
+| FTS5                        | 50       | 35.4 / 36.3 | 10.3 / 10.8 | 4.7 / 5.2   | 3.7 / 4.2   | 3.7 / 4.1   |
+| FTS5, `prefixes: [1, 2, 3]` | 1        | 0.2 / 0.2   | 0.2 / 0.3   | 0.3 / 0.7   | 0.2 / 0.4   | 0.2 / 0.3   |
+| FTS5, `prefixes: [1, 2, 3]` | 5        | 0.8 / 0.9   | 1.2 / 1.3   | 1.8 / 2.0   | 1.3 / 1.4   | 1.3 / 1.6   |
+| FTS5, `prefixes: [1, 2, 3]` | 20       | 3.0 / 3.8   | 2.5 / 3.1   | 2.6 / 3.1   | 2.2 / 2.6   | 2.2 / 2.7   |
+| FTS5, `prefixes: [1, 2, 3]` | 50       | 8.0 / 9.0   | 5.9 / 6.7   | 4.3 / 4.9   | 4.1 / 4.7   | 4.1 / 4.4   |
+| postings                    | 1        | 0.2 / 0.3   | 0.2 / 0.3   | 0.2 / 0.3   | 0.3 / 0.4   | 0.3 / 0.4   |
+| postings                    | 5        | 1.0 / 1.2   | 1.0 / 1.8   | 0.8 / 0.9   | 1.0 / 1.0   | 0.9 / 1.0   |
+| postings                    | 20       | 5.2 / 6.7   | 3.9 / 4.8   | 2.1 / 3.7   | 2.2 / 2.8   | 2.2 / 4.0   |
+| postings                    | 50       | 12.2 / 16.8 | 8.9 / 13.9  | 4.4 / 7.9   | 4.2 / 5.7   | 4.0 / 5.8   |
+| Elasticsearch               | 1        | 0.9 / 1.2   | 0.9 / 1.3   | 0.9 / 3.7   | 0.9 / 1.1   | 0.9 / 1.1   |
+| Elasticsearch               | 5        | 1.3 / 1.8   | 1.4 / 1.7   | 1.2 / 1.5   | 1.1 / 1.7   | 1.1 / 1.8   |
+| Elasticsearch               | 20       | 4.0 / 5.8   | 3.3 / 4.5   | 2.2 / 3.0   | 2.0 / 2.7   | 2.0 / 2.6   |
+| Elasticsearch               | 50       | 9.4 / 11.0  | 7.2 / 10.6  | 4.3 / 9.0   | 3.7 / 5.2   | 3.5 / 4.4   |
+| Neo4j                       | 1        | 2.3 / 3.4   | 1.9 / 2.4   | 1.7 / 2.6   | 1.8 / 2.9   | 1.7 / 2.4   |
+| Neo4j                       | 5        | 1.9 / 2.7   | 3.7 / 6.3   | 1.7 / 2.6   | 1.6 / 2.5   | 1.5 / 2.2   |
+| Neo4j                       | 20       | 3.8 / 5.1   | 6.0 / 8.9   | 3.6 / 4.4   | 3.1 / 4.6   | 2.9 / 3.8   |
+| Neo4j                       | 50       | 6.0 / 7.3   | 8.8 / 10.8  | 6.6 / 8.4   | 5.2 / 6.1   | 5.3 / 6.1   |
+
+At 50 locators, the costliest keystroke of each other role: p50 / p95 ms, rows
+answered, and what was examined. For scan, FTS5 and postings that is SQLite rows
+read; for Elasticsearch, docs its queries iterated (profile API); for Neo4j, db
+hits (`PROFILE`).
+
+| way of answering            | 1 letter (`s`)                | dense word (`2026`)           | two words (`stos Ga`)      | rare here, dense elsewhere (`quorvex`) |
+| --------------------------- | ----------------------------- | ----------------------------- | -------------------------- | -------------------------------------- |
+| scan                        | 9.9 / 10.6; 250; 1,434        | 9.0 / 10.1; 245; 968          | 68.5 / 76.2\*; 17; 14,702  | 73.5 / 78.3\*; 123; 15,666             |
+| FTS5                        | 63.2 / 65.7\*; 250; 2,795     | 42.8 / 45.3; 245; 3,765       | 14.5 / 15.0; 17; 104       | 16.8 / 19.7; 123; 6,216                |
+| FTS5, `prefixes: [1, 2, 3]` | 8.0 / 9.1; 250; 2,795         | 42.7 / 45.2; 245; 3,765       | 4.3 / 4.8; 17; 104         | 16.7 / 18.0; 123; 6,216                |
+| postings                    | 10.7 / 15.7; 250; 1,132       | 12.1 / 14.3; 245; 1,128       | 40.3 / 54.0\*; 17; 3,618   | 6.4 / 8.3; 123; 562                    |
+| Elasticsearch               | 10.8 / 12.9; 250; 350 docs    | 7.2 / 9.4; 245; 689 docs      | 4.4 / 7.3; 17; 69 docs     | 5.2 / 9.1; 123; 420 docs               |
+| Neo4j                       | 6.3 / 7.9; 250; 5,451 db hits | 24.7 / 32.1; 245; 44,878 hits | 6.4 / 8.8; 17; 14,057 hits | 11.7 / 16.8; 123; 20,772 hits          |
+
+Over every keystroke and batch size measured, these crossed 50 ms p95:
+
+- **scan**: the rare-here word from 5 locators up (60.0 to 73.5 ms p50), and
+  `stos Ga` at 20 and 50. A word few records in a region hold has the scan read
+  the whole region: 15,666 rows for `quorvex` at 50 locators.
+- **FTS5 without prefix lists**: one letter (`s`, and the `0` of `2026-0`) and
+  the dates at 50 locators. With `prefixes: [1, 2, 3]` nothing crossed it; the
+  costliest keystroke was a dense 4-letter word, `2026` (42.7 / 45.2 ms at 50),
+  which the prefix lists do not reach.
+- **postings**: `stos G` and `stos Ga` at 50 locators (59.4 and 54.0 ms p95). A
+  4-letter word is longer than its longest head, and the whole-word lists are
+  read only for a search over a whole partition, so under one member's folder it
+  is read from its 3-letter head list and checked against leaves.
+- **Elasticsearch and Neo4j**: nothing. Elasticsearch's costliest keystroke was
+  8.3 / 13.4 ms, Neo4j's 30.0 / 44.3 ms (`2` at 20 locators).
+
+Neo4j's costliest case here is a dense word under a small folder, not the
+rare-here word. The shared folder holds 302 docs and none is dated. The walk
+passes 256 of them without a match and then goes on from the words, which reads
+every edge of `2026`: 44,878 db hits for 50 locators.
+
+Two changes came out of this measure, each checked by `searchConformance`.
+
+- **Neo4j** (`neo4j.ts`). Its plan is cached per size of the batch, and for a
+  batch of one the planner met `USING INDEX` with a scan of every word; the
+  seeks now say `USING INDEX SEEK`. Each term's edge count is now read once per
+  round for the whole batch, where it was read once per locator. Before and
+  after, db hits and p50 / p95 ms:
+
+  | keystroke                                      | before               | after               |
+  | ---------------------------------------------- | -------------------- | ------------------- |
+  | `Gesum`, 1 locator                             | 15,660; 7.6 / 10.1   | 185; 1.7 / 2.4      |
+  | `quorvex`, 1 locator (rare here)               | 35,028; 9.9 / 16.9   | 3,973; 4.5 / 6.1    |
+  | `G`, 50 locators                               | 83,372; 16.9 / 19.1  | 4,041; 6.0 / 7.3    |
+  | `s`, 50 locators                               | 167,592; 30.7 / 37.9 | 5,451; 6.3 / 7.9    |
+  | `stos G`, 50 locators                          | 96,590; 19.7 / 27.3  | 15,152; 6.9 / 9.8   |
+  | `2`, 5 locators (the dense word, small folder) | 51,092; 21.5 / 29.2  | 57,861; 24.6 / 41.8 |
+
+  The last row is the dense word under a small folder, which this change does
+  not reach. Its second round asks about one locator, and profiled alone after
+  the change that round read 49,369 db hits once and 59,963 another time: the
+  plan Neo4j keeps for it varies. On the graph's own measure above (10,000
+  records), single searches read the same db hits as before, and the ten owners
+  in one read 2,277 instead of 2,754.
+- **FTS5** (`fts5.ts`). `provisionFtsSearch` takes `prefixes`, the search-word
+  lengths FTS5 keeps a prefix list for. It is required, and `[]` keeps none. At
+  50 locators, `s` went from 63.2 / 65.7 ms to 8.0 / 9.1, and `G` from 35.4 /
+  36.3 to 8.0 / 9.0. The database holding the index grew from 3.19 to 4.13 MB.
+
+#### Every member as large as the tenant
+
+The same measure with `--org=typical` gives each of the 41 members what the
+tenant holds: 328,302 records, 205,302 of them searchable. It ran after both
+changes above, with 15 runs per sequence after 3 to warm. Scan and postings were
+not run at this size. p50 / p95 ms:
+
+| way of answering            | locators | `G`             | `Gesum`       | `s`             | `stos Ga`       | `2026`          | `quorvex`           |
+| --------------------------- | -------- | --------------- | ------------- | --------------- | --------------- | --------------- | ------------------- |
+| FTS5                        | 1        | 8.5 / 8.7       | 0.3 / 0.4     | 15.0 / 15.3     | 3.6 / 4.0       | 12.3 / 12.8     | 2.5 / 2.7           |
+| FTS5                        | 5        | 42.8 / 44.5     | 4.8 / 7.5     | 93.7 / 96.7\*   | 36.8 / 48.3     | 89.0 / 108.6\*  | 44.7 / 52.9\*       |
+| FTS5                        | 50       | 428.1 / 435.0\* | 23.9 / 24.8   | 861.1 / 984.7\* | 212.7 / 256.5\* | 666.6 / 763.5\* | 162.6 / 170.5\*     |
+| FTS5, `prefixes: [1, 2, 3]` | 1        | 0.2 / 0.2       | 0.3 / 0.3     | 0.2 / 0.2       | 0.3 / 0.4       | 12.2 / 13.1     | 2.5 / 2.6           |
+| FTS5, `prefixes: [1, 2, 3]` | 5        | 1.1 / 1.1       | 4.6 / 4.8     | 1.3 / 1.3       | 5.6 / 5.7       | 87.9 / 104.0\*  | 44.9 / 50.9\*       |
+| FTS5, `prefixes: [1, 2, 3]` | 50       | 8.4 / 10.7      | 24.1 / 28.8   | 9.3 / 12.4      | 20.4 / 23.9     | 667.5 / 683.8\* | 163.6 / 199.9\*     |
+| Elasticsearch               | 1        | 0.9 / 1.5       | 0.9 / 1.4     | 0.8 / 0.9       | 0.8 / 1.0       | 0.7 / 0.9       | 0.7 / 0.8           |
+| Elasticsearch               | 5        | 1.4 / 1.6       | 1.3 / 1.4     | 1.4 / 1.6       | 1.3 / 1.5       | 1.3 / 1.7       | 0.9 / 1.1           |
+| Elasticsearch               | 50       | 10.9 / 11.8     | 6.5 / 7.6     | 15.5 / 30.3     | 6.7 / 9.5       | 6.7 / 8.8       | 4.4 / 10.2          |
+| Neo4j                       | 1        | 5.8 / 7.4       | 5.1 / 7.6     | 9.1 / 9.4       | 6.9 / 8.1       | 1.1 / 1.3       | 38.7 / 43.5         |
+| Neo4j                       | 5        | 4.9 / 6.9       | 8.3 / 11.0    | 8.5 / 10.7      | 11.5 / 16.1     | 365.6 / 427.8\* | 149.4 / 172.0\*     |
+| Neo4j                       | 50       | 9.9 / 14.5      | 60.8 / 76.7\* | 13.1 / 14.5     | 80.2 / 94.7\*   | 380.1 / 465.8\* | 1,000.2 / 1,019.2\* |
+
+- **Elasticsearch** grew least: its highest p50 was `s` at 50 locators, 15.5 /
+  30.3 ms, and the rare-here word iterated 420 docs at 50 locators, as on the
+  smaller fixture. One keystroke had a p95 of 160.8 ms (`stos G` at 20 locators,
+  p50 4.6), on the shared cluster.
+- **FTS5** with prefix lists kept one- to three-letter words cheap. A word of
+  four letters or more is still merged once per locator, and here such words are
+  held by tens of thousands of records or more: `2026` took 667.5 ms p50 at 50
+  locators, and `quorvex` 163.6.
+- **Neo4j**'s weak case grew with the batch. A locator whose folder does not
+  hold a word that is dense elsewhere (another member's events, for `quorvex`)
+  walks 256 docs, then reads every edge of the word, and each such locator reads
+  them again: 2,184,204 db hits and 1,000.2 ms p50 for `quorvex` at 50 locators,
+  and 822,478 db hits for `2026`.
+
 ## Doors
 
 A search answers inside its locator's literal prefix and nowhere else:

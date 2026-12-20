@@ -277,16 +277,27 @@ CALL (row) {
  * same reason the docs reached from the words carry no label: with one,
  * the planner seeks the whole range on `Doc.key` too and joins the two.
  * Only a doc says a word, so nothing else is reached.
+ *
+ * Each term's edge count is read once per round (`$terms`, every term of
+ * the batch once), not once per locator: an omnibar asks the same words
+ * under every root, and a one-letter term starts hundreds of words.
+ *
+ * The seeks say `USING INDEX SEEK`, not `USING INDEX`: the plan is cached
+ * per size of `$asks`, and for a batch of one the planner met the plain
+ * hint with a scan of every word (15,400 db hits where the seek took 185).
  */
 const SEARCH_CYPHER = `
+UNWIND $terms AS t
+CALL (t) {
+  MATCH (w:Word) WHERE w.w STARTS WITH t
+  RETURN sum(COUNT { (w)<-[:SAYS]-() }) AS df
+}
+WITH collect({ t: t, df: df }) AS counts
 UNWIND $asks AS ask
-CALL (ask) {
-  UNWIND ask.terms AS t
-  CALL (t) {
-    MATCH (w:Word) WHERE w.w STARTS WITH t
-    RETURN sum(COUNT { (w)<-[:SAYS]-() }) AS df
-  }
-  WITH t, df ORDER BY df ASC LIMIT 1
+CALL (ask, counts) {
+  UNWIND counts AS c
+  WITH c WHERE c.t IN ask.terms
+  WITH c.t AS t, c.df AS df ORDER BY df ASC LIMIT 1
   RETURN t AS rarest, df AS rare
 }
 WITH ask, rarest, rare, CASE
@@ -297,7 +308,7 @@ WITH ask, mode,
   CASE mode WHEN 'words' THEN rarest END AS start,
   CASE mode WHEN 'walk' THEN ask.to ELSE ask.from END AS walkTo
 CALL (ask, start) {
-  MATCH (w:Word) USING INDEX w:Word(w) WHERE w.w STARTS WITH start
+  MATCH (w:Word) USING INDEX SEEK w:Word(w) WHERE w.w STARTS WITH start
   MATCH (w)<-[:SAYS]-(d)
   WITH DISTINCT d
   WHERE d.key >= ask.from AND d.key < ask.to
@@ -307,7 +318,7 @@ CALL (ask, start) {
   RETURN collect(uri) AS byWords
 }
 CALL (ask, walkTo) {
-  MATCH (d:Doc) USING INDEX d:Doc(key)
+  MATCH (d:Doc) USING INDEX SEEK d:Doc(key)
   WHERE d.key >= ask.from AND d.key < walkTo
   WITH d ORDER BY d.key ASC LIMIT $budget
   WITH d WHERE all(t IN ask.terms WHERE any(v IN d.words WHERE v STARTS WITH t))
@@ -317,7 +328,7 @@ CALL (ask, walkTo) {
 WITH ask, mode, byWords, byWalk,
   CASE WHEN size(byWalk) < $take THEN walkTo ELSE ask.from END AS scanTo
 CALL (ask, scanTo) {
-  MATCH (d:Doc) USING INDEX d:Doc(key)
+  MATCH (d:Doc) USING INDEX SEEK d:Doc(key)
   WHERE d.key >= ask.from AND d.key < scanTo
   WITH d.key AS key ORDER BY key ASC LIMIT $budget
   RETURN count(key) AS scanned, max(key) AS last
@@ -516,6 +527,7 @@ export function neo4jSearch(
         Math.max(...live.map((p) => p.need - p.kept.length)),
       );
       const rows = await executor.run(SEARCH_CYPHER, {
+        terms: [...new Set(live.flatMap((p) => p.asked.search.terms))],
         asks: live.map((p, i) => ({
           i,
           terms: p.asked.search.terms,

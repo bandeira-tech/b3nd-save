@@ -4,7 +4,7 @@
  * Durable Object SQLite carry. It is a node in front of the node that keeps
  * the records:
  *
- *     provisionFtsSearch(executor, "notes_search");
+ *     provisionFtsSearch(executor, "notes_search", { prefixes: [1, 2, 3] });
  *     const node = ftsSearch(inner, {
  *       executor,
  *       textOf: jsonText,
@@ -142,7 +142,13 @@ import {
   refuseOrder,
   relevance,
 } from "./rank.ts";
-import { matchesWords, SearchError, type TextOf, words } from "./text.ts";
+import {
+  matchesWords,
+  MAX_WORD,
+  SearchError,
+  type TextOf,
+  words,
+} from "./text.ts";
 
 /** Written in front of every word, in the index and in each query. */
 export const WORD_MARK = "w";
@@ -232,12 +238,57 @@ function tables(table: string): Tables {
  */
 export const FTS_LAYOUT = 2;
 
+/** How the index's tables are made. */
+export interface FtsSchemaOptions {
+  /**
+   * Lengths of search word, in letters, that the engine keeps a prefix
+   * index for (FTS5's `prefix` option). Required: `[]` keeps none.
+   *
+   * A search word of one of these lengths is read from one list. Any other
+   * is answered by merging the list of every word it starts, once per
+   * locator: one or two letters start hundreds of words. On the omnibar
+   * fixture (`tests/search-omnibar-measure.ts`), 50 locators of one letter
+   * took 35 to 63 ms p50 with none and 8 ms with `[1, 2, 3]`; the database
+   * holding the index grew from 3.19 to 4.13 MB (its FTS5 data from 0.35 to
+   * 0.80 MB). A longer word that many records hold is still merged once per
+   * locator (`2026`: 43 ms p50 for 50 locators either way). Answers are the
+   * same with or without.
+   *
+   * Asked of a new index only: tables already there are left as they are.
+   * To change it, drop the index's tables, provision again and fill it
+   * with `backfillFts`.
+   */
+  prefixes: number[];
+}
+
+/** FTS5's `prefix` option: each word is indexed with `WORD_MARK` in front. */
+function prefixOption(options: FtsSchemaOptions, who: string): string {
+  const prefixes = options?.prefixes;
+  if (
+    !Array.isArray(prefixes) ||
+    prefixes.some((k) => !Number.isInteger(k) || k < 1 || k > MAX_WORD)
+  ) {
+    throw new Error(
+      `${who}: prefixes must be a list of word lengths from 1 to ${MAX_WORD} (or [] for none); got ${
+        JSON.stringify(prefixes)
+      }`,
+    );
+  }
+  const sizes = [...new Set(prefixes)].sort((a, b) => a - b)
+    .map((k) => k + WORD_MARK.length);
+  return sizes.length === 0 ? "" : `, prefix='${sizes.join(" ")}'`;
+}
+
 /** The statements that make the index's two tables, if they are not there. */
-export function ftsSearchSchema(table: string): string[] {
+export function ftsSearchSchema(
+  table: string,
+  options: FtsSchemaOptions,
+): string[] {
   const t = tables(table);
+  const prefix = prefixOption(options, "ftsSearchSchema");
   return [
     `CREATE TABLE IF NOT EXISTS "${t.docs}" (id INTEGER PRIMARY KEY, uri TEXT NOT NULL UNIQUE, words TEXT NOT NULL)`,
-    `CREATE VIRTUAL TABLE IF NOT EXISTS "${t.fts}" USING fts5(words, content='', contentless_delete=1, detail=none, tokenize='${TOKENIZER}')`,
+    `CREATE VIRTUAL TABLE IF NOT EXISTS "${t.fts}" USING fts5(words, content='', contentless_delete=1, detail=none${prefix}, tokenize='${TOKENIZER}')`,
   ];
 }
 
@@ -250,14 +301,16 @@ export function ftsSearchSchema(table: string): string[] {
 export function provisionFtsSearch(
   executor: SqliteExecutor,
   table: string,
+  options: FtsSchemaOptions,
 ): void {
   const t = tables(table);
+  const schema = ftsSearchSchema(table, options);
   const had = executor.query(
     `SELECT name FROM sqlite_master WHERE name IN (?, ?)`,
     [t.docs, t.layout],
   ).rows.map((row) => (row as { name: string }).name);
   const older = had.includes(t.docs) && !had.includes(t.layout);
-  for (const sql of ftsSearchSchema(table)) executor.query(sql);
+  for (const sql of schema) executor.query(sql);
   if (older) return;
   executor.query(
     `CREATE TABLE IF NOT EXISTS "${t.layout}" (version INTEGER NOT NULL)`,

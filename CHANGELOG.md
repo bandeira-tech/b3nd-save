@@ -55,10 +55,12 @@ beside it:
 - `ftsSearch`: an SQLite FTS5 index beside the store, in the same database (any
   SQLite with FTS5; Durable Objects). Three index rows per new record. A scope
   token per `/`-ended prefix keeps a search to its own prefix, so a node shared
-  by many accounts reads only the asker's candidates. `provisionFtsSearch` makes
-  its tables; `backfillFts` fills it from what the store holds, a budget at a
-  time. An index written by another layout (`FTS_LAYOUT`) is refused, not
-  searched.
+  by many accounts reads only the asker's candidates.
+  `provisionFtsSearch(executor, table, { prefixes })` makes its tables;
+  `prefixes` (required, `[]` for none) names the search-word lengths FTS5 keeps
+  a prefix index for, which makes one- to three-letter searches cheap.
+  `backfillFts` fills it from what the store holds, a budget at a time. An index
+  written by another layout (`FTS_LAYOUT`) is refused, not searched.
 - `indexing` + `postingSearch`: postings kept as plain outputs under a root of
   their own, read by seeking. Any store that lists in order; a client can write
   them under blinded words. Cheapest to read, dearest to write.

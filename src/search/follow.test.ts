@@ -33,6 +33,7 @@ import { nodeKeys } from "../template/seek.ts";
 import { fetchExecutor } from "../../tests/helpers/elasticsearch-search-executor.ts";
 import { neo4jHttp } from "../../tests/helpers/neo4j-http.ts";
 import { searchConformance, type SearchSubject } from "./conformance.ts";
+import type { SearchOrder } from "./locator.ts";
 import {
   backfillElasticsearchSearch,
   elasticsearchSearch,
@@ -627,6 +628,7 @@ async function checkStrategy(
   make: MakeRig,
   seeds: number[],
   batch: { live: number; sweep: number },
+  orders: SearchOrder[],
 ) {
   for (const seed of seeds) {
     let rig: Awaited<ReturnType<MakeRig>> | undefined;
@@ -637,7 +639,7 @@ async function checkStrategy(
         const f = followed(rig, batch.live);
         fleet = f.fleet;
         return f.subject;
-      }, { seed, globs: true });
+      }, { seed, globs: true, orders });
       assert(found > 0, `${name} seed ${seed} found something`);
     } finally {
       await fleet?.stop();
@@ -663,7 +665,7 @@ async function checkStrategy(
         );
         fleet = r.fleet;
         return r.subject;
-      }, { seed: seeds[0], globs: true });
+      }, { seed: seeds[0], globs: true, orders });
     } finally {
       await fleet?.stop();
       await rig?.close?.();
@@ -709,7 +711,7 @@ const fts5Rig: MakeRig = async (textOf) => {
   const executor = executorOf(db);
   const sqlite = new SqliteStore("t", executor);
   await sqlite.provisionEntity(sqlite.entitySupport(BYTES_ENTITY));
-  provisionFtsSearch(executor, "t_search");
+  provisionFtsSearch(executor, "t_search", { prefixes: [] });
   const store = new SaveClient(mapToBytes, BYTES_ENTITY, sqlite);
   const options = { executor, textOf, scope: [APP], table: "t_search" };
   return {
@@ -752,14 +754,16 @@ const postingsRig: MakeRig = async (textOf) => {
 };
 
 Deno.test("follow - FTS5 kept in step: while writing, and across a stop", async () => {
-  await checkStrategy("fts5", fts5Rig, [1, 2, 3], { live: 16, sweep: 5 });
+  await checkStrategy("fts5", fts5Rig, [1, 2, 3], { live: 16, sweep: 5 }, [
+    "relevance",
+  ]);
 });
 
 Deno.test("follow - postings kept in step: while writing, and across a stop", async () => {
   await checkStrategy("postings", postingsRig, [1, 2, 3], {
     live: 16,
     sweep: 3,
-  });
+  }, []);
 });
 
 // ── Elasticsearch and Neo4j, live ─────────────────────────────────────
@@ -801,7 +805,15 @@ Deno.test({
       };
     };
     try {
-      await checkStrategy("elasticsearch", esRig, [1], { live: 64, sweep: 20 });
+      await checkStrategy(
+        "elasticsearch",
+        esRig,
+        [1],
+        { live: 64, sweep: 20 },
+        [
+          "relevance",
+        ],
+      );
     } finally {
       for (const index of made) await executor.deleteIndex(index);
     }
@@ -830,6 +842,8 @@ Deno.test({
         }],
       };
     };
-    await checkStrategy("neo4j", neo4jRig, [1, 2], { live: 32, sweep: 10 });
+    await checkStrategy("neo4j", neo4jRig, [1, 2], { live: 32, sweep: 10 }, [
+      "relevance",
+    ]);
   },
 });
