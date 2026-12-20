@@ -15,6 +15,9 @@
  *   - `indexing` + `postingSearch`: an index kept as plain outputs under a
  *     root of its own, read by seeking over ordered keys. Any store that
  *     lists in order; a client can write it under blinded words.
+ *   - `neo4jSearch`: a Neo4j graph of the URI tree and its words beside
+ *     the store, filled on `receive` and by `backfillNeo4j`; a batch of
+ *     searches is one statement per round.
  */
 
 export {
@@ -60,6 +63,19 @@ export {
   type PostingLayout,
 } from "./postings.ts";
 export { postingSearch, type PostingSearchOptions } from "./posting-search.ts";
+export {
+  backfillNeo4j,
+  type BackfillNeo4jResult,
+  type BackfillNeo4jRun,
+  foldersOf,
+  NEO4J_SEARCH_SCHEMA,
+  type Neo4jExecutor,
+  type Neo4jRecordSource,
+  neo4jSearch,
+  type Neo4jSearchOptions,
+  orderKey,
+  provisionNeo4jSearch,
+} from "./neo4j.ts";
 export {
   type ConformanceOptions,
   CORPUS_TEMPLATE,
