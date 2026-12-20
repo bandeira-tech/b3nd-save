@@ -147,7 +147,12 @@ const filling = (key: string) => {
   const m = mounted.get(key);
   if (!m) return true;
   if (ENGINE === "none") return false;
-  if (ENGINE === "neo4j") return neo4jFollower?.lag().sweeping ?? true;
+  if (ENGINE === "neo4j") {
+    // The one graph is swept again whenever a declaration is added; the
+    // ones it already held stay answerable, the new one fills.
+    if (!(neo4jFollower?.lag().sweeping ?? true)) neo4jFilling.clear();
+    return neo4jFollower === null || neo4jFilling.has(key);
+  }
   return m.follower?.lag().sweeping ?? true;
 };
 
@@ -210,6 +215,7 @@ let layer: (
 ) => ProtocolInterfaceNode;
 let mountEngine: (d: Interpreted) => Promise<Follower | null>;
 let neo4jFollower: Follower | null = null;
+const neo4jFilling = new Set<string>();
 let engineStatus: () => Promise<unknown> = async () => null;
 
 if (ENGINE === "fts5") {
@@ -276,7 +282,8 @@ if (ENGINE === "fts5") {
     page: 256,
   });
   layer = (below, d) => front(below, d, graph, true);
-  mountEngine = async () => {
+  mountEngine = async (d) => {
+    neo4jFilling.add(d.key);
     // A new declaration changes what the one graph holds: sweep it all.
     await neo4jFollower?.stop();
     neo4jFollower = follow(
