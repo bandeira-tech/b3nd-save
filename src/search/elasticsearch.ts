@@ -29,7 +29,9 @@
  *     `matchesWords` matches: a UTF-8 prefix of a word is a code-point
  *     prefix of it;
  *   - `scopes` (keyword): every "/"-ended prefix of the URI, so a search
- *     asks for one term, its own prefix's, rather than a range of URIs.
+ *     asks for one term, its own prefix's, rather than a range of URIs;
+ *   - `time` (double), when the node has a `timeOf` and it gives the
+ *     record a time: what `x-order=recent` sorts on.
  *
  * A record whose text is null or holds no words, and a delete
  * (`[uri, null]`), take the document out.
@@ -56,6 +58,24 @@
  * a listing of the store into the node, a budget at a time, resumable from
  * the mark it returns, and takes out what the store no longer holds.
  *
+ * ## Ranked
+ *
+ * `x-order=relevance` scores with the reference relevance of `rank.ts`,
+ * not with BM25: each search word that is one of the doc's words whole
+ * adds a `constant_score` of 4096, and a `script_score` adds
+ * `4095 − min(doc['words'].size(), 4095)`, the doc's distinct words read
+ * from doc values. The words still match as `prefix` filters, which score
+ * nothing. Hits sort on `_score` descending, then `uri`, and pages go by
+ * `search_after` on both: the cursor's `x-after` is the score. BM25 would
+ * weigh each word by how many docs in the index hold it, which every write
+ * changes, so a cursor on it would skip or repeat rows nobody wrote.
+ *
+ * `x-order=recent` is answered when the node has a `timeOf`: first the
+ * docs with a `time`, sorted on it descending then on `uri`, then those
+ * without one, on `uri`, each by `search_after`. Neither order can stop
+ * early on the index sort: the engine visits every doc that matches, a
+ * cost measured in `tests/search-es-measure.ts`.
+ *
  * Every `read` holds only searches. One `read` of several searches (an
  * omnibar, one per root) is answered by one `_msearch` per round, each
  * search with its own limit and cursor, answers in the order asked.
@@ -74,7 +94,20 @@ import {
   parseSearchLocator,
   type SearchLocator,
 } from "./locator.ts";
-import { matches, SearchError, type TextOf, words } from "./text.ts";
+import {
+  type RankKey,
+  refuseOrder,
+  RELEVANCE_WHOLE,
+  RELEVANCE_WORDS,
+  timeKey,
+} from "./rank.ts";
+import {
+  matches,
+  SearchError,
+  type TextOf,
+  type TimeOf,
+  words,
+} from "./text.ts";
 
 /** When a write becomes visible to searches. `"wait_for"`: before it returns. */
 export type ElasticsearchRefresh = boolean | "wait_for";
@@ -84,6 +117,8 @@ export interface ElasticsearchSearchDoc {
   uri: string;
   words: string[];
   scopes: string[];
+  /** The record's time, when the node has a `timeOf` that gives one. */
+  time?: number;
 }
 
 /** One operation of a `_bulk` request. */
@@ -151,6 +186,12 @@ export interface ElasticsearchSearchOptions {
    * write (about a second); `false` is fast and answers late.
    */
   refresh: ElasticsearchRefresh;
+  /**
+   * A record's time, as its protocol reads it. Given, each doc keeps it and
+   * the node answers `x-order=recent`; without it, that order is refused.
+   * There is no default: no time is assumed.
+   */
+  timeOf?: TimeOf;
 }
 
 /** The mapping and settings `provisionElasticsearchSearch` creates. */
@@ -163,6 +204,7 @@ export function elasticsearchSearchIndexBody(): Record<string, unknown> {
         uri: { type: "keyword" },
         words: { type: "keyword" },
         scopes: { type: "keyword" },
+        time: { type: "double" },
       },
     },
   };
@@ -224,18 +266,52 @@ function directory(uri: string): string {
 const LONE_SURROGATE =
   /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
 
-/** The bool query of a search: its prefix as a filter, each word a prefix. */
-export function elasticsearchSearchQuery(
-  asked: SearchLocator,
-): Record<string, unknown> {
+/** The filters of a search's literal prefix. */
+function scopeFilter(asked: SearchLocator): Record<string, unknown>[] {
   const filter: Record<string, unknown>[] = [];
   const dir = directory(asked.lower);
   if (dir !== "") filter.push({ term: { scopes: dir } });
   if (asked.lower !== dir) filter.push({ prefix: { uri: asked.lower } });
+  return filter;
+}
+
+/** Each search word as a `prefix` query on the words. */
+function wordPrefixes(asked: SearchLocator): Record<string, unknown>[] {
+  return asked.search.terms.map((term) => ({ prefix: { words: term } }));
+}
+
+/** The bool query of a search: its prefix as a filter, each word a prefix. */
+export function elasticsearchSearchQuery(
+  asked: SearchLocator,
+): Record<string, unknown> {
+  return { bool: { filter: scopeFilter(asked), must: wordPrefixes(asked) } };
+}
+
+/**
+ * The query of `x-order=relevance`: what the search matches, scored with
+ * the reference relevance of `rank.ts` (see the module comment).
+ */
+export function elasticsearchRelevanceQuery(
+  asked: SearchLocator,
+): Record<string, unknown> {
   return {
-    bool: {
-      filter,
-      must: asked.search.terms.map((term) => ({ prefix: { words: term } })),
+    script_score: {
+      query: {
+        bool: {
+          filter: [...scopeFilter(asked), ...wordPrefixes(asked)],
+          should: asked.search.terms.map((term) => ({
+            constant_score: {
+              filter: { term: { words: term } },
+              boost: RELEVANCE_WHOLE,
+            },
+          })),
+        },
+      },
+      script: {
+        source:
+          "_score + params.most - Math.min(doc['words'].size(), params.most)",
+        params: { most: RELEVANCE_WORDS },
+      },
     },
   };
 }
@@ -255,6 +331,9 @@ function settle(options: ElasticsearchSearchOptions, who: string) {
     10_000,
     Math.max(1, Math.floor(options.page ?? 256)),
   );
+  if (options.timeOf !== undefined && typeof options.timeOf !== "function") {
+    throw new Error(`${who}: timeOf, when given, must be a function`);
+  }
   return {
     executor,
     index: options.index,
@@ -262,6 +341,7 @@ function settle(options: ElasticsearchSearchOptions, who: string) {
     store: options.store,
     page,
     refresh: options.refresh,
+    timeOf: options.timeOf,
   };
 }
 
@@ -294,6 +374,7 @@ async function write(
       continue;
     }
     let said: string[];
+    let time: number | null = null;
     try {
       const text = payload === null || payload === undefined
         ? null
@@ -303,12 +384,22 @@ async function write(
       results[i] = { accepted: false, error: `textOf: ${describe(e)}` };
       continue;
     }
+    if (said.length > 0 && s.timeOf !== undefined) {
+      try {
+        time = timeKey(s.timeOf, uri, payload);
+      } catch (e) {
+        results[i] = { accepted: false, error: describe(e) };
+        continue;
+      }
+    }
     const id = await searchDocId(uri);
-    ops.push(
-      said.length === 0 ? { delete: { id } } : {
-        index: { id, doc: { uri, words: said, scopes: searchScopes(uri) } },
-      },
-    );
+    const doc: ElasticsearchSearchDoc = {
+      uri,
+      words: said,
+      scopes: searchScopes(uri),
+    };
+    if (time !== null) doc.time = time;
+    ops.push(said.length === 0 ? { delete: { id } } : { index: { id, doc } });
     at.push(i);
   }
   if (ops.length === 0) return results;
@@ -353,44 +444,93 @@ async function msearch(
   return responses;
 }
 
-/** The URI of a hit: its sort value, since `_source` is not fetched. */
+/** The URI of a hit: its last sort value, since `_source` is not fetched. */
 function uriOf(hit: { _id: string; sort?: unknown[] }): string {
-  const uri = hit.sort?.[0];
+  const uri = hit.sort?.[hit.sort.length - 1];
   if (typeof uri !== "string") {
     throw new Error(`hit ${hit._id} carries no uri sort value`);
   }
   return uri;
 }
 
+/** The key a hit sorted by, in a ranked order. */
+function keyOf(hit: { _id: string; sort?: unknown[] }): number {
+  const key = hit.sort?.[0];
+  if (typeof key !== "number" || !Number.isFinite(key)) {
+    throw new Error(`hit ${hit._id} carries no score or time sort value`);
+  }
+  return key;
+}
+
+/**
+ * What a search asks of the engine: URI order; relevance; or, for recent,
+ * the docs with a time and then the docs without one.
+ */
+type Phase = "uri" | "relevance" | "timed" | "untimed";
+
 /** One search of a batch, a round at a time. */
 class Job {
   readonly asked: SearchLocator;
   readonly enough: number;
-  /** The last URI the engine handed back: where the next round starts. */
-  after: string | undefined;
+  phase: Phase;
+  /** The sort values of the last hit: where the next round starts. */
+  after: unknown[] | undefined;
   size: number;
   done = false;
-  /** URIs (or, in rows mode, rows) that match, ascending. */
+  /** URIs (or, in rows mode, rows) that match, in the order asked. */
   kept: (string | Output)[] = [];
+  /** The key of each row kept. */
+  keys: RankKey[] = [];
   /** Hits of this round that are in scope, before a rows check. */
-  candidates: string[] = [];
+  candidates: { uri: string; key: RankKey }[] = [];
 
   constructor(asked: SearchLocator, page: number) {
     this.asked = asked;
     this.enough = asked.limit === undefined ? Infinity : asked.limit + 1;
-    this.after = asked.cursor;
     this.size = Math.min(page, this.enough);
+    const cursor = asked.cursor;
+    if (asked.order === null) {
+      this.phase = "uri";
+      this.after = cursor === undefined ? undefined : [cursor];
+    } else if (asked.order === "relevance") {
+      this.phase = "relevance";
+      this.after = cursor === undefined ? undefined : [asked.after, cursor];
+    } else if (cursor !== undefined && asked.after === null) {
+      this.phase = "untimed";
+      this.after = [cursor];
+    } else {
+      this.phase = "timed";
+      this.after = cursor === undefined ? undefined : [asked.after, cursor];
+    }
   }
 
   body(): Record<string, unknown> {
     const body: Record<string, unknown> = {
       size: this.size,
-      sort: [{ uri: "asc" }],
       _source: false,
       track_total_hits: false,
-      query: elasticsearchSearchQuery(this.asked),
     };
-    if (this.after !== undefined) body.search_after = [this.after];
+    const filter = [...scopeFilter(this.asked), ...wordPrefixes(this.asked)];
+    const timed = { exists: { field: "time" } };
+    switch (this.phase) {
+      case "uri":
+        body.sort = [{ uri: "asc" }];
+        body.query = elasticsearchSearchQuery(this.asked);
+        break;
+      case "relevance":
+        body.sort = [{ _score: "desc" }, { uri: "asc" }];
+        body.query = elasticsearchRelevanceQuery(this.asked);
+        break;
+      case "timed":
+        body.sort = [{ time: "desc" }, { uri: "asc" }];
+        body.query = { bool: { filter: [...filter, timed] } };
+        break;
+      case "untimed":
+        body.sort = [{ uri: "asc" }];
+        body.query = { bool: { filter, must_not: [timed] } };
+        break;
+    }
+    if (this.after !== undefined) body.search_after = this.after;
     return body;
   }
 
@@ -400,14 +540,25 @@ class Job {
     this.candidates = [];
     for (const hit of hits) {
       const uri = uriOf(hit);
-      this.after = uri;
-      if (this.asked.inScope(uri)) this.candidates.push(uri);
+      const key = this.phase === "relevance" || this.phase === "timed"
+        ? keyOf(hit)
+        : null;
+      this.after = hit.sort;
+      if (this.asked.inScope(uri)) this.candidates.push({ uri, key });
     }
-    return hits.length < this.size;
+    if (hits.length >= this.size) return false;
+    if (this.phase !== "timed") return true;
+    // The docs with a time are done; those without one come next.
+    this.phase = "untimed";
+    this.after = undefined;
+    return false;
   }
 
-  keep(row: string | Output): void {
-    if (this.kept.length < this.enough) this.kept.push(row);
+  keep(row: string | Output, key: RankKey): void {
+    if (this.kept.length < this.enough) {
+      this.kept.push(row);
+      this.keys.push(key);
+    }
   }
 
   next(exhausted: boolean, page: number): void {
@@ -426,6 +577,11 @@ async function answer(s: Settled, locators: string[]): Promise<unknown[]> {
       );
     }
     const asked = parseSearchLocator(locator);
+    refuseOrder(
+      asked,
+      s.timeOf === undefined ? ["relevance"] : ["relevance", "recent"],
+      "elasticsearchSearch",
+    );
     if (asked.rows === "records" && s.store === undefined) {
       throw new SearchError(
         `${locator} asks for rows, and this search node has no store to read them from; ask with format=uris`,
@@ -446,7 +602,7 @@ async function answer(s: Settled, locators: string[]): Promise<unknown[]> {
     const wanted = new Set<string>();
     for (const job of live) {
       if (job.asked.rows === "records") {
-        for (const uri of job.candidates) wanted.add(uri);
+        for (const { uri } of job.candidates) wanted.add(uri);
       }
     }
     const current = new Map<string, unknown>();
@@ -456,22 +612,22 @@ async function answer(s: Settled, locators: string[]): Promise<unknown[]> {
     }
 
     live.forEach((job, i) => {
-      for (const uri of job.candidates) {
+      for (const { uri, key } of job.candidates) {
         if (job.asked.rows === "uris") {
-          job.keep(uri);
+          job.keep(uri, key);
           continue;
         }
         const payload = current.get(uri);
         if (payload === undefined || payload === null) continue;
         const text = s.textOf(uri, payload);
         if (text !== null && matches(text, job.asked.search)) {
-          job.keep([uri, payload]);
+          job.keep([uri, payload], key);
         }
       }
       job.next(exhausted[i], s.page);
     });
   }
-  return jobs.map((job) => answerPage(job.asked, job.kept, false));
+  return jobs.map((job) => answerPage(job.asked, job.kept, false, job.keys));
 }
 
 /**
@@ -513,6 +669,8 @@ export function elasticsearchSearch(
           search:
             `read takes ?search= on a listing or a template, answered from the Elasticsearch index ${s.index}${
               s.store === undefined ? " (URIs only: no store for rows)" : ""
+            }, in URI order or x-order=${
+              s.timeOf === undefined ? "relevance" : "relevance or recent"
             }`,
         },
       });

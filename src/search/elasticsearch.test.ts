@@ -13,6 +13,8 @@
  *       docker.elastic.co/elasticsearch/elasticsearch:8.15.0
  *     B3ND_ES_URL=http://localhost:9200 deno test -A src/search/elasticsearch.test.ts
  *
+ * `B3ND_ES_INDEX_PREFIX` names the test indexes on a shared cluster.
+ *
  * Each integration test works in an index of its own and deletes it.
  */
 
@@ -25,7 +27,11 @@ import { mapToBytes, SaveClient } from "../clients/mod.ts";
 import { BYTES_ENTITY } from "../entity.ts";
 import { MemoryStore } from "../memory/mod.ts";
 import { fetchExecutor } from "../../tests/helpers/elasticsearch-search-executor.ts";
-import { searchConformance, type SearchSubject } from "./conformance.ts";
+import {
+  type ConformanceOptions,
+  searchConformance,
+  type SearchSubject,
+} from "./conformance.ts";
 import {
   backfillElasticsearchSearch,
   type ElasticsearchBulkItem,
@@ -56,6 +62,13 @@ type Query = Record<string, Record<string, unknown>>;
 
 function test(doc: ElasticsearchSearchDoc, query: Query): boolean {
   const [[kind, clause]] = Object.entries(query);
+  if (kind === "exists") {
+    return (doc as unknown as Record<string, unknown>)[
+      clause.field as string
+    ] !== undefined;
+  }
+  if (kind === "script_score") return test(doc, clause.query as Query);
+  if (kind === "constant_score") return test(doc, clause.filter as Query);
   const [[field, value]] = Object.entries(clause);
   const values = (f: string): string[] => {
     const v = (doc as unknown as Record<string, string | string[]>)[f];
@@ -78,7 +91,8 @@ function test(doc: ElasticsearchSearchDoc, query: Query): boolean {
         ...((clause.filter ?? []) as Query[]),
         ...((clause.must ?? []) as Query[]),
       ];
-      return all.every((q) => test(doc, q));
+      const none = (clause.must_not ?? []) as Query[];
+      return all.every((q) => test(doc, q)) && !none.some((q) => test(doc, q));
     }
   }
   throw new Error(`the fake executor does not answer ${kind}`);
@@ -113,16 +127,39 @@ function fakeExecutor(): Fake {
       fake.calls.msearch++;
       fake.calls.searches += bodies.length;
       return Promise.resolve(bodies.map((body): ElasticsearchSearchResponse => {
-        assertEquals(body.sort, [{ uri: "asc" }]);
-        const after = (body.search_after as string[] | undefined)?.[0];
+        const query = body.query as Query;
+        // Sort values per doc: the key first when there is one, then uri.
+        const sort = JSON.stringify(body.sort);
+        const valuesOf = (doc: ElasticsearchSearchDoc): unknown[] => {
+          if (sort === JSON.stringify([{ uri: "asc" }])) return [doc.uri];
+          if (sort === JSON.stringify([{ time: "desc" }, { uri: "asc" }])) {
+            return [doc.time, doc.uri];
+          }
+          assertEquals(body.sort, [{ _score: "desc" }, { uri: "asc" }]);
+          const inner = (query.script_score.query as Query).bool;
+          const whole = (inner.should as Query[]).filter((q) =>
+            test(doc, q)
+          ).length;
+          const most = (query.script_score.script as {
+            params: { most: number };
+          }).params.most;
+          return [
+            whole * 4096 + most - Math.min(doc.words.length, most),
+            doc.uri,
+          ];
+        };
+        const order = (a: unknown[], b: unknown[]) =>
+          a.length === 1
+            ? compareUris(a[0] as string, b[0] as string)
+            : (b[0] as number) - (a[0] as number) ||
+              compareUris(a[1] as string, b[1] as string);
+        const after = body.search_after as unknown[] | undefined;
         const hits = [...docs.entries()]
-          .filter(([, doc]) =>
-            test(doc, body.query as Query) &&
-            (after === undefined || compareUris(doc.uri, after) > 0)
-          )
-          .sort(([, a], [, b]) => compareUris(a.uri, b.uri))
-          .slice(0, body.size as number)
-          .map(([id, doc]) => ({ _id: id, sort: [doc.uri] }));
+          .filter(([, doc]) => test(doc, query))
+          .map(([id, doc]) => ({ _id: id, sort: valuesOf(doc) }))
+          .filter((hit) => after === undefined || order(hit.sort, after) > 0)
+          .sort((a, b) => order(a.sort, b.sort))
+          .slice(0, body.size as number);
         return { hits: { hits } };
       }));
     },
@@ -188,7 +225,12 @@ async function setup(
 }
 
 const SEEDS = [1, 2, 3, 4, 5, 6];
-const ALL = { globs: true, rewrite: true, deletes: true };
+const ALL = {
+  globs: true,
+  rewrite: true,
+  deletes: true,
+  orders: ["relevance", "recent"],
+} satisfies ConformanceOptions;
 
 const NOTES = "mutable://app/orgs/acme/u1/notes/";
 
@@ -198,7 +240,8 @@ Deno.test("elasticsearch search: the check passes over the fake executor", async
   for (const seed of SEEDS) {
     const fake = fakeExecutor();
     const { found } = await searchConformance(
-      async (textOf) => (await setup(fake, "t", textOf)).subject,
+      async (textOf, timeOf) =>
+        (await setup(fake, "t", textOf, { timeOf })).subject,
       { seed, ...ALL },
     );
     assert(found > 0, `seed ${seed} found nothing`);
@@ -209,7 +252,8 @@ Deno.test("elasticsearch search: a small page turns many rounds and still passes
   for (const seed of SEEDS.slice(0, 3)) {
     const fake = fakeExecutor();
     await searchConformance(
-      async (textOf) => (await setup(fake, "t", textOf, { page: 3 })).subject,
+      async (textOf, timeOf) =>
+        (await setup(fake, "t", textOf, { page: 3, timeOf })).subject,
       { seed, ...ALL },
     );
   }
@@ -460,6 +504,9 @@ Deno.test("elasticsearch search: observe yields nothing and ends when aborted", 
 // ── integration ─────────────────────────────────────────────────────
 
 const ES_URL = Deno.env.get("B3ND_ES_URL");
+/** Where test indexes are named, for a cluster shared with other runs. */
+const INDEX_PREFIX = Deno.env.get("B3ND_ES_INDEX_PREFIX") ??
+  "b3nd-search-test-";
 
 /** An index of its own for one test, deleted after it. */
 async function withIndex(
@@ -469,7 +516,7 @@ async function withIndex(
   ) => Promise<void>,
 ): Promise<void> {
   const executor = fetchExecutor(ES_URL!);
-  const index = `b3nd-search-test-${crypto.randomUUID().slice(0, 8)}`;
+  const index = `${INDEX_PREFIX}${crypto.randomUUID().slice(0, 8)}`;
   try {
     await fn(executor, index);
   } finally {
@@ -485,7 +532,8 @@ Deno.test({
     for (const seed of SEEDS) {
       await withIndex(async (executor, index) => {
         const { searches, found } = await searchConformance(
-          async (textOf) => (await setup(executor, index, textOf)).subject,
+          async (textOf, timeOf) =>
+            (await setup(executor, index, textOf, { timeOf })).subject,
           { seed, ...ALL },
         );
         assert(found > 0, `seed ${seed} found nothing`);
@@ -503,8 +551,9 @@ Deno.test({
     for (const seed of [7, 8]) {
       await withIndex(async (executor, index) => {
         await searchConformance(
-          async (textOf) =>
-            (await setup(executor, index, textOf, { page: 3 })).subject,
+          async (textOf, timeOf) =>
+            (await setup(executor, index, textOf, { page: 3, timeOf }))
+              .subject,
           { seed, ...ALL },
         );
       });

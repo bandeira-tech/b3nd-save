@@ -5,6 +5,10 @@
  * `./README.md` for what a match is, who knows a record's text, and how a
  * door judges a search.
  *
+ * Answers come in ascending URI order. A node may also declare ranked
+ * orders (`x-order=relevance`, `x-order=recent`; see `./rank.ts`), which
+ * answer the same rows in another order and refuse where not declared.
+ *
  * Ways to answer, all held to `searchConformance`:
  *
  *   - `searchable`: scan what the locator names inside the node that
@@ -35,16 +39,33 @@ export {
   SEARCH_PARAM,
   SearchError,
   type TextOf,
+  type TimeOf,
   words,
 } from "./text.ts";
 export {
+  AFTER_PARAM,
   answerPage,
   compareUris,
   isSearch,
   literalScope,
+  ORDER_PARAM,
   parseSearchLocator,
+  SEARCH_ORDERS,
   type SearchLocator,
+  type SearchOrder,
 } from "./locator.ts";
+export {
+  compareRanked,
+  rankedAfterCursor,
+  type RankedRow,
+  type RankKey,
+  refuseOrder,
+  relevance,
+  RELEVANCE_WHOLE,
+  RELEVANCE_WORDS,
+  sortRanked,
+  timeKey,
+} from "./rank.ts";
 export { searchable, type SearchableOptions } from "./scan.ts";
 export {
   backfillFts,
@@ -86,6 +107,7 @@ export {
   type ElasticsearchBulkItem,
   type ElasticsearchBulkOp,
   type ElasticsearchRefresh,
+  elasticsearchRelevanceQuery,
   elasticsearchSearch,
   type ElasticsearchSearchDoc,
   type ElasticsearchSearchExecutor,
