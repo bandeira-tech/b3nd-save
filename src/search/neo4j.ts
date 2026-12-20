@@ -4,7 +4,7 @@
  * store. The URI tree is the graph, and each record's words hang off it:
  *
  *     (:Folder {path})-[:HOLDS]->(:Folder | :Doc)
- *     (:Doc {uri, key, words})-[:SAYS]->(:Word {w})
+ *     (:Doc {uri, key, words, time?})-[:SAYS]->(:Word {w})
  *
  *     await provisionNeo4jSearch(executor);
  *     const search = neo4jSearch({ executor, textOf: jsonText, store });
@@ -69,6 +69,20 @@
  * whose order is the URI's code-point order under any comparison. Ranges,
  * cursors and `ORDER BY` are on `key`, and are exact.
  *
+ * ## Ranked
+ *
+ * `x-order=relevance` scores each matching doc with the reference
+ * relevance of `rank.ts`, in Cypher, from the doc's own `words` list: 4096
+ * for each search word the list holds whole, plus 4095 less its size (at
+ * most 4095). `x-order=recent`, when the node has a `timeOf`, sorts on the
+ * doc's `time` property, docs without one last. Ties go by `key`. Ranked
+ * candidates are found the way URI order finds them (from the rarest word
+ * when it has at most `page` edges, else by walking the range), but every
+ * one is scored before the first is answered, so a ranked search reads all
+ * of its matches whatever the `limit`. Each round answers the next `take`
+ * after the cursor's `(key, uri)`; a round whose hits a template's holes
+ * leave out goes on from the last of them.
+ *
  * ## Rows
  *
  * This node knows which URIs match. A search that asks for rows
@@ -89,7 +103,14 @@ import {
   parseSearchLocator,
   type SearchLocator,
 } from "./locator.ts";
-import { SearchError, type TextOf, words } from "./text.ts";
+import {
+  type RankKey,
+  refuseOrder,
+  RELEVANCE_WHOLE,
+  RELEVANCE_WORDS,
+  timeKey,
+} from "./rank.ts";
+import { SearchError, type TextOf, type TimeOf, words } from "./text.ts";
 
 /** Runs one Cypher statement and hands back its rows as objects. */
 export interface Neo4jExecutor {
@@ -115,6 +136,12 @@ export interface Neo4jSearchOptions {
    * docs a walk passes before it goes on from the words. Default 256.
    */
   page?: number;
+  /**
+   * A record's time, as its protocol reads it. Given, each doc keeps it and
+   * the node answers `x-order=recent`; without it, that order is refused.
+   * There is no default: no time is assumed.
+   */
+  timeOf?: TimeOf;
 }
 
 /** The statements that make the graph's constraints and indexes. */
@@ -190,6 +217,8 @@ interface Row {
   uri: string;
   key: string;
   words: string[] | null;
+  /** Its time, or null for none (and the property is taken out). */
+  time: number | null;
   folders: string[];
 }
 
@@ -210,7 +239,7 @@ CALL (row) {
   OPTIONAL MATCH (had:Doc {uri: row.uri})
   WITH row, had IS NULL AS fresh
   MERGE (d:Doc {uri: row.uri})
-  SET d.key = row.key, d.words = row.words
+  SET d.key = row.key, d.words = row.words, d.time = row.time
   WITH row, d, fresh
   CALL (row, d, fresh) {
     WITH row, d WHERE fresh AND size(row.folders) > 0
@@ -295,6 +324,85 @@ CALL (ask, scanTo) {
 }
 RETURN ask.i AS i, mode, byWords + byWalk AS hits, scanned, last`;
 
+/**
+ * One round of ranked searches. Per locator, the candidates (from the
+ * rarest word, or a walk of the range when that word has more than
+ * `$budget` edges), each scored, the next `$take` after the cursor
+ * (`ask.after`, `ask.afterKey`) in the order asked. A locator with no
+ * candidate after its cursor gives no row.
+ */
+const RANKED_CYPHER = `
+UNWIND $asks AS ask
+CALL (ask) {
+  UNWIND ask.terms AS t
+  CALL (t) {
+    MATCH (w:Word) WHERE w.w STARTS WITH t
+    RETURN sum(COUNT { (w)<-[:SAYS]-() }) AS df
+  }
+  WITH t, df ORDER BY df ASC LIMIT 1
+  RETURN t AS rarest, df AS rare
+}
+WITH ask, rare,
+  CASE WHEN rare > 0 AND rare <= $budget THEN rarest END AS start,
+  CASE WHEN rare > $budget THEN ask.to ELSE ask.from END AS walkTo
+CALL (ask, start) {
+  MATCH (w:Word) USING INDEX w:Word(w) WHERE w.w STARTS WITH start
+  MATCH (w)<-[:SAYS]-(d)
+  WITH DISTINCT d
+  WHERE d.key >= ask.from AND d.key < ask.to
+  RETURN collect(d) AS byWords
+}
+CALL (ask, walkTo) {
+  MATCH (d:Doc) USING INDEX d:Doc(key)
+  WHERE d.key >= ask.from AND d.key < walkTo
+  RETURN collect(d) AS byWalk
+}
+UNWIND byWords + byWalk AS d
+WITH ask, d
+WHERE all(t IN ask.terms WHERE any(v IN d.words WHERE v STARTS WITH t))
+WITH ask, d, CASE ask.order
+  WHEN 'relevance' THEN
+    size([t IN ask.terms WHERE t IN d.words]) * $whole + $most
+      - CASE WHEN size(d.words) < $most THEN size(d.words) ELSE $most END
+  ELSE d.time END AS rank
+WHERE ask.afterKey IS NULL OR CASE
+  WHEN ask.after IS NULL THEN rank IS NULL AND d.key > ask.afterKey
+  ELSE rank IS NULL OR rank < ask.after
+    OR (rank = ask.after AND d.key > ask.afterKey) END
+WITH ask, d.uri AS uri, d.key AS key, rank
+ORDER BY rank IS NULL, rank DESC, key ASC
+WITH ask, collect([uri, rank, key]) AS ranked
+RETURN ask.i AS i, 'ranked' AS mode, ranked[0..$take] AS hits`;
+
+/** One ranked search locator, as it is being answered. */
+interface RankedPending {
+  asked: SearchLocator;
+  from: string;
+  to: string;
+  /** The key and `orderKey` of the last row passed; null key: no time. */
+  after: RankKey;
+  afterKey: string | null;
+  /** Matches in scope so far, in order, with their keys; at most `need`. */
+  kept: { uri: string; key: RankKey }[];
+  need: number;
+  done: boolean;
+}
+
+function rankedPending(asked: SearchLocator): RankedPending {
+  const from = orderKey(asked.lower);
+  const to = asked.upper === null ? TOP : orderKey(asked.upper);
+  return {
+    asked,
+    from,
+    to,
+    after: asked.cursor === undefined ? null : asked.after ?? null,
+    afterKey: asked.cursor === undefined ? null : orderKey(asked.cursor),
+    kept: [],
+    need: asked.limit === undefined ? Infinity : asked.limit + 1,
+    done: from >= to,
+  };
+}
+
 /** One search locator, as it is being answered. */
 interface Pending {
   asked: SearchLocator;
@@ -344,6 +452,59 @@ export function neo4jSearch(
     throw new Error("neo4jSearch: textOf is required");
   }
   const page = Math.max(1, Math.floor(options.page ?? 256));
+  const timeOf = options.timeOf;
+  if (timeOf !== undefined && typeof timeOf !== "function") {
+    throw new Error("neo4jSearch: timeOf, when given, must be a function");
+  }
+  const orders = timeOf === undefined
+    ? ["relevance"] as const
+    : ["relevance", "recent"] as const;
+
+  /** Run every ranked search to its page, one statement per round. */
+  async function rank(all: RankedPending[]): Promise<void> {
+    for (let round = 0;; round++) {
+      const live = all.filter((p) => !p.done);
+      if (live.length === 0) return;
+      // Every candidate is scored each round, so ask for more each time.
+      const take = Math.min(
+        page * 2 ** round,
+        Math.max(...live.map((p) => p.need - p.kept.length)),
+      );
+      const rows = await executor.run(RANKED_CYPHER, {
+        asks: live.map((p, i) => ({
+          i,
+          terms: p.asked.search.terms,
+          from: p.from,
+          to: p.to,
+          order: p.asked.order,
+          after: p.after,
+          afterKey: p.afterKey,
+        })),
+        take: Number.isFinite(take) ? take : 2 ** 31 - 1,
+        budget: page,
+        whole: RELEVANCE_WHOLE,
+        most: RELEVANCE_WORDS,
+      });
+      const got = new Map(rows.map((row) => [Number(row.i), row]));
+      live.forEach((p, i) => {
+        const hits = (got.get(i)?.hits ?? []) as [string, RankKey, string][];
+        for (const [uri, key] of hits) {
+          if (!p.asked.inScope(uri)) continue;
+          p.kept.push({ uri, key });
+          if (p.kept.length >= p.need) {
+            p.done = true;
+            return;
+          }
+        }
+        if (hits.length < take) p.done = true;
+        else {
+          const [, key, last] = hits[hits.length - 1];
+          p.after = key;
+          p.afterKey = last;
+        }
+      });
+    }
+  }
 
   /** Run every pending search to its page, one statement per round. */
   async function find(all: Pending[]): Promise<void> {
@@ -395,13 +556,25 @@ export function neo4jSearch(
   }
 
   async function answer(asks: SearchLocator[]): Promise<unknown[]> {
-    const all = asks.map(pending);
-    await find(all);
-    const pages = all.map((p) => {
-      const limit = p.asked.limit ?? p.kept.length;
+    const plain = asks.map((asked) =>
+      asked.order === null ? pending(asked) : null
+    );
+    const ranked = asks.map((asked) =>
+      asked.order === null ? null : rankedPending(asked)
+    );
+    await Promise.all([
+      find(plain.filter((p) => p !== null)),
+      rank(ranked.filter((p) => p !== null)),
+    ]);
+    const pages = asks.map((_, i) => {
+      const kept = plain[i]?.kept.map((uri) => ({ uri, key: null })) ??
+        ranked[i]!.kept;
+      const limit = asks[i].limit ?? kept.length;
+      const shown = kept.slice(0, limit);
       return {
-        uris: p.kept.slice(0, limit),
-        more: p.kept.length > limit,
+        uris: shown.map((k) => k.uri),
+        keys: shown.map((k) => k.key),
+        more: kept.length > limit,
       };
     });
     const wanted = pages.flatMap((pg, i) =>
@@ -419,11 +592,11 @@ export function neo4jSearch(
       }
     }
     return asks.map((asked, i) => {
-      const { uris, more } = pages[i];
+      const { uris, keys, more } = pages[i];
       const rows: (string | Output)[] = asked.rows === "uris"
         ? uris
         : uris.map((uri): Output => [uri, records.get(uri)]);
-      return answerPage(asked, rows, more);
+      return answerPage(asked, rows, more, keys);
     });
   }
 
@@ -432,10 +605,14 @@ export function neo4jSearch(
       ? null
       : textOf(uri, payload);
     const said = text === null ? [] : words(text);
+    const time = said.length > 0 && timeOf !== undefined
+      ? timeKey(timeOf, uri, payload)
+      : null;
     return {
       uri,
       key: orderKey(uri),
       words: said.length === 0 ? null : said,
+      time,
       folders: foldersOf(uri),
     };
   }
@@ -483,6 +660,7 @@ export function neo4jSearch(
           );
         }
         const asked = parseSearchLocator(locator);
+        refuseOrder(asked, orders, "neo4jSearch");
         if (asked.rows === "records" && store === undefined) {
           throw new SearchError(
             `${locator} asks for rows, and this search node has no store to read them from; ask for URIs (format=uris)`,
@@ -522,7 +700,9 @@ export function neo4jSearch(
         status: "healthy" as const,
         details: {
           search:
-            "read takes ?search= on a listing or a template and nothing else, answered from a Neo4j graph of the URI tree and its words",
+            `read takes ?search= on a listing or a template and nothing else, answered from a Neo4j graph of the URI tree and its words, in URI order or x-order=${
+              orders.join(" or ")
+            }`,
         },
       };
     },
