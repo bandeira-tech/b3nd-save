@@ -90,7 +90,7 @@ function prng(seed: number): () => number {
 }
 
 /** The URIs of a listing answer: URIs, or `[uri, payload]` rows. */
-function urisOf(answer: unknown, locator: string): {
+function urisOf(answer: unknown, locator: string, rows: "uris" | "records"): {
   uris: string[];
   next: string | null | undefined;
 } {
@@ -99,7 +99,7 @@ function urisOf(answer: unknown, locator: string): {
   }
   const paged = new URLSearchParams(locator.split("?")[1] ?? "").has("limit");
   let next: string | null | undefined = undefined;
-  let rows = answer;
+  let found = answer;
   if (paged) {
     const slot = answer[answer.length - 1];
     if (
@@ -110,12 +110,18 @@ function urisOf(answer: unknown, locator: string): {
       throw new Error(`${locator} asked for a page and has no cursor slot`);
     }
     next = slot[1].next === null ? null : slot[0];
-    rows = answer.slice(0, -1);
+    found = answer.slice(0, -1);
   }
-  const uris = rows.map((row) => {
-    if (typeof row === "string") return row;
-    if (Array.isArray(row) && typeof row[0] === "string") return row[0];
-    throw new Error(`${locator} answered a row that is not a URI`);
+  // A search changes which rows come back, never their shape.
+  const uris = found.map((row) => {
+    if (rows === "uris" && typeof row === "string") return row;
+    if (
+      rows === "records" && Array.isArray(row) && row.length === 2 &&
+      typeof row[0] === "string"
+    ) return row[0];
+    throw new Error(
+      `${locator} answered ${JSON.stringify(row)} where it asked for ${rows}`,
+    );
   });
   return { uris, next };
 }
@@ -245,8 +251,14 @@ export async function searchConformance(
       .map(([uri]) => uri)
       .sort(compare);
 
+    // Ask for records at times: a template with format=records, a glob
+    // listing without format=uris.
+    const rows = random() < 0.25 ? "records" : "uris";
+    const shaped = glob
+      ? (rows === "uris" ? base : base.replace("&format=uris", ""))
+      : (rows === "uris" ? base : `${base}&format=records`);
     const limit = random() < 0.5 ? undefined : 1 + Math.floor(random() * 7);
-    const locator = `${base}&search=${encodeURIComponent(search)}${
+    const locator = `${shaped}&search=${encodeURIComponent(search)}${
       limit === undefined ? "" : `&limit=${limit}`
     }`;
     const got: string[] = [];
@@ -254,7 +266,13 @@ export async function searchConformance(
     for (let page = 0; at !== null; page++) {
       if (page > expected.length + 2) fail(`${locator} does not stop paging`);
       const [[, answer]] = await subject.read([at]);
-      const { uris, next } = urisOf(answer, at);
+      let shaped: ReturnType<typeof urisOf>;
+      try {
+        shaped = urisOf(answer, at, rows);
+      } catch (e) {
+        return fail((e as Error).message);
+      }
+      const { uris, next } = shaped;
       if (limit !== undefined && uris.length > limit) {
         fail(`${at} answered ${uris.length} rows for limit=${limit}`);
       }

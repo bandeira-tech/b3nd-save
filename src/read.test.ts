@@ -15,9 +15,10 @@ const rows: Output<string>[] = [
   ["s://a/2", "b"],
 ];
 
-Deno.test("default returns rows as full Output[]", () => {
+Deno.test("default returns rows as full Output[], in URI order", () => {
+  // In the order a cursor is compared in, so a page never skips a row.
   const out = applyReadParams(rows, {}, "test");
-  assertEquals(out, rows);
+  assertEquals(out, [rows[1], rows[2], rows[0]]);
 });
 
 Deno.test("sortBy=uri asc", () => {
