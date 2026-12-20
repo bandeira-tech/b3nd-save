@@ -12,13 +12,19 @@
  *   4. ms per record written, in bulk and one at a time.
  *
  * Each is measured twice: on an index sorted on `uri` (what
- * `provisionElasticsearchSearch` makes) and on one that is not.
+ * `provisionElasticsearchSearch` makes) and on one that is not. On the
+ * sorted index, each search is also asked in the ranked orders
+ * (`x-order=relevance`, `x-order=recent`) beside URI order, with the same
+ * limit, to show what ranking costs. Each note carries an `updatedAt` that
+ * is its time and not its text.
  *
  *     podman run -d --name b3nd-search-es -p 127.0.0.1:9200:9200 \
  *       -e discovery.type=single-node -e xpack.security.enabled=false \
  *       -e ES_JAVA_OPTS="-Xms512m -Xmx512m" \
  *       docker.elastic.co/elasticsearch/elasticsearch:8.15.0
  *     B3ND_ES_URL=http://localhost:9200 deno run -A tests/search-es-measure.ts [records] [runs]
+ *
+ * `B3ND_ES_INDEX_PREFIX` names the indexes on a shared cluster.
  */
 
 import type {
@@ -32,7 +38,13 @@ import {
   elasticsearchSearch,
   elasticsearchSearchIndexBody,
 } from "../src/search/elasticsearch.ts";
-import { jsonText, matches, words } from "../src/search/text.ts";
+import {
+  jsonText as anyJsonText,
+  matches,
+  type TextOf,
+  type TimeOf,
+  words,
+} from "../src/search/text.ts";
 import { fetchExecutor } from "./helpers/elasticsearch-search-executor.ts";
 
 const ES_URL = Deno.env.get("B3ND_ES_URL");
@@ -42,6 +54,21 @@ if (!ES_URL) {
 }
 const RECORDS = Number(Deno.args[0] ?? 10_000);
 const RUNS = Number(Deno.args[1] ?? 100);
+const PREFIX = Deno.env.get("B3ND_ES_INDEX_PREFIX") ?? "b3nd-search-";
+
+/** A note's text: its title and body, not its time. */
+const jsonText: TextOf = (uri, payload) => {
+  const value = JSON.parse(new TextDecoder().decode(payload as Uint8Array));
+  return anyJsonText(uri, { title: value.title, body: value.body });
+};
+/** A note's time: its `updatedAt`. */
+const timeOf: TimeOf = (_uri, payload) =>
+  JSON.parse(new TextDecoder().decode(payload as Uint8Array)).updatedAt ??
+    null;
+const plainText = (p: unknown) => {
+  const { title, body } = p as { title: string; body: string };
+  return `${title} ${body}`;
+};
 const OWN = 2_000;
 
 function prng(seed: number): () => number {
@@ -101,6 +128,7 @@ for (let i = 0; i < OWN; i++) {
     title: sentence(3),
     body: sentence(6 + Math.floor(random() * 20)) +
       (i % 700 === 5 ? ` ${ELSEWHERE}` : ""),
+    updatedAt: 1_700_000_000_000 + ((i * 7919) % 100_000) * 1000,
   }]);
 }
 for (let i = 0; corpus.length < RECORDS; i++) {
@@ -110,22 +138,23 @@ for (let i = 0; corpus.length < RECORDS; i++) {
     title: sentence(3),
     body: sentence(6 + Math.floor(random() * 20)) +
       (random() < 0.4 ? ` ${ELSEWHERE}` : ""),
+    updatedAt: 1_700_000_000_000 + ((i * 7919) % 100_000) * 1000,
   }]);
 }
 
 // Searches, picked from what this owner says.
 const mine = corpus.slice(0, OWN);
 const df = new Map<string, number>();
-for (const [uri, p] of mine) {
-  for (const w of words(jsonText(uri, p)!)) df.set(w, (df.get(w) ?? 0) + 1);
+for (const [, p] of mine) {
+  for (const w of words(plainText(p))) df.set(w, (df.get(w) ?? 0) + 1);
 }
 const byDf = [...df.entries()].sort((a, b) => b[1] - a[1]);
 const dense = byDf[0][0];
 const rare = byDf.find(([w, n]) => n === 3 && w.length >= 5)![0];
 const truth = (search: string) =>
-  mine.filter(([uri, p]) => matches(jsonText(uri, p)!, search)).length;
+  mine.filter(([, p]) => matches(plainText(p), search)).length;
 const everywhere = (search: string) =>
-  corpus.filter(([uri, p]) => matches(jsonText(uri, p)!, search)).length;
+  corpus.filter(([, p]) => matches(plainText(p), search)).length;
 
 type Kind = [name: string, search: string, limit: number | undefined];
 const KINDS: Kind[] = [
@@ -183,7 +212,7 @@ function iterated(profile: unknown): number {
 }
 
 async function measure(sorted: boolean) {
-  const index = `b3nd-search-measure-${sorted ? "sorted" : "unsorted"}`;
+  const index = `${PREFIX}measure-${sorted ? "sorted" : "unsorted"}`;
   await executor.deleteIndex(index);
   const body = elasticsearchSearchIndexBody() as {
     settings: Record<string, unknown>;
@@ -195,6 +224,7 @@ async function measure(sorted: boolean) {
     index,
     store: client,
     textOf: jsonText,
+    timeOf,
     refresh: "wait_for",
   });
 
@@ -213,6 +243,7 @@ async function measure(sorted: boolean) {
     executor,
     index,
     textOf: jsonText,
+    timeOf,
     refresh: false,
   });
   let t = performance.now();
@@ -286,6 +317,40 @@ async function measure(sorted: boolean) {
     );
   }
 
+  // The same searches in each order, URIs only, with the same limits.
+  const ordered: string[] = [];
+  for (const [name, words, limit] of sorted ? KINDS : []) {
+    for (const order of ["uri", "relevance", "recent"] as const) {
+      const locator = `${ME}{id}?search=${encodeURIComponent(words)}${
+        limit === undefined ? "" : `&limit=${limit}`
+      }${order === "uri" ? "" : `&x-order=${order}`}`;
+      const [[, check]] = await search.read<unknown[]>([locator]);
+      const got = limit === undefined ? check.length : check.length - 1;
+      const want = truth(words);
+      if (got !== (limit === undefined ? want : Math.min(limit, want))) {
+        throw new Error(`${locator}: ${got} found, ${want} true`);
+      }
+      for (let i = 0; i < 10; i++) await search.read([locator]);
+      const times: number[] = [];
+      for (let i = 0; i < RUNS; i++) {
+        const t0 = performance.now();
+        await search.read([locator]);
+        times.push(performance.now() - t0);
+      }
+      executor.extra = { profile: true };
+      executor.seen = [];
+      await search.read([locator]);
+      const it = executor.seen.reduce((n, r) => n + iterated(r.profile), 0);
+      const rounds = executor.seen.length;
+      executor.extra = {};
+      ordered.push(
+        `| ${name} | ${order} | ${want} | ${it} | ${rounds} | ${
+          ms(percentile(times, 0.5))
+        } | ${ms(percentile(times, 0.95))} |`,
+      );
+    }
+  }
+
   // A batch of the four, one read.
   const batchLocators = KINDS.map(([, w, l]) =>
     `${ME}{id}?search=${encodeURIComponent(w)}${l ? `&limit=${l}` : ""}`
@@ -318,6 +383,13 @@ async function measure(sorted: boolean) {
   );
   console.log("|---|---|---|---|---|---|---|---|");
   for (const row of rows) console.log(row);
+  if (ordered.length > 0) {
+    console.log(
+      `\nBy order, URIs only:\n\n| search | order | matches here | docs iterated | engine searches | p50 ms | p95 ms |`,
+    );
+    console.log("|---|---|---|---|---|---|---|");
+    for (const row of ordered) console.log(row);
+  }
   console.log(
     `\nAll four in one read (one _msearch): ${
       ms(percentile(batchTimes, 0.5))
