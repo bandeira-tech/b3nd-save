@@ -682,25 +682,42 @@ deadline waited until the caller gave up (10 s), and while it waited every
 locator of the read, for every app, was held with it.
 
 `deadlineMs` bounds that wait. It covers the whole read: every round asked of
-the engine and the store read for rows. Past it:
+the engine and the store read for rows. Each locator is answered in its own
+slot, as soon as its own answer is whole; at the deadline:
 
-- the read is refused with `SearchDeadlineError`. Its message names what the
-  read was waiting on, the engine (`Neo4j`, `Elasticsearch (index notes)`) or
-  `the store`, and its fields carry the same (`waitingOn`, `deadlineMs`,
-  `locators`). It carries no `code`: it is the node failing, not the caller's
-  mistake, so a transport answers it as a 5xx, never as the 400 of a refused
-  locator;
+- every search already answered keeps its answer;
+- every other search is refused in its slot, with the payload
+  `{ refused: { code: "deadline", message, waitingOn } }`, where `waitingOn` is
+  the engine (`Neo4j`, `Elasticsearch (index notes)`) or `the store`. The read
+  itself answers: one `200` over HTTP, the other slots as they are (see
+  [`PROTOCOLS.md`](PROTOCOLS.md#a-searchs-answer-or-its-refusal));
 - the request in flight is handed an aborted `AbortSignal`
   (`Neo4jExecutor.run(cypher, params, { signal })`,
   `ElasticsearchSearchExecutor.msearch(index, bodies, { signal })`). An executor
   that passes it to `fetch` stops the request there; one that ignores it is not
-  waited for, its late answer is dropped, and no further round is asked;
-- the whole read is refused, every locator of it, not only the ones the engine
-  held. b3nd-core's `read` answers one `Output` per locator and has no
-  per-locator failure: anything that fails throws, and the rig fails the batch
-  (`ProtocolRead` and `Rig.read`). Until the grammar says what a failed
-  locator's answer is, the deadline is what keeps one stalled engine from
-  holding a read without end.
+  waited for, its late answer is dropped, and no further round is asked.
+
+A failure is refused the same way, in the slots it touched and no others
+(`code: "engine"` or `"store"`, with `waitingOn` and the error's message):
+
+- **Neo4j**: plain and ranked searches are separate statements, so one may fail
+  or stall while the other answers. A search for URIs is answered as soon as the
+  graph has answered it; a store that stalls or fails holds back only the
+  searches for rows.
+- **Elasticsearch**: one `_msearch` per round carries every search, so a failed
+  or stalled `_msearch` refuses every search still going; an error in one of its
+  responses (a shard refusing one query) refuses that search alone. Searches for
+  URIs are answered before the round's store read.
+- **`declaredSearch`**: each index's layer is read apart, so one index's engine
+  failing, or stalling past its node's deadline, leaves the other indexes'
+  answers and the plain reads as they are. A layer that throws (an operator's
+  own node) has its searches refused (`engine`, waiting on `the index layer`),
+  unless what it threw says the caller's locator is wrong (`INVALID_URI`): that
+  throws the read.
+- **FTS5, postings, scan**: a search the engine (`FTS5`) or the node behind
+  fails is refused in its slot. Postings ask the node behind for every search of
+  a read at once, so a failure of that one read refuses each of them; a plain
+  locator beside them is read apart, and its failure throws.
 
 Choose `deadlineMs` from what the caller waits. An omnibar that sends a read per
 keystroke and drops answers older than the last keystroke wants a deadline under
@@ -708,10 +725,10 @@ its own patience, well above the engine's p95 (the omnibar measures put every
 engine under 50 ms p95 at 50 locators on the small fixture, and Neo4j at up to 1
 s p50 on the large one; see [`README.md`](README.md#omnibar)).
 
-To keep one engine's stall from refusing another engine's locators, put each
-engine on a node of its own and send each its own `read`: a read that holds only
-Elasticsearch's locators is not refused when Neo4j stalls. A rig that routes one
-`read` to several nodes fails the batch if any of them throws.
+A node that cannot be reached at all still throws: its transport failed, and
+there is no slot to answer in. A rig that routes one `read` to several nodes
+fails the batch when any of them throws (`Rig.read` waits on every route with
+`Promise.all`); see [`PROTOCOLS.md`](PROTOCOLS.md#behind-a-rig).
 
 FTS5, postings and scan have no deadline: they answer in the process, from the
 database beside it, and a stalled SQLite stalls the process, not a request.
@@ -753,9 +770,12 @@ Owner isolation stays the door's job. What the wrappers refuse on their own
 follows from what they index, not from who asks (see
 [`README.md`](README.md#doors)).
 
-A search that finds nothing answers an empty page. A refused search answers
-`400` with `INVALID_URI`. A door that wants a miss and a wall to read alike maps
-its own refusals to an empty answer.
+A search that finds nothing answers an empty page. A search the caller got wrong
+throws `SearchError`, `400` with `INVALID_URI`, and the whole read with it. A
+search the node cannot answer now (an engine down, an index filling or not
+served) is refused in its own slot
+([`PROTOCOLS.md`](PROTOCOLS.md#a-searchs-answer-or-its-refusal)). A door that
+wants a miss and a wall to read alike maps its own refusals to an empty answer.
 
 ## What to watch
 
@@ -763,9 +783,11 @@ its own refusals to an empty answer.
   `postings` for `indexing`) naming its scope.
 - Errors from `receive` under `ftsSearch`: the index did not follow a write.
   Repair with `backfillFts`.
-- `SearchDeadlineError` from a search: the engine or the store did not answer
-  within `deadlineMs`. `waitingOn` says which. Many in a row, with the node up,
-  is a stalled engine (see [A stalled engine](#a-stalled-engine)).
+- Refusals in search slots (`isSearchRefusal`), by `code`: `deadline` and
+  `engine` many in a row with the node up is a stalled or failing engine,
+  `waitingOn` says which (see [A stalled engine](#a-stalled-engine)); `store` is
+  the node behind; `filling` and `unserved` are an index's state, as `status()`
+  shows it.
 - `… has layout …, this code reads layout 2`: a new version met an old index.
   Rebuild it.
 - Rows read and written per search and per write, at the node that serves them
@@ -777,9 +799,9 @@ its own refusals to an empty answer.
 
 ## Not covered yet
 
-- A failure that stays one locator's. b3nd-core's `read` has no per-locator
-  failure, so an engine that throws or passes its deadline refuses every locator
-  of the read it was asked in (see [A stalled engine](#a-stalled-engine)).
+- A route that cannot be reached, behind a rig. `Rig.read` rejects the whole
+  read when one route's node throws; settling each route apart is a change to
+  b3nd-core (see [`PROTOCOLS.md`](PROTOCOLS.md#behind-a-rig)).
 
 - Ranked orders beyond `relevance` and `recent`: "nearest in time to a moment"
   for events is not built (see [`README.md`](README.md#another-order-later)).
