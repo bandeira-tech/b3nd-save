@@ -178,6 +178,23 @@ like anything.
 the node does serve and how far the fill stands. Switch on `code`, never on
 `message`.
 
+### Never a wall
+
+Every code describes the node's state, never the asker's rights. No refusal
+means "you may not": there is no `forbidden` code, and a door must not invent
+one. A door in front of a search node keeps the reader inside their walls by
+answering a locator outside them as nothing (an empty answer), so a miss and a
+wall read the same and a refusal never tells a reader that something they may
+not see exists. Authorization stays at the door; a refusal slot is only ever the
+node saying what state it is in.
+
+### What reaches a browser
+
+`waitingOn` and `message` name internal things: an engine, an index, the store
+behind. An operator's edge may strip or rename them before an answer leaves for
+a browser (`waitingOn: "search"`, a generic message). `code` stays as it is: it
+is the stable part a reader switches on.
+
 ### What throws instead
 
 A refusal is what a well-formed search meets at this node now, and it may not
