@@ -526,6 +526,20 @@ export function matcher(
   };
 }
 
+/**
+ * True when `prefix` spells out what a locator is routed by: `scheme://host/`
+ * for a URI with a scheme, the first segment and its `/` for one without
+ * (`orgs/…`). A template whose first hole falls before that could name
+ * anything a rig serves.
+ */
+export function spellsOutRoute(prefix: string): boolean {
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/]*\//.test(prefix)) return true;
+  // No scheme: a first segment, then "/". A prefix that starts like a
+  // scheme ("x:") with no "//" is not taken for a path.
+  return !/^[A-Za-z][A-Za-z0-9+.-]*:/.test(prefix) &&
+    /^[^/]+\//.test(prefix);
+}
+
 // ── onto the grammar the stores in this package already serve ───────
 
 /**
@@ -562,9 +576,9 @@ export function toGlobLocator(p: TemplatePlan): string {
   }
   // The stores, and every rig in front of them, route a locator by its
   // scheme and host. A hole there leaves nothing to route by.
-  if (!/^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/]*\//.test(p.prefix)) {
+  if (!spellsOutRoute(p.prefix)) {
     throw new TemplateError(
-      "The glob grammar routes by scheme and host, so a template must spell both out before its first variable",
+      "The glob grammar routes by scheme and host (or, with no scheme, by the first segment), so a template must spell that out before its first variable",
     );
   }
   const holes = p.tail.filter((t): t is Hole => t.kind === "hole");

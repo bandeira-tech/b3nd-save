@@ -27,6 +27,32 @@ import { compileSaveGlob } from "../glob.ts";
 import { parseUrl } from "../url.ts";
 import { parseSearch, type Search, SEARCH_PARAM, SearchError } from "./text.ts";
 
+/**
+ * The literal text every URI a locator can answer starts with: the whole
+ * URI for a plain locator, the text before the first wildcard segment for
+ * a glob, the text before the first hole for a template. Query strings
+ * (`?search=`, `limit`, `cursor`) never widen it.
+ *
+ * This is what a door should judge a read by. A door that parses a path
+ * segment by segment (the owner is the third segment, say) sees `{owner}`
+ * or `*` there and has to guess; a door that asks whether
+ * `literalScope(locator)` starts with a root it admits cannot be widened
+ * by a hole, because nothing outside that prefix is ever answered.
+ */
+export function literalScope(locator: string): string {
+  const mark = locator.indexOf("?");
+  const path = mark < 0 ? locator : locator.slice(0, mark);
+  const hole = path.indexOf("{");
+  const literal = hole < 0 ? path : path.slice(0, hole);
+  // A glob segment opens at its "/"; keep the prefix up to that "/".
+  const schemeEnd = literal.indexOf("://");
+  const from = schemeEnd < 0 ? 0 : schemeEnd + 3;
+  const star = literal.slice(from).search(/[*]/);
+  if (star < 0) return literal;
+  const at = from + star;
+  return literal.slice(0, literal.lastIndexOf("/", at) + 1);
+}
+
 /** True when a locator carries `?search=`. */
 export function isSearch(locator: string): boolean {
   const mark = locator.indexOf("?");
