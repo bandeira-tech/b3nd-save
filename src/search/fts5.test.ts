@@ -1,0 +1,338 @@
+/// <reference lib="deno.ns" />
+
+import { assertEquals, assertRejects } from "@std/assert";
+import { type BindValue, Database } from "@db/sqlite";
+import type { Output } from "@bandeira-tech/b3nd-core/types";
+import { SaveClient, type SaveMapper } from "../clients/mod.ts";
+import { BYTES_ENTITY } from "../entity.ts";
+import { SqliteStore } from "../sqlite/store.ts";
+import type { SqliteExecutor } from "../sqlite/mod.ts";
+import { searchConformance } from "./conformance.ts";
+import { ftsSearch, matchExpression, provisionFtsSearch } from "./fts5.ts";
+import { jsonText, SearchError, type TextOf, words } from "./text.ts";
+
+function executorOf(db: Database): SqliteExecutor {
+  let depth = 0;
+  const executor: SqliteExecutor = {
+    query(sql, args) {
+      const rows = db.prepare(sql).all(...((args ?? []) as BindValue[]));
+      return { rows: rows as Record<string, unknown>[] };
+    },
+    transaction(fn) {
+      if (depth > 0) return fn(executor);
+      depth++;
+      db.exec("BEGIN");
+      try {
+        const out = fn(executor);
+        db.exec("COMMIT");
+        return out;
+      } catch (e) {
+        db.exec("ROLLBACK");
+        throw e;
+      } finally {
+        depth--;
+      }
+    },
+  };
+  return executor;
+}
+
+// The protocol of these tests: JSON payloads, kept by the store as bytes it
+// does not read.
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+const mapJson: SaveMapper<unknown, unknown> = {
+  toStore: (uri, payload) => ({
+    uri,
+    record: payload === undefined
+      ? undefined
+      : { payload: encoder.encode(JSON.stringify(payload)) },
+  }),
+  fromStore: (uri, record) => ({
+    uri,
+    payload: record === undefined
+      ? undefined
+      : JSON.parse(decoder.decode(record.payload as Uint8Array)),
+  }),
+};
+
+async function setup(textOf: TextOf, scope = ["mutable://app/"]) {
+  const db = new Database(":memory:");
+  const executor = executorOf(db);
+  const store = new SqliteStore("t", executor);
+  await store.provisionEntity(store.entitySupport(BYTES_ENTITY));
+  provisionFtsSearch(executor, "t_search");
+  const node = ftsSearch(new SaveClient(mapJson, BYTES_ENTITY, store), {
+    executor,
+    textOf,
+    scope,
+    table: "t_search",
+  });
+  return { db, executor, node };
+}
+
+Deno.test("fts5 - FTS5 is compiled into the SQLite the tests use", () => {
+  const db = new Database(":memory:");
+  try {
+    const [{ fts5 }] = db.prepare(
+      "SELECT sqlite_compileoption_used('ENABLE_FTS5') AS fts5",
+    ).all() as { fts5: number }[];
+    assertEquals(fts5, 1);
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("fts5 - searchConformance passes", async () => {
+  const dbs: Database[] = [];
+  try {
+    for (const seed of [1, 2, 3, 4, 5, 6]) {
+      const { found } = await searchConformance(async (textOf) => {
+        const { db, node } = await setup(textOf);
+        dbs.push(db);
+        return {
+          write: async (outputs) => {
+            await node.receive(outputs);
+          },
+          read: (locators) => node.read(locators),
+        };
+      }, { seed, globs: true });
+      if (found === 0) throw new Error(`seed ${seed} found nothing at all`);
+    }
+  } finally {
+    for (const db of dbs) db.close();
+  }
+});
+
+Deno.test("fts5 - a large corpus pages the same through either way of finding", async () => {
+  // Enough records that the walk and the engine both run several rounds
+  // before one of them is done.
+  const { db, node } = await setup(jsonText);
+  try {
+    const records: Output[] = [];
+    for (let i = 0; i < 600; i++) {
+      const id = String(i).padStart(4, "0");
+      const title = i % 3 === 0
+        ? "common dentist"
+        : i % 97 === 0
+        ? "rare words"
+        : "other";
+      records.push([`mutable://app/n/${i % 2 ? "a" : "b"}/${id}`, { title }]);
+    }
+    await node.receive(records);
+    for (
+      const [search, n] of [["dent", 200], ["rare", 4], ["nothing", 0]] as const
+    ) {
+      for (const limit of [undefined, 1, 7, 50]) {
+        const got: string[] = [];
+        let at: string | null = `mutable://app/n/{s}/{id}?search=${search}${
+          limit ? `&limit=${limit}` : ""
+        }`;
+        while (at !== null) {
+          const [[, answer]] = await node.read<unknown[]>([at]);
+          if (limit === undefined) {
+            got.push(...(answer as string[]));
+            at = null;
+          } else {
+            const slot = answer[answer.length - 1] as [
+              string,
+              { next: string | null },
+            ];
+            got.push(...(answer.slice(0, -1) as string[]));
+            at = slot[1].next === null ? null : slot[0];
+          }
+        }
+        const expected = records
+          .filter(([, p]) => (p as { title: string }).title.includes(search))
+          .map(([uri]) => uri)
+          .sort();
+        assertEquals(got.length, n, `${search} limit=${limit}`);
+        assertEquals(got, expected, `${search} limit=${limit}`);
+      }
+    }
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("fts5 - a rewrite replaces what a record said, null text and deletes take it out", async () => {
+  const sealed: TextOf = (uri, payload) =>
+    uri.endsWith("sealed") ? null : jsonText(uri, payload);
+  const { db, node } = await setup(sealed);
+  const find = async (search: string) =>
+    (await node.read<string[]>([
+      `mutable://app/notes/{id}?search=${search}`,
+    ]))[0][1];
+  try {
+    await node.receive([
+      ["mutable://app/notes/1", { title: "Ana dentist" }],
+      ["mutable://app/notes/2", { title: "Ana dentist" }],
+      ["mutable://app/notes/3", { title: "Ana dentist" }],
+    ]);
+    assertEquals(await find("dent"), [
+      "mutable://app/notes/1",
+      "mutable://app/notes/2",
+      "mutable://app/notes/3",
+    ]);
+
+    await node.receive([["mutable://app/notes/1", { title: "Bruno café" }]]);
+    assertEquals(await find("dent"), [
+      "mutable://app/notes/2",
+      "mutable://app/notes/3",
+    ]);
+    assertEquals(await find("cafe"), ["mutable://app/notes/1"]);
+
+    // The text a protocol cannot read, and text with no words, are not
+    // searchable; the record is still kept behind.
+    await node.receive([
+      ["mutable://app/notes/2", { n: null }],
+      ["mutable://app/notes/3", null],
+      ["mutable://app/notes/4-sealed", { title: "Ana dentist" }],
+    ]);
+    assertEquals(await find("dent"), []);
+    assertEquals(await find("ana"), []);
+    const [[, kept]] = await node.read(["mutable://app/notes/2"]);
+    assertEquals(kept, { n: null });
+    const count = db.prepare("SELECT count(*) AS n FROM t_search_docs").all();
+    assertEquals(count, [{ n: 1 }]);
+
+    // The same text again writes nothing.
+    await node.receive([["mutable://app/notes/1", { title: "Bruno café" }]]);
+    assertEquals(await find("bruno"), ["mutable://app/notes/1"]);
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("fts5 - FTS5 syntax in a search is read as words, never as syntax", async () => {
+  const { db, node } = await setup(jsonText);
+  try {
+    await node.receive([
+      ["mutable://app/n/1", { title: "near the dentist" }],
+      ["mutable://app/n/2", { title: "dentist" }],
+      ["mutable://app/n/3", { title: "words: OR AND NOT" }],
+      ["mutable://app/n/4", { title: "x-ray ^caret *star" }],
+    ]);
+    const ask = async (search: string) =>
+      (await node.read<string[]>([
+        `mutable://app/n/{id}?search=${encodeURIComponent(search)}`,
+      ]))[0][1];
+    assertEquals(await ask('"dent'), [
+      "mutable://app/n/1",
+      "mutable://app/n/2",
+    ]);
+    assertEquals(await ask("NEAR(dent the)"), ["mutable://app/n/1"]);
+    assertEquals(await ask("-dentist"), [
+      "mutable://app/n/1",
+      "mutable://app/n/2",
+    ]);
+    assertEquals(await ask("NOT dentist"), []);
+    assertEquals(await ask("words: OR"), ["mutable://app/n/3"]);
+    assertEquals(await ask("title:dent"), []);
+    assertEquals(await ask("^caret* star"), ["mutable://app/n/4"]);
+    assertEquals(await ask("dent* OR x"), []);
+    // What the engine is handed: quoted prefixes, nothing else.
+    assertEquals(matchExpression(["near", "or"]), '"wnear"* AND "wor"*');
+    assertEquals(matchExpression(['a"b']), '"wa""b"*');
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("fts5 - folded forms are found the way text.ts finds them", async () => {
+  const { db, node } = await setup(jsonText);
+  try {
+    const texts = [
+      "ﬁle",
+      "ｆｕｌｌ",
+      "x²",
+      "Ⅻ",
+      "ǅemal",
+      "𝒜lpha",
+      "José",
+      "ᦰᦱ",
+      "İstanbul",
+    ];
+    await node.receive(
+      texts.map((text, i): Output => [`mutable://app/f/${i}`, { text }]),
+    );
+    for (const [i, text] of texts.entries()) {
+      for (const word of words(text)) {
+        for (const cut of [1, Array.from(word).length]) {
+          const search = Array.from(word).slice(0, cut).join("");
+          const [[, got]] = await node.read<string[]>([
+            `mutable://app/f/{id}?search=${encodeURIComponent(search)}`,
+          ]);
+          assertEquals(
+            got.includes(`mutable://app/f/${i}`),
+            true,
+            `${text} by ${search}`,
+          );
+        }
+      }
+    }
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("fts5 - records come back as records, other locators pass through", async () => {
+  const { db, node } = await setup(jsonText);
+  try {
+    await node.receive([
+      ["mutable://app/n/a/1", { title: "Ana" }],
+      ["mutable://app/n/a/2", { title: "Ana Souza" }],
+      ["mutable://app/n/b/3", { title: "Ana" }],
+    ]);
+    const answers = await node.read([
+      "mutable://app/n/a/1",
+      "mutable://app/n/{g}/{id}?search=souza&format=records",
+      "mutable://app/n/a/**?fn=find&search=ana&limit=1",
+      "mutable://app/n/a/?fn=ls&format=uris",
+    ]);
+    assertEquals(answers[0], ["mutable://app/n/a/1", { title: "Ana" }]);
+    assertEquals(answers[1][1], [[
+      "mutable://app/n/a/2",
+      { title: "Ana Souza" },
+    ]]);
+    assertEquals(answers[2][1], [
+      ["mutable://app/n/a/1", { title: "Ana" }],
+      [
+        "mutable://app/n/a/**?fn=find&search=ana&limit=1&cursor=mutable%3A%2F%2Fapp%2Fn%2Fa%2F1",
+        { next: "mutable://app/n/a/1" },
+      ],
+    ]);
+    assertEquals(answers[3][1], ["mutable://app/n/a/1", "mutable://app/n/a/2"]);
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("fts5 - a search outside the index's scope is refused, and what is outside is not indexed", async () => {
+  const { db, node } = await setup(jsonText, ["mutable://app/in/"]);
+  try {
+    await node.receive([
+      ["mutable://app/in/1", { title: "Ana" }],
+      ["mutable://app/out/1", { title: "Ana" }],
+    ]);
+    assertEquals(
+      (await node.read(["mutable://app/in/{id}?search=ana"]))[0][1],
+      ["mutable://app/in/1"],
+    );
+    await assertRejects(
+      () => node.read(["mutable://app/{dir}/{id}?search=ana"]),
+      SearchError,
+      "outside",
+    );
+    await assertRejects(
+      () => node.read(["mutable://app/out/{id}?search=ana"]),
+      SearchError,
+    );
+    assertEquals(
+      db.prepare("SELECT uri FROM t_search_docs").all(),
+      [{ uri: "mutable://app/in/1" }],
+    );
+  } finally {
+    db.close();
+  }
+});
