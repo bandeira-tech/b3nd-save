@@ -193,6 +193,7 @@ const CODE_POINT_ORDER_SQL =
 interface Tables {
   docs: string;
   fts: string;
+  layout: string;
 }
 
 function tables(table: string): Tables {
@@ -201,8 +202,20 @@ function tables(table: string): Tables {
       `ftsSearch: table must match ${IDENTIFIER_PATTERN.source}; got '${table}'`,
     );
   }
-  return { docs: `${table}_docs`, fts: `${table}_fts` };
+  return {
+    docs: `${table}_docs`,
+    fts: `${table}_fts`,
+    layout: `${table}_layout`,
+  };
 }
+
+/**
+ * What an index's rows mean. Raised whenever what is written changes in a
+ * way an older index cannot answer for (scope tokens, at 2): an index of
+ * another layout is refused, not searched, because it would answer
+ * "nothing found" for records it holds.
+ */
+export const FTS_LAYOUT = 2;
 
 /** The statements that make the index's two tables, if they are not there. */
 export function ftsSearchSchema(table: string): string[] {
@@ -213,12 +226,52 @@ export function ftsSearchSchema(table: string): string[] {
   ];
 }
 
-/** Make the index's tables. Asked for once, by whoever owns the database. */
+/**
+ * Make the index's tables. Asked for once, by whoever owns the database.
+ * An index made by an older layout is left as it is, unmarked, so it is
+ * refused until its tables are dropped and it is filled again by
+ * `backfillFts`.
+ */
 export function provisionFtsSearch(
   executor: SqliteExecutor,
   table: string,
 ): void {
+  const t = tables(table);
+  const had = executor.query(
+    `SELECT name FROM sqlite_master WHERE name IN (?, ?)`,
+    [t.docs, t.layout],
+  ).rows.map((row) => (row as { name: string }).name);
+  const older = had.includes(t.docs) && !had.includes(t.layout);
   for (const sql of ftsSearchSchema(table)) executor.query(sql);
+  if (older) return;
+  executor.query(
+    `CREATE TABLE IF NOT EXISTS "${t.layout}" (version INTEGER NOT NULL)`,
+  );
+  const marked = executor.query(`SELECT version FROM "${t.layout}"`).rows;
+  if (marked.length === 0) {
+    executor.query(`INSERT INTO "${t.layout}" (version) VALUES (?)`, [
+      FTS_LAYOUT,
+    ]);
+  }
+}
+
+/** Refuse an index whose rows mean something else than this code writes. */
+function checkLayout(executor: SqliteExecutor, t: Tables, who: string): void {
+  let version: unknown;
+  try {
+    version = (executor.query(`SELECT version FROM "${t.layout}"`).rows[0] as
+      | { version?: unknown }
+      | undefined)?.version;
+  } catch {
+    version = undefined;
+  }
+  if (Number(version) !== FTS_LAYOUT) {
+    throw new Error(
+      `${who}: the index in "${t.docs}" has layout ${
+        version ?? "none"
+      }, this code reads layout ${FTS_LAYOUT}; drop its tables, provision again and fill it with backfillFts`,
+    );
+  }
 }
 
 /** A word as the index holds it. */
@@ -356,6 +409,7 @@ function openIndex(options: FtsSearchOptions, who: string) {
   }
   const t = tables(options.table);
   const roots = scope.map((entry) => root(entry, who));
+  checkLayout(executor, t, who);
 
   /**
    * The prefix of the scope a URI is under, cut back to a "/": the

@@ -669,3 +669,35 @@ Deno.test("fts5 - one transaction around receive takes back the records when the
     db.close();
   }
 });
+
+Deno.test("ftsSearch - an index of an older layout is refused, not searched", async () => {
+  const { db, executor, inner, options } = await setup(jsonText);
+  await inner.receive([
+    ["mutable://app/n/1", { t: "Ana dentist" }],
+  ]);
+  // An index as an older layout left it: tables there, no layout mark.
+  db.exec(`DROP TABLE "t_search_layout"`);
+  provisionFtsSearch(executor, "t_search");
+  const refused = (e: unknown) => /has layout none/.test((e as Error).message);
+  let error: unknown;
+  try {
+    ftsSearch(inner, options);
+  } catch (e) {
+    error = e;
+  }
+  assertEquals(refused(error), true, String(error));
+  await assertRejects(
+    () => backfillFts(inner, options),
+    Error,
+    "has layout none",
+  );
+  // Dropped and provisioned again, it is filled by backfill and answers.
+  db.exec(`DROP TABLE "t_search_docs"`);
+  db.exec(`DROP TABLE "t_search_fts"`);
+  provisionFtsSearch(executor, "t_search");
+  await backfillFts(inner, options);
+  const [[, found]] = await ftsSearch(inner, options).read([
+    "mutable://app/n/{id}?search=dent",
+  ]);
+  assertEquals(found, ["mutable://app/n/1"]);
+});
