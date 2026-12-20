@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+### Added — search: ranked orders, an extension a node declares
+
+A search may ask for `x-order=relevance` or `x-order=recent`. The answer holds
+exactly the rows URI order would, in another order; without `x-order` nothing
+changes. Any other value is refused, and a node refuses an order it does not
+answer (`SearchError`, `400`), so a ranked ask is never answered in URI order.
+
+- Keys depend on the row's record only (`rank.ts`). `relevance` is one number
+  every node computes alike:
+  `4096 × search words said whole + 4095 − min(distinct
+  words, 4095)`. No
+  engine's own scoring is used: BM25's corpus statistics move every row's score
+  on every write, which a cursor cannot survive. `recent` is the protocol's
+  `TimeOf` (`(uri, payload) => number | null`, new, beside `TextOf`), latest
+  first, no time last; nodes answer it only when given a `timeOf`, with no
+  default and no fallback to a write time.
+- A ranked page's cursor is `cursor=<last uri>&x-after=<its key>`. Under
+  concurrent writes, a row nobody wrote during the paging is answered exactly
+  once; a row written or deleted meanwhile may be missing, or answered once per
+  key it held.
+- `searchable` (reference, both orders), `elasticsearchSearch` (both; `brevity`
+  and `time` fields join the mapping), `neo4jSearch` (both; a `time` property),
+  `ftsSearch` (relevance; `recent` refused), `postingSearch` (refuses both).
+- `searchConformance` takes `orders` and hands the factory a `TimeOf` too: each
+  undeclared order must be refused; ranked pagings must answer the floor's rows
+  once each, `recent` in time order, with writes landing between pages.
+
 ### Added — search: `?search=` on templates and globs (`./search`)
 
 Finding records by what they say is now one read, carried in the address:

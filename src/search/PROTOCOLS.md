@@ -102,6 +102,47 @@ keep their old words until they are written again. For FTS5, run `backfillFts`
 over the scope once (see [`OPERATING.md`](OPERATING.md)); it rewrites every
 record whose words changed.
 
+## A protocol's time
+
+`x-order=recent` orders matches latest first by a time that, like the text, only
+the protocol knows. A store keeps no time this package reads: records carry no
+written-at time in general, and the time a person means is rarely the time the
+bytes landed. So a node orders by time only when it is given a `TimeOf`, beside
+the `TextOf`, with no default:
+
+```ts
+type TimeOf = (uri: string, payload: unknown) => number | null;
+```
+
+- Return a finite number, larger meaning later, in the protocol's own unit.
+- Return `null` for a record with no time: it is still found, after every record
+  that has one, by URI.
+- A note returns its `updatedAt`:
+
+```ts
+import type { TimeOf } from "@bandeira-tech/b3nd-save/search";
+
+const decoder = new TextDecoder();
+export const noteTime: TimeOf = (_uri, payload) => {
+  const note = JSON.parse(decoder.decode(payload as Uint8Array));
+  return typeof note.updatedAt === "number" ? note.updatedAt : null;
+};
+```
+
+An event's time is its own date and start, which is when it happens, not when it
+was written. Latest first is seldom the order events want; nearest to now, in
+both directions, is. That order is not built. It would come as another `x-order`
+whose key is the distance from a moment the locator carries (see
+[`README.md`](README.md#another-order-later)), with the same `TimeOf`.
+
+Do not fall back on a written-at time. If a store does keep one and a protocol
+wants it, the caller passes a `TimeOf` that reads it, explicitly.
+
+A search node that keeps an index (Elasticsearch, Neo4j) stores the time it got
+from `TimeOf` when the record was written, as it stores the words. Records
+indexed before it had a `TimeOf`, or under another one, keep the time they had
+(or none) until they are written again or backfilled.
+
 ## Testing it
 
 `searchConformance` checks a search node against the definition in `text.ts`: it
@@ -140,7 +181,9 @@ Deno.test("my search node holds to the search contract", async () => {
         },
         read: (locators) => node.read(locators),
       };
-    }, { seed, globs: true, deletes: true });
+      // A scan answers x-order=relevance; it must say so, since an order a
+      // subject does not declare must be refused.
+    }, { seed, globs: true, deletes: true, orders: ["relevance"] });
     assert(found > 0);
   }
 });
@@ -148,6 +191,12 @@ Deno.test("my search node holds to the search contract", async () => {
 
 A failure throws `search conformance (seed N): …`; run that seed again to replay
 it.
+
+The factory is also handed a `TimeOf` (the corpus's records then carry a time,
+`at`, that is not their text). A node that answers `x-order=recent` takes it and
+says so in `orders: ["relevance", "recent"]`; the check then asks ranked
+searches too, writes between their pages, and checks the rows of each paging
+(see [`README.md`](README.md#pages-under-writes)).
 
 To test the `TextOf` itself, check it against `matches` on records of your
 protocol:

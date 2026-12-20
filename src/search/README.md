@@ -101,6 +101,95 @@ Each of these answers searches and nothing else, all held to the same check
   graph missed. It has no auth and holds every record's words: the rig reaches
   it, nothing public does.
 
+## Ranked orders (`rank.ts`)
+
+URI order is the floor: every way of answering gives it, and a search without
+`x-order` is answered in it. A node may also declare ranked orders, asked for
+with one more param:
+
+```
+mutable://app/orgs/acme/u1/notes/{id}?search=dent&x-order=relevance&limit=20
+mutable://app/orgs/acme/u1/notes/{id}?search=dent&x-order=recent&limit=20
+```
+
+A ranked answer holds exactly the rows the floor would, in another order. The
+contract promises the set; the order is each order's definition below. `x-order`
+takes `relevance` or `recent` and refuses any other value. A node that does not
+answer an order refuses it (`SearchError`, `400`), and never answers it in URI
+order. `x-order` is taken out of what a scan asks of the node behind, so a store
+never sees it.
+
+### The key of a row
+
+Each row has a key, and rows come by key, largest first, then by URI ascending.
+A key is a function of the row's own record and the search, and of nothing else.
+
+- `relevance`: one number, `relevance(words, search)` in `rank.ts`:
+  `4096 × (search words the record says whole) + 4095 − min(its distinct words, 4095)`.
+  A record that says the word asked ranks above one whose words only start with
+  it (`dent` finds "dent" before "dentist"). Of two that say as many whole, the
+  one that says fewer things comes first, which is BM25's length weighting
+  without its corpus statistics. Every node that offers it computes this number,
+  so each node answers the same order.
+- `recent`: the protocol's time, a `TimeOf` (`(uri, payload) => number | null`,
+  beside `TextOf`). Latest first. A record whose time is `null` comes after all
+  that have one, by URI. No time is assumed: a node answers `recent` only when
+  it is given a `TimeOf`, and a store's own write time is never read (see
+  [`PROTOCOLS.md`](PROTOCOLS.md#a-protocols-time)).
+
+### What each node computes
+
+| node                  | relevance                                                                                                                    | recent                                                            | reads per ranked page                                         |
+| --------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- | ------------------------------------------------------------- |
+| `searchable` (scan)   | `relevance` over `words(textOf(…))`: the reference                                                                           | `timeOf` of each row read, with `timeOf` given                    | the whole region, even behind `ordered: true`                 |
+| `ftsSearch`           | `relevance` over the words its side table keeps, scored here; FTS5's `bm25()` is not used                                    | refused: the index keeps no time                                  | every candidate FTS5 hands back for the words and scope token |
+| `elasticsearchSearch` | the same number in the engine: a `constant_score` of 4096 per whole word, plus a `brevity` field kept at write time; no BM25 | a `time` field (double) kept from `timeOf`, then docs without one | every doc matching the scope filter and word prefixes         |
+| `neo4jSearch`         | the same number in Cypher, from the doc's `words` list                                                                       | a `time` property kept from `timeOf`, then docs without one       | every match, from the rarest word or a walk of the range      |
+| `postingSearch`       | refused                                                                                                                      | refused                                                           | (postings are read in URI order only)                         |
+
+No engine's own relevance is used, because none is a function of the record
+alone. BM25 (Elasticsearch, FTS5's `bm25()`) weighs a word by how many records
+hold it and a record by the average length of the others, so a write anywhere
+moves every row's score, and a cursor by score then skips or repeats rows nobody
+touched. `searchConformance` shows it: a subject ranked by idf fails it.
+
+### Pages under writes
+
+A ranked page with a `limit` ends in the usual slot, whose locator carries
+`cursor=<last uri>&x-after=<its key>` (`none` for a row with no time). `cursor`
+is still a URI under the search's prefix, so a door that checks cursors as URIs
+admits it; `x-after` is a number. The next page holds the rows after that place
+in the order, as the node finds them when asked. Nothing is kept between pages,
+and nothing expires.
+
+Take the pages of one paging, from the first to the one whose slot says
+`next: null`. A row is steady when, before the first page was read, it was in
+scope and matched, and nothing wrote or deleted its URI until the last page was
+read. Then:
+
+- every steady row is answered exactly once;
+- every other row answered was written or deleted during the paging. Such a row
+  may be missing, and may be answered once for each key it held while the paging
+  ran: a rewrite that moves it past the cursor can answer it twice.
+
+This holds because a steady row's key does not move. A node that answers late
+(Elasticsearch with `refresh: false`) counts a write as made when it sees it.
+`searchConformance` checks it with `orders`: some pagings write new records,
+rewrites and deletes between pages, and every steady row must come once, every
+other row must have been written, and for `recent` the steady rows keep their
+order.
+
+### Another order later
+
+An unknown `x-order` is refused by every node, so a value added later can never
+be mistaken for URI order by a node that predates it. An order fits when each
+row's key is a function of its record and of what the locator carries. "Nearest
+in time to a moment, before or after it", which events want (their own date, not
+a write time), fits: its key is the distance from that moment, smallest first.
+The moment must travel in the locator (a param beside `x-order`, kept by every
+cursor), never come from the clock of the node that answers, or a cursor would
+mean something else on the next page.
+
 ## Measured
 
 On a fixture of 16,302 records in one SQLite Durable Object, run locally: one
@@ -181,6 +270,66 @@ record at a time with `"wait_for"` waits out the refresh interval, about a
 second. The two containers shared one virtual machine, so p95 is noisy, and the
 timings are a local network hop, not a deployed one.
 
+### Ranked orders, measured
+
+The same two fixtures, each search asked in URI order and in both ranked orders,
+URIs only, same `limit`. Each record carries an `updatedAt` that is its time and
+not its text. The roles: absent (no record says it), rare (3 of the owner's
+records), dense (most of the owner's records, `limit=20`), and rare here, dense
+elsewhere (3 or fewer of the owner's records, thousands of the others').
+
+Elasticsearch 8.15, 10,000 records, the owner holding 2,000, 100 runs each:
+
+| search                     | matches here | order     | docs iterated | engine searches | p50 ms | p95 ms |
+| -------------------------- | ------------ | --------- | ------------- | --------------- | ------ | ------ |
+| absent                     | 0            | URI       | 4             | 1               | 0.56   | 0.61   |
+|                            |              | relevance | 4             | 1               | 0.65   | 0.76   |
+|                            |              | recent    | 4             | 2               | 1.10   | 1.25   |
+| rare                       | 3            | URI       | 22            | 1               | 0.59   | 0.67   |
+|                            |              | relevance | 22            | 1               | 0.67   | 0.79   |
+|                            |              | recent    | 22            | 2               | 1.14   | 1.28   |
+| dense, `limit=20`          | 1,740        | URI       | 136           | 1               | 0.68   | 0.78   |
+|                            |              | relevance | 7,354         | 1               | 0.89   | 1.07   |
+|                            |              | recent    | 7,354         | 1               | 1.00   | 1.21   |
+| rare here, dense elsewhere | 3            | URI       | 20            | 1               | 0.60   | 0.69   |
+|                            |              | relevance | 20            | 1               | 0.64   | 0.74   |
+|                            |              | recent    | 20            | 2               | 1.13   | 1.23   |
+
+Ranking gives up the index sort: a dense page iterates every match (7,354 docs
+against 136), yet stays under a millisecond and a half. `recent` asks twice when
+the docs with a time run out before the page fills (then those without one). A
+first cut that scored relevance with a `script_score` counting each doc's words
+took 13.8 ms p50 on the dense search; keeping `brevity` at write time made it
+0.89 ms.
+
+Neo4j 5 Community, 10,000 records of about 29 distinct words, the owner holding
+2,000, 60 runs each:
+
+| search                     | matches here / all | order     | db hits | p50 ms | p95 ms |
+| -------------------------- | ------------------ | --------- | ------- | ------ | ------ |
+| absent                     | 0 / 0              | URI       | 1       | 6.0    | 14.8   |
+|                            |                    | relevance | 1       | 1.6    | 3.7    |
+|                            |                    | recent    | 1       | 2.7    | 6.2    |
+| rare                       | 3 / 3              | URI       | 18      | 2.1    | 4.1    |
+|                            |                    | relevance | 30      | 2.0    | 3.2    |
+|                            |                    | recent    | 24      | 1.5    | 3.1    |
+| dense, `limit=20`          | 1,905 / 9,480      | URI       | 69      | 1.4    | 2.9    |
+|                            |                    | relevance | 13,529  | 12.4   | 20.0   |
+|                            |                    | recent    | 9,719   | 6.5    | 10.9   |
+| rare here, dense elsewhere | 2 / 3,994          | URI       | 8,771   | 6.6    | 11.4   |
+|                            |                    | relevance | 4,014   | 4.4    | 8.8    |
+|                            |                    | recent    | 4,010   | 4.3    | 7.3    |
+
+The graph pays for ranking on dense words: every match is read and scored before
+the first row is answered (200 times the db hits, 9 times the time). On the
+graph's weak case a ranked search is cheaper than URI order: it walks the
+owner's 2,000 docs once, where URI order walks a page and then reads the word's
+every edge. The absent row's spread is noise: it costs one db hit in every
+order.
+
+Wall times are a local container on one virtual machine; compare rows within a
+table, not across them.
+
 ## Doors
 
 A search answers inside its locator's literal prefix and nowhere else:
@@ -210,7 +359,8 @@ Who may read what stays the door's job. What each wrapper refuses on its own:
   door's check of each locator's literal prefix is the only wall.
 
 A paged search's cursor is the URI of the last row it returned, inside the same
-prefix, so a door that checks cursors as URIs under the root admits it.
+prefix, so a door that checks cursors as URIs under the root admits it. A ranked
+cursor is the same URI; the key it carries (`x-after`) is a number.
 
 A search that finds nothing answers an empty page. A search refused (outside an
 index's scope, no words, too many words) throws `SearchError`, which carries
