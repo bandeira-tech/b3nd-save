@@ -28,6 +28,11 @@
  *
  * `followStore` keeps any of the indexes in step by following the store's
  * changes instead of indexing on the write path; see `./follow.ts`.
+ *
+ * Index declarations (`./DECLARATIONS.md`): an app says as data what it
+ * expects indexed (`IndexDeclaration`), `interpret` turns that into a
+ * `TextOf` and a `TimeOf`, and `declaredSearch` serves several, each
+ * asked for by name with `x-search.index=name@version`.
  */
 
 export {
@@ -49,6 +54,7 @@ export {
   AFTER_PARAM,
   answerPage,
   compareUris,
+  INDEX_PARAM,
   isSearch,
   literalScope,
   ORDER_PARAM,
@@ -135,6 +141,22 @@ export {
   type FollowRun,
   followStore,
 } from "./follow.ts";
+export {
+  declarationKey,
+  type Decoder,
+  type IndexDeclaration,
+  interpret,
+  type Interpreted,
+  parseDeclaration,
+  parseIndexKey,
+} from "./declaration.ts";
+export {
+  declaredSearch,
+  type DeclaredSearchOptions,
+  indexAsked,
+  type Unnamed,
+  withIndex,
+} from "./declared.ts";
 export {
   type ConformanceOptions,
   CORPUS_TEMPLATE,

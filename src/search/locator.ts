@@ -72,6 +72,13 @@ export function literalScope(locator: string): string {
   return literal.slice(0, literal.lastIndexOf("/", at) + 1);
 }
 
+/**
+ * The read param a reader names the index declaration it expects with:
+ * `x-search.index=name@version` (see `./declared.ts`). It follows the
+ * `x-<ns>.<key>` extension grammar of `src/url.ts`.
+ */
+export const INDEX_PARAM = "x-search.index";
+
 /** True when a locator carries `?search=`. */
 export function isSearch(locator: string): boolean {
   const mark = locator.indexOf("?");
@@ -195,6 +202,15 @@ export function parseSearchLocator(locator: string): SearchLocator {
   if (value === null) throw new SearchError(`${locator} carries no ?search=`);
   if (params.getAll(SEARCH_PARAM).length > 1) {
     throw new SearchError(`${locator} carries ?search= twice`);
+  }
+  const index = params.get(INDEX_PARAM);
+  if (index !== null) {
+    // Every way of answering here reads text one way, its own `TextOf`.
+    // A reader who names a contract must get that one or a refusal, never
+    // this node's text under the other's name.
+    throw new SearchError(
+      `${locator} asks for the index ${index}; this node answers under its own text and serves no index declarations, so it refuses rather than answer under another contract`,
+    );
   }
   const search = parseSearch(value);
 

@@ -40,6 +40,10 @@ assumes it. `jsonText` takes the strings and numbers of a JSON payload. `null`
 means a search cannot reach the record (a sealed payload): such a record is
 never found, which is not the same as it not being there.
 
+An app can also say what it expects indexed as data, in an index declaration,
+and a reader can name the declaration it expects; see
+[`DECLARATIONS.md`](DECLARATIONS.md).
+
 ## Who answers
 
 `search` is not a read param of `src/url.ts`, on purpose. A store that does not
@@ -561,3 +565,7 @@ repeats its children's text and would match every search).
   and keeping an FTS5 index, doors, Durable Objects, what to watch.
 - [`PROTOCOLS.md`](PROTOCOLS.md): saying what a protocol's text is, and testing
   it.
+- [`DECLARATIONS.md`](DECLARATIONS.md): an app declares as data what it expects
+  indexed, and a reader names that index on the search
+  (`x-search.index=name@version`) or is refused; several declarations over the
+  same records, sealed records, new versions.
