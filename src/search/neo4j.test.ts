@@ -33,6 +33,7 @@ import {
   type Neo4jSearchOptions,
   orderKey,
   provisionNeo4jSearch,
+  warmNeo4jSearch,
 } from "./neo4j.ts";
 import { jsonText, SearchError, type TextOf } from "./text.ts";
 import { isSearchRefusal, type SearchRefusal } from "./refusal.ts";
@@ -205,7 +206,10 @@ Deno.test("neo4j - a batch of searches is one statement per round, answers in in
   const executor: Neo4jExecutor = {
     run(_cypher, params) {
       calls.push(params!);
-      const asks = params!.asks as { i: number; terms: string[] }[];
+      const asks = (params!.round as Record<string, unknown>).asks as {
+        i: number;
+        terms: string[];
+      }[];
       return Promise.resolve(asks.map((ask) => ({
         i: ask.i,
         mode: "words",
@@ -232,6 +236,69 @@ Deno.test("neo4j - a batch of searches is one statement per round, answers in in
     ],
   ]);
   assertThrows(() => neo4jSearch({} as Neo4jSearchOptions));
+});
+
+Deno.test("neo4j - a search statement takes no list of its own, so one plan serves every batch", async () => {
+  // Neo4j caches a plan per size class of each list parameter; a list
+  // inside the `round` map is not sized. Plain and ranked, one and many.
+  const params: Record<string, unknown>[] = [];
+  const executor: Neo4jExecutor = {
+    run(_cypher, p) {
+      params.push(p!);
+      return Promise.resolve([]);
+    },
+  };
+  const node = neo4jSearch({
+    ...KNOBS,
+    executor,
+    textOf: jsonText,
+    timeOf: () => 1,
+  });
+  await node.read(["mutable://r1/{id}?search=a"]);
+  await node.read([
+    "mutable://r1/{id}?search=a b",
+    "mutable://r2/**?fn=find&search=b&format=uris",
+    "mutable://r3/{id}?search=c&x-order=relevance",
+    "mutable://r4/{id}?search=c&x-order=recent",
+  ]);
+  // One statement for the first read; the second's plain searches share
+  // one, its ranked searches another.
+  assertEquals(params.length, 3);
+  for (const p of params) {
+    for (const [key, value] of Object.entries(p)) {
+      assert(!Array.isArray(value), `${key} travels as a list of its own`);
+    }
+    const round = p.round as Record<string, unknown>;
+    assert(Array.isArray(round.asks));
+  }
+});
+
+Deno.test("neo4j - warmNeo4jSearch asks each search statement once, for no locator", async () => {
+  const seen: { cypher: string; params: Record<string, unknown> }[] = [];
+  const executor: Neo4jExecutor = {
+    run(cypher, params) {
+      seen.push({ cypher, params: params! });
+      return Promise.resolve([]);
+    },
+  };
+  const node = neo4jSearch({
+    ...KNOBS,
+    executor,
+    textOf: jsonText,
+    timeOf: () => 1,
+  });
+  await node.read(["mutable://r1/{id}?search=a"]);
+  await node.read(["mutable://r1/{id}?search=a&x-order=recent"]);
+  const asked = seen.map((s) => s.cypher);
+  seen.length = 0;
+  await warmNeo4jSearch(executor, "t");
+  // The very statements a read asks, with parameters of the same names.
+  assertEquals(seen.map((s) => s.cypher), asked);
+  for (const { params } of seen) {
+    assertEquals(params.space, "t");
+    assertEquals((params.round as { asks: unknown[] }).asks, []);
+  }
+  await assertRejects(() => warmNeo4jSearch(executor, ""));
 });
 
 Deno.test("neo4j - a write the index does not cover sends nothing; space and covers are required", async () => {
@@ -297,7 +364,11 @@ function scriptedGraph(uris: string[]) {
   const executor: Neo4jExecutor = {
     run(_cypher, params) {
       statements++;
-      const asks = params!.asks as { i: number; from: string; to: string }[];
+      const asks = (params!.round as Record<string, unknown>).asks as {
+        i: number;
+        from: string;
+        to: string;
+      }[];
       const take = params!.take as number;
       return Promise.resolve(asks.map((ask) => ({
         i: ask.i,
@@ -544,7 +615,9 @@ Deno.test("neo4j - a round's shared statement that fails is asked again per sear
   const asked: number[] = [];
   const executor: Neo4jExecutor = {
     run(cypher, params, options) {
-      const asks = params!.asks as { from: string }[];
+      const asks = (params!.round as Record<string, unknown>).asks as {
+        from: string;
+      }[];
       asked.push(asks.length);
       // The statement for several searches fails, as does any for b.
       if (
@@ -723,7 +796,8 @@ async function subject(
   const executor: Neo4jExecutor = {
     async run(cypher, params) {
       const rows = await http.run(cypher, params);
-      const asks = params?.asks as { i: number; walked: number }[] | undefined;
+      const asks = (params?.round as Record<string, unknown> | undefined)
+        ?.asks as { i: number; walked: number }[] | undefined;
       for (const row of asks ? rows : []) {
         ways[row.mode as "none" | "words" | "rest" | "walk" | "ranked"]++;
         if (asks![Number(row.i)].walked > 0) ways.afterWalk++;
