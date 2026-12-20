@@ -67,7 +67,7 @@ function test(doc: ElasticsearchSearchDoc, query: Query): boolean {
       clause.field as string
     ] !== undefined;
   }
-  if (kind === "script_score") return test(doc, clause.query as Query);
+  if (kind === "function_score") return test(doc, clause.query as Query);
   if (kind === "constant_score") return test(doc, clause.filter as Query);
   const [[field, value]] = Object.entries(clause);
   const values = (f: string): string[] => {
@@ -136,17 +136,11 @@ function fakeExecutor(): Fake {
             return [doc.time, doc.uri];
           }
           assertEquals(body.sort, [{ _score: "desc" }, { uri: "asc" }]);
-          const inner = (query.script_score.query as Query).bool;
+          const inner = (query.function_score.query as Query).bool;
           const whole = (inner.should as Query[]).filter((q) =>
             test(doc, q)
           ).length;
-          const most = (query.script_score.script as {
-            params: { most: number };
-          }).params.most;
-          return [
-            whole * 4096 + most - Math.min(doc.words.length, most),
-            doc.uri,
-          ];
+          return [whole * 4096 + doc.brevity, doc.uri];
         };
         const order = (a: unknown[], b: unknown[]) =>
           a.length === 1

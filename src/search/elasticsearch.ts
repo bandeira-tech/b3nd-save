@@ -30,6 +30,8 @@
  *     prefix of it;
  *   - `scopes` (keyword): every "/"-ended prefix of the URI, so a search
  *     asks for one term, its own prefix's, rather than a range of URIs;
+ *   - `brevity` (integer): `4095 − min(words, 4095)`, the part of the
+ *     reference relevance that depends on the doc alone;
  *   - `time` (double), when the node has a `timeOf` and it gives the
  *     record a time: what `x-order=recent` sorts on.
  *
@@ -62,10 +64,10 @@
  *
  * `x-order=relevance` scores with the reference relevance of `rank.ts`,
  * not with BM25: each search word that is one of the doc's words whole
- * adds a `constant_score` of 4096, and a `script_score` adds
- * `4095 − min(doc['words'].size(), 4095)`, the doc's distinct words read
- * from doc values. The words still match as `prefix` filters, which score
- * nothing. Hits sort on `_score` descending, then `uri`, and pages go by
+ * adds a `constant_score` of 4096, and a `function_score` adds the doc's
+ * `brevity` (kept when it was written, read from doc values; a script that
+ * counted the words at query time took 15 times as long on a dense word). The words still
+ * match as `prefix` filters, which score nothing. Hits sort on `_score` descending, then `uri`, and pages go by
  * `search_after` on both: the cursor's `x-after` is the score. BM25 would
  * weigh each word by how many docs in the index hold it, which every write
  * changes, so a cursor on it would skip or repeat rows nobody wrote.
@@ -117,6 +119,8 @@ export interface ElasticsearchSearchDoc {
   uri: string;
   words: string[];
   scopes: string[];
+  /** `4095 − min(words.length, 4095)`: see `relevance` in `rank.ts`. */
+  brevity: number;
   /** The record's time, when the node has a `timeOf` that gives one. */
   time?: number;
 }
@@ -204,6 +208,7 @@ export function elasticsearchSearchIndexBody(): Record<string, unknown> {
         uri: { type: "keyword" },
         words: { type: "keyword" },
         scopes: { type: "keyword" },
+        brevity: { type: "integer" },
         time: { type: "double" },
       },
     },
@@ -295,7 +300,7 @@ export function elasticsearchRelevanceQuery(
   asked: SearchLocator,
 ): Record<string, unknown> {
   return {
-    script_score: {
+    function_score: {
       query: {
         bool: {
           filter: [...scopeFilter(asked), ...wordPrefixes(asked)],
@@ -307,11 +312,11 @@ export function elasticsearchRelevanceQuery(
           })),
         },
       },
-      script: {
-        source:
-          "_score + params.most - Math.min(doc['words'].size(), params.most)",
-        params: { most: RELEVANCE_WORDS },
-      },
+      functions: [{
+        field_value_factor: { field: "brevity", factor: 1, missing: 0 },
+      }],
+      score_mode: "sum",
+      boost_mode: "sum",
     },
   };
 }
@@ -397,6 +402,7 @@ async function write(
       uri,
       words: said,
       scopes: searchScopes(uri),
+      brevity: RELEVANCE_WORDS - Math.min(said.length, RELEVANCE_WORDS),
     };
     if (time !== null) doc.time = time;
     ops.push(said.length === 0 ? { delete: { id } } : { index: { id, doc } });
