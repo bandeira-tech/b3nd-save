@@ -1,6 +1,7 @@
 /// <reference lib="deno.ns" />
 
-import { assertEquals, assertRejects, assertThrows } from "@std/assert";
+import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
+import { isSearchRefusal } from "./refusal.ts";
 import { type BindValue, Database } from "@db/sqlite";
 import type { Output } from "@bandeira-tech/b3nd-core/types";
 import { SaveClient, type SaveMapper } from "../clients/mod.ts";
@@ -809,4 +810,54 @@ Deno.test("ftsSearch - an index of an older layout is refused, not searched", as
     "mutable://app/n/{id}?search=dent",
   ]);
   assertEquals(found, ["mutable://app/n/1"]);
+});
+
+Deno.test("fts5 - a search the node behind or the engine fails is refused in its own slot; the others answer", async () => {
+  const { db, executor, inner, options } = await setup(jsonText);
+  try {
+    await ftsSearch(inner, options).receive([
+      ["mutable://app/notes/1", { title: "Ana dentist" }],
+    ]);
+    // The node behind fails to give rows; the engine fails a word.
+    const failing = Object.create(inner) as typeof inner;
+    failing.read = (locators) =>
+      locators.some((l) => l.startsWith("mutable://app/notes/"))
+        ? Promise.reject(new Error("disk I/O error"))
+        : inner.read(locators);
+    const engine: SqliteExecutor = {
+      ...executor,
+      query(sql, args) {
+        if ((args ?? []).some((a) => String(a).includes("zebra"))) {
+          throw new Error("fts5: syntax error");
+        }
+        return executor.query(sql, args);
+      },
+    };
+    const node = ftsSearch(failing, { ...options, executor: engine });
+    const answers = await node.read([
+      "mutable://app/notes/{id}?search=dent&format=records",
+      "mutable://app/notes/{id}?search=dent",
+      "mutable://app/notes/{id}?search=zebra",
+    ]);
+    const rows = answers[0][1];
+    assert(isSearchRefusal(rows), JSON.stringify(rows));
+    assertEquals(rows.refused.code, "store");
+    assert(rows.refused.message.includes("disk I/O error"));
+    assertEquals(answers[1][1], ["mutable://app/notes/1"]);
+    const words = answers[2][1];
+    assert(isSearchRefusal(words), JSON.stringify(words));
+    assertEquals(words.refused.code, "engine");
+    assertEquals(words.refused.waitingOn, "FTS5");
+    // A search it could never answer still throws the whole read.
+    await assertRejects(
+      () =>
+        node.read([
+          "mutable://app/notes/{id}?search=dent",
+          "mutable://elsewhere/{id}?search=dent",
+        ]),
+      SearchError,
+    );
+  } finally {
+    db.close();
+  }
 });

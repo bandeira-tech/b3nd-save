@@ -136,6 +136,7 @@ import type {
   ReceiveResult,
 } from "@bandeira-tech/b3nd-core/types";
 import { IDENTIFIER_PATTERN, isValidIdentifier } from "../identifiers.ts";
+import { describeError, searchRefusal } from "./refusal.ts";
 import type { SqliteExecutor } from "../sqlite/mod.ts";
 import { upperBound } from "../template/template.ts";
 import {
@@ -607,6 +608,13 @@ function openIndex(options: FtsSearchOptions, who: string) {
 }
 
 /** Wrap a node so it also answers `?search=` locators from an FTS5 index. */
+/** The node behind failed to give a search its rows. */
+class RowsFailed extends Error {
+  constructor(override readonly cause: unknown) {
+    super(describeError(cause));
+  }
+}
+
 export function ftsSearch(
   inner: ProtocolInterfaceNode,
   options: FtsSearchOptions,
@@ -728,7 +736,8 @@ export function ftsSearch(
     return kept;
   }
 
-  async function answer(locator: string): Promise<unknown> {
+  /** A search as asked, or the throw that refuses the whole read. */
+  function check(locator: string): SearchLocator {
     const asked = parseSearchLocator(locator);
     refuseOrder(asked, ["relevance"], "ftsSearch");
     if (index.base(asked.lower) === null) {
@@ -743,6 +752,28 @@ export function ftsSearch(
         "This database does not compare text by code point, so it cannot walk URIs in the order a search answers in",
       );
     }
+    return asked;
+  }
+
+  /**
+   * The answer to a checked search, or its refusal: the engine failing
+   * (`engine`), or the node behind failing to give its rows (`store`).
+   */
+  async function answer(asked: SearchLocator): Promise<unknown> {
+    try {
+      return await search(asked);
+    } catch (e) {
+      const store = e instanceof RowsFailed;
+      const waitingOn = store ? "the node behind" : "FTS5";
+      return searchRefusal(
+        store ? "store" : "engine",
+        `ftsSearch: ${waitingOn} failed: ${describeError(store ? e.cause : e)}`,
+        waitingOn,
+      );
+    }
+  }
+
+  async function search(asked: SearchLocator): Promise<unknown> {
     const hitsOf = (at: SearchLocator): { uri: string; key: number | null }[] =>
       at.order === null
         ? find(at).map((uri) => ({ uri, key: null }))
@@ -770,9 +801,12 @@ export function ftsSearch(
       const limit = at.limit ?? hits.length;
       const page = hits.slice(0, limit);
       more = hits.length > limit;
-      const records = page.length === 0
-        ? []
-        : await inner.read(page.map((h) => h.uri));
+      let records: Output[] = [];
+      try {
+        if (page.length > 0) records = await inner.read(page.map((h) => h.uri));
+      } catch (e) {
+        throw new RowsFailed(e);
+      }
       let skipped = 0;
       records.forEach(([uri, payload], i) => {
         if (payload === undefined || payload === null) skipped++;
@@ -804,10 +838,11 @@ export function ftsSearch(
 
     async read<T = unknown>(locators: string[]): Promise<Output<T>[]> {
       const passed = locators.filter((locator) => !isSearch(locator));
+      // A wrong search refuses the whole read, before anything is asked.
+      const asks = locators.filter(isSearch).map(check);
+      // Each search in its own slot: one that fails is refused there.
       const answers: unknown[] = [];
-      for (const locator of locators) {
-        if (isSearch(locator)) answers.push(await answer(locator));
-      }
+      for (const asked of asks) answers.push(await answer(asked));
       const through = passed.length > 0 ? await inner.read<T>(passed) : [];
       let p = 0;
       let s = 0;

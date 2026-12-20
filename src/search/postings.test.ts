@@ -1,4 +1,5 @@
 import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
+import { isSearchRefusal } from "./refusal.ts";
 import { type BindValue, Database } from "@db/sqlite";
 import type {
   Output,
@@ -644,4 +645,31 @@ Deno.test("postings - backfillPostings refuses a prefix wider than one index", a
     Error,
     "does not lie inside one index",
   );
+});
+
+Deno.test("postings - the node behind failing the searches' read refuses each search in its slot; a plain read beside them answers", async () => {
+  const t = await small();
+  try {
+    await t.write([[`${NOTES}1`, { title: "Ana dentist" }]]);
+    // The node behind fails every read of the index. The searches of a
+    // read go to it together, as one read, so they fail together.
+    const read = t.node.read.bind(t.node);
+    t.node.read = (locators) =>
+      locators.some((l) => l.includes("/.search/"))
+        ? Promise.reject(new Error("connection reset"))
+        : read(locators);
+    const answers = await t.read([
+      `${SEARCH}dent`,
+      `${SEARCH}ana&limit=1`,
+      `${NOTES}1`,
+    ]);
+    for (const [, payload] of answers.slice(0, 2)) {
+      assert(isSearchRefusal(payload), JSON.stringify(payload));
+      assertEquals(payload.refused.code, "store");
+      assert(payload.refused.message.includes("connection reset"));
+    }
+    assert(answers[2][1] instanceof Uint8Array);
+  } finally {
+    t.close();
+  }
 });

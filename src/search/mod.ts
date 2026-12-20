@@ -77,7 +77,13 @@ export {
   timeKey,
 } from "./rank.ts";
 export { searchable, type SearchableOptions } from "./scan.ts";
-export { SearchDeadlineError } from "./deadline.ts";
+export {
+  isSearchRefusal,
+  SEARCH_REFUSAL_CODES,
+  type SearchRefusal,
+  searchRefusal,
+  type SearchRefusalCode,
+} from "./refusal.ts";
 export {
   backfillFts,
   type BackfillResult,

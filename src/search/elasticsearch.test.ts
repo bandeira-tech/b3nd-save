@@ -46,7 +46,7 @@ import {
 } from "./elasticsearch.ts";
 import { compareUris, isSearch } from "./locator.ts";
 import { jsonText, SearchError, type TextOf } from "./text.ts";
-import { SearchDeadlineError } from "./deadline.ts";
+import { isSearchRefusal, type SearchRefusal } from "./refusal.ts";
 
 const encoder = new TextEncoder();
 
@@ -474,7 +474,13 @@ Deno.test("elasticsearch search: page and deadlineMs are required, with no defau
   );
 });
 
-Deno.test("elasticsearch search: a paused engine refuses the read within its deadline, naming Elasticsearch, and aborts the _msearch", async () => {
+/** The refusal in a slot, or a failure naming what the slot holds. */
+function refusalIn(payload: unknown): SearchRefusal["refused"] {
+  assert(isSearchRefusal(payload), `not a refusal: ${JSON.stringify(payload)}`);
+  return payload.refused;
+}
+
+Deno.test("elasticsearch search: a paused engine refuses each search in its slot within the deadline, naming Elasticsearch, and aborts the _msearch", async () => {
   const fake = fakeExecutor();
   const { search } = await setup(fake, "t", jsonText, { deadlineMs: 100 });
   const signals: (AbortSignal | undefined)[] = [];
@@ -488,21 +494,78 @@ Deno.test("elasticsearch search: a paused engine refuses the read within its dea
     "mutable://app/orgs/beta/**?fn=find&search=caf&limit=3",
   ];
   const began = performance.now();
-  const e = await assertRejects(
-    () => search.read(locators),
-    SearchDeadlineError,
-    "Elasticsearch (index t) did not answer within the deadline of 100 ms",
-  );
+  const answers = await search.read(locators);
   const took = performance.now() - began;
-  assert(took >= 90 && took < 2_000, `refused after ${took} ms`);
-  assertEquals(e.waitingOn, "Elasticsearch (index t)");
-  assertEquals(e.locators, locators);
+  assert(took >= 90 && took < 2_000, `answered after ${took} ms`);
+  assertEquals(answers.map(([l]) => l), locators);
+  for (const [, payload] of answers) {
+    const refused = refusalIn(payload);
+    assertEquals(refused.code, "deadline");
+    assertEquals(refused.waitingOn, "Elasticsearch (index t)");
+    assert(
+      refused.message.includes(
+        "Elasticsearch (index t) did not answer within the deadline of 100 ms",
+      ),
+      refused.message,
+    );
+  }
   // One _msearch for the batch, and it was aborted.
   assertEquals(signals.length, 1);
   assert(signals[0]?.aborted);
 });
 
-Deno.test("elasticsearch search: an engine that answers in time is not refused, and one that throws fails the read", async () => {
+Deno.test("elasticsearch search: an error in one search's response refuses that search alone", async () => {
+  const fake = fakeExecutor();
+  const { store, search } = await setup(fake, "t");
+  const records: Output[] = [[`${NOTES}1`, { t: "ana" }]];
+  await store.receive(asBytes(records));
+  await search.receive(records);
+  const real = fake.msearch.bind(fake);
+  // The engine answers the batch, and fails the search that asks for "bia"
+  // (a shard that rejects it, say).
+  fake.msearch = async (index, bodies, options) => {
+    const answers = await real(index, bodies, options);
+    return answers.map((answer, i) =>
+      JSON.stringify(bodies[i]).includes('"bia"')
+        ? { error: { type: "search_phase_execution_exception" } }
+        : answer
+    );
+  };
+  const answers = await search.read([
+    `${NOTES}{id}?search=ana`,
+    `${NOTES}{id}?search=bia`,
+    `${NOTES}{id}?search=ana&format=records`,
+  ]);
+  assertEquals(answers[0][1], [`${NOTES}1`]);
+  const refused = refusalIn(answers[1][1]);
+  assertEquals(refused.code, "engine");
+  assert(
+    refused.message.includes("search_phase_execution_exception"),
+    refused.message,
+  );
+  assertEquals((answers[2][1] as Output[]).map(([uri]) => uri), [`${NOTES}1`]);
+});
+
+Deno.test("elasticsearch search: a store that stalls for rows refuses the searches that want rows; the searches for URIs answer", async () => {
+  const fake = fakeExecutor();
+  const { store, search } = await setup(fake, "t", jsonText, {
+    deadlineMs: 100,
+  });
+  await search.receive([[`${NOTES}1`, { t: "ana" }]]);
+  store.read = () => new Promise(() => {});
+  const began = performance.now();
+  const [[, uris], [, rows]] = await search.read([
+    `${NOTES}{id}?search=ana`,
+    `${NOTES}{id}?search=ana&format=records`,
+  ]);
+  assert(performance.now() - began < 2_000);
+  assertEquals(uris, [`${NOTES}1`]);
+  const refused = refusalIn(rows);
+  assertEquals(refused.code, "deadline");
+  assertEquals(refused.waitingOn, "the store");
+});
+
+Deno.test("elasticsearch search: an engine that answers in time is not refused, and one that fails refuses every search it held", async () => {
   const fake = fakeExecutor();
   const { store, search } = await setup(fake, "t", jsonText, {
     deadlineMs: 5_000,
@@ -512,10 +575,19 @@ Deno.test("elasticsearch search: an engine that answers in time is not refused, 
   const [[, uris]] = await search.read([`${NOTES}{id}?search=an`]);
   assertEquals(uris, [`${NOTES}1`]);
   fake.msearch = () => Promise.reject(new Error("cluster is down"));
+  const answers = await search.read([
+    `${NOTES}{id}?search=an`,
+    `${NOTES}{id}?search=x&limit=3`,
+  ]);
+  for (const [, payload] of answers) {
+    const refused = refusalIn(payload);
+    assertEquals(refused.code, "engine");
+    assert(refused.message.includes("cluster is down"), refused.message);
+  }
+  // A locator it could never answer still throws, before anything is asked.
   await assertRejects(
-    () => search.read([`${NOTES}{id}?search=an`]),
-    Error,
-    "cluster is down",
+    () => search.read([`${NOTES}{id}?search=an`, `${NOTES}1`]),
+    SearchError,
   );
 });
 

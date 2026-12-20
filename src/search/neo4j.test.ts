@@ -33,7 +33,7 @@ import {
   provisionNeo4jSearch,
 } from "./neo4j.ts";
 import { jsonText, SearchError, type TextOf } from "./text.ts";
-import { SearchDeadlineError } from "./deadline.ts";
+import { isSearchRefusal, type SearchRefusal } from "./refusal.ts";
 
 const encoder = new TextEncoder();
 
@@ -358,7 +358,13 @@ function pausedGraph() {
   return { executor, signals };
 }
 
-Deno.test("neo4j - a paused graph refuses the read within its deadline, naming Neo4j, and aborts the statement", async () => {
+/** The refusal in a slot, or a failure naming what the slot holds. */
+function refusalIn(payload: unknown): SearchRefusal["refused"] {
+  assert(isSearchRefusal(payload), `not a refusal: ${JSON.stringify(payload)}`);
+  return payload.refused;
+}
+
+Deno.test("neo4j - a paused graph refuses each search in its slot within the deadline, naming Neo4j, and aborts the statements", async () => {
   const { executor, signals } = pausedGraph();
   const node = neo4jSearch({
     executor,
@@ -372,22 +378,25 @@ Deno.test("neo4j - a paused graph refuses the read within its deadline, naming N
     "mutable://app/c/{id}?search=z&x-order=relevance&limit=5",
   ];
   const began = performance.now();
-  const e = await assertRejects(
-    () => node.read(locators),
-    SearchDeadlineError,
-    "Neo4j did not answer within the deadline of 100 ms",
-  );
+  const answers = await node.read(locators);
   const took = performance.now() - began;
-  assert(took >= 90 && took < 2_000, `refused after ${took} ms`);
-  assertEquals(e.waitingOn, "Neo4j");
-  assertEquals(e.deadlineMs, 100);
-  // The whole read is refused, every locator named.
-  assertEquals(e.locators, locators);
+  assert(took >= 90 && took < 2_000, `answered after ${took} ms`);
+  // A read answered, every slot its own refusal.
+  assertEquals(answers.map(([l]) => l), locators);
+  for (const [, payload] of answers) {
+    const refused = refusalIn(payload);
+    assertEquals(refused.code, "deadline");
+    assertEquals(refused.waitingOn, "Neo4j");
+    assert(
+      refused.message.includes(
+        "Neo4j did not answer within the deadline of 100 ms",
+      ),
+      refused.message,
+    );
+  }
   // One statement for the plain searches, one for the ranked, both aborted.
   assertEquals(signals.length, 2);
   for (const signal of signals) assert(signal?.aborted);
-  // Not the caller's mistake: no INVALID_URI.
-  assertEquals((e as unknown as { code?: string }).code, undefined);
 });
 
 Deno.test("neo4j - an executor that ignores the signal is not waited for, and nothing more is asked after the deadline", async () => {
@@ -408,16 +417,87 @@ Deno.test("neo4j - an executor that ignores the signal is not waited for, and no
     page: 2,
     deadlineMs: 50,
   });
-  await assertRejects(
-    () => node.read(["mutable://app/n/{id}?search=x"]),
-    SearchDeadlineError,
-  );
+  const [[, payload]] = await node.read(["mutable://app/n/{id}?search=x"]);
+  assertEquals(refusalIn(payload).code, "deadline");
   // The late answer comes, and is dropped: no second round is asked.
   await new Promise((resolve) => setTimeout(resolve, 300));
   assertEquals(statements, 1);
 });
 
-Deno.test("neo4j - a store that stalls for rows is named as what the read waited on", async () => {
+/**
+ * A graph whose plain searches answer from `uris` and whose ranked ones do
+ * what `ranked` says: stall, or fail.
+ */
+function halfGraph(uris: string[], ranked: "stall" | "fail") {
+  const graph = scriptedGraph(uris);
+  const executor: Neo4jExecutor = {
+    run(cypher, params, options) {
+      if (params?.whole === undefined) {
+        return graph.executor.run(cypher, params, options);
+      }
+      return ranked === "stall"
+        ? new Promise(() => {})
+        : Promise.reject(new Error("Neo.TransientError.General.OutOfMemory"));
+    },
+  };
+  return executor;
+}
+
+const BATCH = [
+  "mutable://app/a/{id}?search=x&limit=2",
+  "mutable://app/b/{id}?search=x&x-order=relevance&limit=2",
+  "mutable://app/a/{id}?search=x",
+];
+
+Deno.test("neo4j - one search stalls: the others in the read answer, and it alone is refused at the deadline", async () => {
+  const node = neo4jSearch({
+    executor: halfGraph(["mutable://app/a/1", "mutable://app/a/2"], "stall"),
+    textOf: jsonText,
+    page: 256,
+    deadlineMs: 150,
+  });
+  const began = performance.now();
+  const answers = await node.read(BATCH);
+  const took = performance.now() - began;
+  assert(took < 2_000, `answered after ${took} ms`);
+  assertEquals(answers.map(([l]) => l), BATCH);
+  assertEquals(answers[0][1], [
+    "mutable://app/a/1",
+    "mutable://app/a/2",
+    [
+      "mutable://app/a/{id}?search=x&limit=2&cursor=mutable%3A%2F%2Fapp%2Fa%2F2",
+      { next: null },
+    ],
+  ]);
+  assertEquals(answers[2][1], ["mutable://app/a/1", "mutable://app/a/2"]);
+  const refused = refusalIn(answers[1][1]);
+  assertEquals(refused.code, "deadline");
+  assertEquals(refused.waitingOn, "Neo4j");
+});
+
+Deno.test("neo4j - one search's statement fails: it alone is refused, naming the engine's error", async () => {
+  const node = neo4jSearch({
+    executor: halfGraph(["mutable://app/a/1"], "fail"),
+    textOf: jsonText,
+    page: 256,
+    deadlineMs: 5_000,
+  });
+  const answers = await node.read(BATCH);
+  assertEquals(answers[0][1], [
+    "mutable://app/a/1",
+    [
+      "mutable://app/a/{id}?search=x&limit=2&cursor=mutable%3A%2F%2Fapp%2Fa%2F1",
+      { next: null },
+    ],
+  ]);
+  assertEquals(answers[2][1], ["mutable://app/a/1"]);
+  const refused = refusalIn(answers[1][1]);
+  assertEquals(refused.code, "engine");
+  assertEquals(refused.waitingOn, "Neo4j");
+  assert(refused.message.includes("OutOfMemory"), refused.message);
+});
+
+Deno.test("neo4j - a store that stalls for rows refuses the searches that want rows, and the searches for URIs answer", async () => {
   const graph = scriptedGraph(["mutable://app/n/1"]);
   const node = neo4jSearch({
     executor: graph.executor,
@@ -426,15 +506,47 @@ Deno.test("neo4j - a store that stalls for rows is named as what the read waited
     page: 256,
     deadlineMs: 100,
   });
-  const e = await assertRejects(
-    () => node.read(["mutable://app/n/{id}?search=x&format=records"]),
-    SearchDeadlineError,
-    "the store did not answer",
-  );
-  assertEquals(e.waitingOn, "the store");
-  // URIs need no rows, and are answered.
-  const [[, uris]] = await node.read(["mutable://app/n/{id}?search=x"]);
+  const [[, rows], [, uris]] = await node.read([
+    "mutable://app/n/{id}?search=x&format=records",
+    "mutable://app/n/{id}?search=x",
+  ]);
+  const refused = refusalIn(rows);
+  assertEquals(refused.code, "deadline");
+  assertEquals(refused.waitingOn, "the store");
   assertEquals(uris, ["mutable://app/n/1"]);
+});
+
+Deno.test("neo4j - a store that fails refuses the searches that want rows, with code store", async () => {
+  const graph = scriptedGraph(["mutable://app/n/1"]);
+  const node = neo4jSearch({
+    executor: graph.executor,
+    textOf: jsonText,
+    store: { read: () => Promise.reject(new Error("disk full")) },
+    page: 256,
+    deadlineMs: 5_000,
+  });
+  const [[, rows], [, uris]] = await node.read([
+    "mutable://app/n/{id}?search=x&format=records",
+    "mutable://app/n/{id}?search=x",
+  ]);
+  const refused = refusalIn(rows);
+  assertEquals(refused.code, "store");
+  assert(refused.message.includes("disk full"), refused.message);
+  assertEquals(uris, ["mutable://app/n/1"]);
+});
+
+Deno.test("neo4j - a locator it could never answer still throws, before anything is asked", async () => {
+  const { executor, signals } = pausedGraph();
+  const node = neo4jSearch({ ...KNOBS, executor, textOf: jsonText });
+  await assertRejects(
+    () =>
+      node.read([
+        "mutable://app/a/{id}?search=x",
+        "mutable://app/a/{id}?search=%20",
+      ]),
+    SearchError,
+  );
+  assertEquals(signals.length, 0);
 });
 
 // ── integration ──────────────────────────────────────────────────────

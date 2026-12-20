@@ -4,6 +4,7 @@
  * store and the SQLite store, through the four operations and nothing else.
  */
 
+import { isSearchRefusal } from "./refusal.ts";
 import { assert, assertEquals, assertRejects } from "@std/assert";
 import { type BindValue, Database } from "@db/sqlite";
 import type {
@@ -191,7 +192,7 @@ function recording(inner: ProtocolInterfaceNode) {
   return { node, rounds };
 }
 
-Deno.test("searchable: plain locators pass through, in one read per round with the searches", async () => {
+Deno.test("searchable: plain locators pass through, in a read of their own beside the searches' first round", async () => {
   const { node: inner, rounds } = recording(await memoryNode());
   const node = searchable(inner, { page: 2, textOf: jsonText });
   await node.receive(asBytes([
@@ -237,10 +238,11 @@ Deno.test("searchable: plain locators pass through, in one read per round with t
     ],
   ]);
   assertEquals(answers[4][1], undefined);
-  // The plain locators went out untouched, all in the first round, with
-  // the first page of each search; later rounds carry searches only.
-  assertEquals(rounds[0].filter((l) => plain.includes(l)), plain);
-  assertEquals(rounds[0].length, plain.length + 2);
+  // The plain locators went out untouched, in one read of their own, at
+  // the same time as the first page of each search (so a failure of one
+  // read is not the other's); later rounds carry searches only.
+  assertEquals(rounds[0], plain);
+  assertEquals(rounds[1].length, 2);
   for (const round of rounds.slice(1)) {
     assert(round.every((l) => !plain.includes(l)), JSON.stringify(round));
     assert(round.length <= 2);
@@ -406,4 +408,38 @@ Deno.test("searchable: recent needs a timeOf, and puts records with no time last
     "mutable://m/n/d",
     "mutable://m/n/b",
   ]);
+});
+
+Deno.test("searchable: the node behind failing the searches refuses them in their slots; a plain read's failure throws", async () => {
+  const inner: ProtocolInterfaceNode = await memoryNode();
+  await inner.receive(asBytes([["mutable://m/n/a", { t: "ana" }]]));
+  let failSearches = true;
+  const flaky: ProtocolInterfaceNode = {
+    receive: (outputs) => inner.receive(outputs),
+    read: <T = unknown>(locators: string[]) =>
+      locators.some((l) => l.includes("fn=") || l.includes("sortBy="))
+        ? (failSearches
+          ? Promise.reject(new Error("timeout reading region"))
+          : inner.read<T>(locators))
+        : (failSearches
+          ? inner.read<T>(locators)
+          : Promise.reject(new Error("record read failed"))),
+    observe: (locators, signal) => inner.observe(locators, signal),
+    status: () => inner.status(),
+  };
+  const node = searchable(flaky, { textOf: jsonText });
+  const answers = await node.read([
+    "mutable://m/n/{id}?search=ana",
+    "mutable://m/n/a",
+  ]);
+  const refused = answers[0][1];
+  assert(isSearchRefusal(refused), JSON.stringify(refused));
+  assertEquals(refused.refused.code, "store");
+  assert(answers[1][1] instanceof Uint8Array);
+  failSearches = false;
+  await assertRejects(
+    () => node.read(["mutable://m/n/{id}?search=ana", "mutable://m/n/a"]),
+    Error,
+    "record read failed",
+  );
 });

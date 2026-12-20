@@ -35,6 +35,7 @@ import type {
   Output,
   ProtocolInterfaceNode,
 } from "@bandeira-tech/b3nd-core/types";
+import { describeError, searchRefusal } from "./refusal.ts";
 import type { OrderedKeys } from "../template/seek.ts";
 import { upperBound } from "../template/template.ts";
 import {
@@ -569,15 +570,29 @@ export function postingSearch(
     receive: (outputs) => inner.receive(outputs),
 
     async read<T = unknown>(locators: string[]): Promise<Output<T>[]> {
-      const answers: (Promise<unknown> | null)[] = locators.map((locator) => {
+      // A wrong search refuses the whole read, before anything is asked.
+      const asks = locators.map((locator) => {
         if (!isSearch(locator)) return null;
         const s = parseSearchLocator(locator);
         const segs = covered(c, s);
         if (segs === null) return null;
         // Postings are read in URI order and keep no key to rank by.
         refuseOrder(s, [], "postingSearch");
-        return search(s, segs);
+        return { s, segs };
       });
+      // Each search in its own slot: postings and rows both come from the
+      // node behind, and a search it fails is refused there.
+      const answers: (Promise<unknown> | null)[] = asks.map((ask) =>
+        ask === null
+          ? null
+          : search(ask.s, ask.segs).catch((e) =>
+            searchRefusal(
+              "store",
+              `postingSearch: the node behind failed: ${describeError(e)}`,
+              "the node behind",
+            )
+          )
+      );
       const passed = locators.filter((_, i) => answers[i] === null);
       const through = passed.length > 0 ? inner.read<T>(passed) : [];
       const [rest, ...found] = await Promise.all([through, ...answers]);
