@@ -87,6 +87,12 @@ const K = {
   failures: flag("failures", "on") === "on",
   fifth: flag("fifth", "on") === "on",
   hold: flag("hold", "off") === "on",
+  /**
+   * `on`: once the results file is written and every process stopped, the
+   * run removes its own scratch directory (/tmp/arena/<run>: the world,
+   * the seed files, each node's database and log).
+   */
+  cleanup: flag("cleanup", "off") === "on",
   /** B0 shares the machine; off measures the others without its load. */
   b0: flag("b0", "on") === "on",
   /**
@@ -2762,6 +2768,11 @@ running = false;
 
 if (!K.hold) {
   await teardown();
+  if (K.cleanup) {
+    // Only this run's own directory, and only after the results are out.
+    await Deno.remove(DIR, { recursive: true });
+    say(`removed ${DIR}`);
+  }
   // An open dashboard holds its event stream: exit without waiting on it.
   for (const c of listeners) {
     try {
