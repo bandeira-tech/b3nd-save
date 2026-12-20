@@ -122,6 +122,16 @@ export function matches(text: string, search: Search | string): boolean {
  */
 export type TextOf = (uri: string, payload: unknown) => string | null;
 
+/**
+ * A record's time, as its protocol sees it: a finite number, larger is
+ * later, in whatever unit the protocol keeps (a note's `updatedAt` in
+ * milliseconds, say). `null` means the record has no time. A store keeps no
+ * time of its own that this package would read, so no time is assumed: a
+ * node orders by time (`x-order=recent`) only when it is given one of
+ * these.
+ */
+export type TimeOf = (uri: string, payload: unknown) => number | null;
+
 const decoder = new TextDecoder("utf-8", { fatal: true });
 
 function collect(value: unknown, into: string[], depth: number): void {

@@ -124,7 +124,7 @@ Deno.test("fts5 - searchConformance passes", async () => {
           },
           read: (locators) => node.read(locators),
         };
-      }, { seed, globs: true });
+      }, { seed, globs: true, orders: ["relevance"] });
       if (found === 0) throw new Error(`seed ${seed} found nothing at all`);
     }
   } finally {
@@ -381,7 +381,7 @@ Deno.test("fts5 - backfill: searchConformance passes when every write reaches th
           },
           read: (locators) => node.read(locators),
         };
-      }, { seed, globs: true });
+      }, { seed, globs: true, orders: ["relevance"] });
     }
   } finally {
     for (const db of dbs) db.close();

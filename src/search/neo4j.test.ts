@@ -242,7 +242,7 @@ async function memoryStore(): Promise<ProtocolInterfaceNode> {
  * store.
  */
 /** How often each way of answering was taken, and how often a walk gave way. */
-const ways = { none: 0, words: 0, walk: 0, fromWords: 0 };
+const ways = { none: 0, words: 0, walk: 0, fromWords: 0, ranked: 0 };
 
 async function subject(
   textOf: TextOf,
@@ -254,7 +254,7 @@ async function subject(
       const rows = await http.run(cypher, params);
       const asks = params?.asks as { i: number; words: boolean }[] | undefined;
       for (const row of asks ? rows : []) {
-        ways[row.mode as "none" | "words" | "walk"]++;
+        ways[row.mode as "none" | "words" | "walk" | "ranked"]++;
         if (asks![Number(row.i)].words) ways.fromWords++;
       }
       return rows;
@@ -323,11 +323,17 @@ Deno.test({
       // a dense word walks, fills nothing, and goes on from the words.
       const page = seed % 2 === 0 ? 3 : undefined;
       const { found, searches } = await searchConformance(
-        async (textOf) => {
-          const s = await subject(textOf, { page });
+        async (textOf, timeOf) => {
+          const s = await subject(textOf, { page, timeOf });
           return { write: s.write, read: s.read } satisfies SearchSubject;
         },
-        { seed, globs: true, rewrite: true, deletes: true },
+        {
+          seed,
+          globs: true,
+          rewrite: true,
+          deletes: true,
+          orders: ["relevance", "recent"],
+        },
       );
       console.log(
         `seed ${seed} page ${
@@ -352,8 +358,8 @@ Deno.test({
   sanitizeResources: false,
   async fn() {
     for (const seed of [1, 2]) {
-      await searchConformance(async (textOf) => {
-        const s = await subject(textOf);
+      await searchConformance(async (textOf, timeOf) => {
+        const s = await subject(textOf, { timeOf });
         return {
           write: async (outputs) => {
             const stored = await s.store.receive(asBytes(outputs));
@@ -371,7 +377,7 @@ Deno.test({
           },
           read: s.read,
         };
-      }, { seed, globs: true });
+      }, { seed, globs: true, orders: ["relevance", "recent"] });
     }
   },
 });

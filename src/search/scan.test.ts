@@ -87,8 +87,8 @@ const SEEDS = [1, 2, 3, 4, 5];
 Deno.test("searchable: the check passes over the memory store", async () => {
   for (const seed of SEEDS) {
     const { found } = await searchConformance(
-      async (textOf) => subject(await memoryNode(), textOf),
-      { seed, globs: true },
+      async (textOf, timeOf) => subject(await memoryNode(), textOf, { timeOf }),
+      { seed, globs: true, orders: ["relevance", "recent"] },
     );
     assert(found > 0, `seed ${seed} found nothing`);
   }
@@ -101,9 +101,11 @@ Deno.test("searchable: the check passes over the SQLite store, in URI order", as
       await store.provisionEntity(store.entitySupport(BYTES_ENTITY));
       // A small page, so that most searches turn several pages.
       const { found } = await searchConformance(
-        (textOf) =>
-          Promise.resolve(subject(node, textOf, { ordered: true, page: 7 })),
-        { seed, globs: true },
+        (textOf, timeOf) =>
+          Promise.resolve(
+            subject(node, textOf, { ordered: true, page: 7, timeOf }),
+          ),
+        { seed, globs: true, orders: ["relevance", "recent"] },
       );
       assert(found > 0, `seed ${seed} found nothing`);
     } finally {
@@ -118,8 +120,9 @@ Deno.test("searchable: the check passes over the SQLite store, in any order", as
     try {
       await store.provisionEntity(store.entitySupport(BYTES_ENTITY));
       await searchConformance(
-        (textOf) => Promise.resolve(subject(node, textOf, { page: 5 })),
-        { seed, globs: true },
+        (textOf, timeOf) =>
+          Promise.resolve(subject(node, textOf, { page: 5, timeOf })),
+        { seed, globs: true, orders: ["relevance", "recent"] },
       );
     } finally {
       close();
@@ -168,7 +171,7 @@ Deno.test("searchable: the memory store lists in code-point order, so it may be 
   for (const seed of SEEDS) {
     await searchConformance(
       async (textOf) => subject(await memoryNode(), textOf, { ordered: true }),
-      { seed, globs: true },
+      { seed, globs: true, orders: ["relevance"] },
     );
   }
 });
@@ -346,4 +349,61 @@ Deno.test("searchable: a page of a dense search reads far less than its region",
   } finally {
     close();
   }
+});
+
+Deno.test("searchable: relevance puts whole words first, then fewer words", async () => {
+  const node = searchable(await memoryNode(), { textOf: jsonText });
+  await node.receive(asBytes([
+    ["mutable://m/n/a", { t: "dentist on tuesday" }],
+    ["mutable://m/n/b", { t: "dent" }],
+    ["mutable://m/n/c", { t: "dent and many other words" }],
+    ["mutable://m/n/d", { t: "dentist" }],
+    ["mutable://m/n/e", { t: "nothing here" }],
+  ]));
+  const [[, page]] = await node.read([
+    "mutable://m/n/{id}?search=dent&x-order=relevance&limit=3",
+  ]);
+  assertEquals(page, [
+    "mutable://m/n/b",
+    "mutable://m/n/c",
+    "mutable://m/n/d",
+    [
+      "mutable://m/n/{id}?search=dent&x-order=relevance&limit=3&cursor=mutable%3A%2F%2Fm%2Fn%2Fd&x-after=4094",
+      { next: "mutable://m/n/d" },
+    ],
+  ]);
+  const [[, rest]] = await node.read([(page as [string, unknown][])[3][0]]);
+  assertEquals((rest as unknown[]).slice(0, -1), ["mutable://m/n/a"]);
+});
+
+Deno.test("searchable: recent needs a timeOf, and puts records with no time last", async () => {
+  const inner = await memoryNode();
+  const plain = searchable(inner, { textOf: jsonText });
+  await assertRejects(
+    () => plain.read(["mutable://m/n/{id}?search=ana&x-order=recent"]),
+    Error,
+    "does not answer x-order=recent",
+  );
+  const node = searchable(inner, {
+    textOf: jsonText,
+    timeOf: (_uri, payload) => {
+      const value = JSON.parse(new TextDecoder().decode(payload as Uint8Array));
+      return typeof value.updatedAt === "number" ? value.updatedAt : null;
+    },
+  });
+  await node.receive(asBytes([
+    ["mutable://m/n/a", { t: "ana", updatedAt: 5 }],
+    ["mutable://m/n/b", { t: "ana" }],
+    ["mutable://m/n/c", { t: "ana", updatedAt: 9 }],
+    ["mutable://m/n/d", { t: "ana", updatedAt: 5 }],
+  ]));
+  const [[, all]] = await node.read([
+    "mutable://m/n/{id}?search=ana&x-order=recent",
+  ]);
+  assertEquals(all, [
+    "mutable://m/n/c",
+    "mutable://m/n/a",
+    "mutable://m/n/d",
+    "mutable://m/n/b",
+  ]);
 });

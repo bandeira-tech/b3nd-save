@@ -9,7 +9,11 @@
  *      the db hits Neo4j's `PROFILE` reports for every round;
  *   3. a batch of searches, one per owner, against the same searches
  *      asked one at a time;
- *   4. the size of the graph and of the files it is kept in.
+ *   4. the size of the graph and of the files it is kept in;
+ *   5. each kind of search in URI order and in the ranked orders
+ *      (`x-order=relevance`, `x-order=recent`), URIs only, same limits.
+ *
+ * Each record carries an `updatedAt`, its time and not its text.
  *
  * It wipes the database it is pointed at. Neo4j Community has no
  * `db.checkpoint()`, and what a store's files hold is only written out at
@@ -29,7 +33,12 @@ import {
   neo4jSearch,
   provisionNeo4jSearch,
 } from "../src/search/neo4j.ts";
-import { jsonText, matches, words } from "../src/search/text.ts";
+import {
+  matches,
+  type TextOf,
+  type TimeOf,
+  words,
+} from "../src/search/text.ts";
 import { neo4jHttp } from "./helpers/neo4j-http.ts";
 
 const URL = Deno.env.get("B3ND_NEO4J_URL") ?? "http://localhost:7474";
@@ -39,6 +48,16 @@ const RECORDS = Number(args[0] ?? 10_000);
 const RUNS = Number(args[1] ?? 60);
 const CHECKPOINT = Deno.args.includes("--checkpoint");
 const WARM = 20;
+
+const decoder = new TextDecoder();
+const valueOf = (p: unknown) =>
+  (p instanceof Uint8Array ? JSON.parse(decoder.decode(p)) : p) as {
+    body: string;
+    updatedAt: number;
+  };
+/** A record's text: its body, not its time. */
+const jsonText: TextOf = (_uri, p) => valueOf(p).body;
+const timeOf: TimeOf = (_uri, p) => valueOf(p).updatedAt;
 
 function prng(seed: number): () => number {
   let s = seed >>> 0;
@@ -124,9 +143,7 @@ for (let i = 0; i < RECORDS; i++) {
   }
   corpus.push([
     `mutable://app/accounts/${who}/notes/${String(i).padStart(5, "0")}`,
-    {
-      body,
-    },
+    { body, updatedAt: 1_700_000_000_000 + ((i * 7919) % 100_000) * 1000 },
   ]);
 }
 
@@ -183,7 +200,7 @@ const executor: Neo4jExecutor = {
 const memory = new MemoryStore();
 await memory.provisionEntity(memory.entitySupport(BYTES_ENTITY));
 const store = new SaveClient(mapToBytes, BYTES_ENTITY, memory);
-const search = neo4jSearch({ executor, textOf: jsonText, store });
+const search = neo4jSearch({ executor, textOf: jsonText, timeOf, store });
 
 const encoder = new TextEncoder();
 const bytes = (o: Output[]): Output<Uint8Array>[] =>
@@ -302,6 +319,38 @@ for (const [name, words_, limit] of KINDS) {
       cells.join(" | ")
     } |`,
   );
+}
+
+// ── the same searches, by order ─────────────────────────────────────
+
+console.log(
+  "\nBy order, URIs only:\n\n| search | order | matches here | db hits | rounds | p50 | p95 |",
+);
+console.log("|---|---|---|---|---|---|---|");
+for (const [name, words_, limit] of KINDS) {
+  for (const order of ["uri", "relevance", "recent"] as const) {
+    const locator = `${BIG_NOTES}{id}?search=${encodeURIComponent(words_)}${
+      limit === undefined ? "" : `&limit=${limit}`
+    }${order === "uri" ? "" : `&x-order=${order}`}`;
+    const here = truth(BIG_NOTES, words_);
+    profiling = true;
+    dbHits = 0;
+    rounds = 0;
+    const { answer } = await time(locator);
+    profiling = false;
+    const answered = limit === undefined ? answer.length : answer.length - 1;
+    if (answered !== (limit === undefined ? here : Math.min(limit, here))) {
+      throw new Error(`${name} ${order}: ${answered} answered, ${here} true`);
+    }
+    for (let i = 0; i < WARM; i++) await time(locator);
+    const ms: number[] = [];
+    for (let i = 0; i < RUNS; i++) ms.push((await time(locator)).ms);
+    console.log(
+      `| ${name} | ${order} | ${here} | ${dbHits} | ${rounds} | ${
+        pct(ms, 0.5).toFixed(1)
+      } | ${pct(ms, 0.95).toFixed(1)} |`,
+    );
+  }
 }
 
 // ── a batch, one search per owner ───────────────────────────────────

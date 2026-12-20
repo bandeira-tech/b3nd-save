@@ -25,6 +25,8 @@ export interface FetchExecutor extends ElasticsearchSearchExecutor {
   extra: Record<string, unknown>;
   /** The last `_msearch` responses, as Elasticsearch sent them. */
   last: ElasticsearchSearchResponse[];
+  /** Every `_msearch` response since this was last emptied, in order. */
+  seen: ElasticsearchSearchResponse[];
 }
 
 export function fetchExecutor(url: string): FetchExecutor {
@@ -52,6 +54,7 @@ export function fetchExecutor(url: string): FetchExecutor {
   const executor: FetchExecutor = {
     extra: {},
     last: [],
+    seen: [],
 
     async request(method, path, body) {
       const res = await call(
@@ -127,6 +130,7 @@ export function fetchExecutor(url: string): FetchExecutor {
         responses: ElasticsearchSearchResponse[];
       };
       executor.last = answer.responses;
+      executor.seen.push(...answer.responses);
       return answer.responses;
     },
   };

@@ -110,6 +110,15 @@
  * factor of the cheaper. (Asking the engine about each record walked
  * reads no fewer rows and costs far more time: each question decodes
  * the word's whole list again.)
+ *
+ * ## Ranked
+ *
+ * `x-order=relevance` is answered with the reference relevance of
+ * `rank.ts`, computed here from the words each candidate's row keeps, not
+ * with FTS5's `bm25()`, whose weights move with every write to the index.
+ * Every candidate the engine hands back is read and scored, so a ranked
+ * search costs what the engine's side costs above, all of it, whatever
+ * the `limit`. `x-order=recent` is refused: the index keeps no time.
  */
 
 import type {
@@ -127,6 +136,12 @@ import {
   parseSearchLocator,
   type SearchLocator,
 } from "./locator.ts";
+import {
+  compareRanked,
+  rankedAfterCursor,
+  refuseOrder,
+  relevance,
+} from "./rank.ts";
 import { matchesWords, SearchError, type TextOf, words } from "./text.ts";
 
 /** Written in front of every word, in the index and in each query. */
@@ -610,8 +625,49 @@ export function ftsSearch(
     }
   }
 
+  /**
+   * The matches of a ranked search after its cursor, in its order, each
+   * with its key: `limit + 1` of them when there is a limit. Every
+   * candidate the engine has is read, a round at a time.
+   */
+  function ranked(asked: SearchLocator): { uri: string; key: number }[] {
+    const want = asked.limit === undefined ? Infinity : asked.limit + 1;
+    const dir = directory(asked.lower);
+    const match = matchExpression(asked.search.terms) +
+      (dir === "" ? "" : ` AND "${scopeToken(dir)}"`);
+    let kept: { uri: string; key: number }[] = [];
+    const cut = () => {
+      kept.sort((a, b) => compareRanked(a.key, a.uri, b.key, b.uri));
+      if (kept.length > want) kept = kept.slice(0, want);
+    };
+    let lastId = 0;
+    for (let round = FIRST_ROUND;; round = Math.min(round * 2, 4096)) {
+      const offered = executor.query(
+        `SELECT "${t.fts}".rowid AS id, d.uri AS uri, d.words AS words FROM "${t.fts}" JOIN "${t.docs}" d ON d.id = "${t.fts}".rowid WHERE "${t.fts}" MATCH ? AND "${t.fts}".rowid > ? ORDER BY "${t.fts}".rowid LIMIT ?`,
+        [match, lastId, round],
+      ).rows as { id: number; uri: string; words: string }[];
+      for (const { uri, words: stored } of offered) {
+        if (compareUris(uri, asked.lower) < 0) continue;
+        if (asked.upper !== null && compareUris(uri, asked.upper) >= 0) {
+          continue;
+        }
+        if (!asked.inScope(uri)) continue;
+        const said = stored.split(" ");
+        if (!matchesWords(said, asked.search)) continue;
+        const key = relevance(said, asked.search);
+        if (rankedAfterCursor(asked, key, uri)) kept.push({ uri, key });
+      }
+      if (kept.length >= 2 * want) cut();
+      if (offered.length < round) break;
+      lastId = Number(offered[offered.length - 1].id);
+    }
+    cut();
+    return kept;
+  }
+
   async function answer(locator: string): Promise<unknown> {
     const asked = parseSearchLocator(locator);
+    refuseOrder(asked, ["relevance"], "ftsSearch");
     if (index.base(asked.lower) === null) {
       throw new SearchError(
         `This index covers ${
@@ -624,11 +680,15 @@ export function ftsSearch(
         "This database does not compare text by code point, so it cannot walk URIs in the order a search answers in",
       );
     }
-    const uris = find(asked);
+    const hits = asked.order === null
+      ? find(asked).map((uri) => ({ uri, key: null }))
+      : ranked(asked);
+    const uris = hits.map((h) => h.uri);
+    const keys = hits.map((h) => h.key);
     const limit = asked.limit ?? uris.length;
     const page = uris.slice(0, limit);
     const more = uris.length > limit;
-    if (asked.rows === "uris") return answerPage(asked, page, more);
+    if (asked.rows === "uris") return answerPage(asked, page, more, keys);
     const records = page.length === 0 ? [] : await inner.read(page);
     for (const [uri, payload] of records) {
       if (payload === undefined || payload === null) {
@@ -637,7 +697,7 @@ export function ftsSearch(
         );
       }
     }
-    return answerPage(asked, records as Output[], more);
+    return answerPage(asked, records as Output[], more, keys);
   }
 
   return {
@@ -679,7 +739,7 @@ export function ftsSearch(
           ...(status.details ?? {}),
           search: `read takes ?search= under ${
             scope.join(", ")
-          }, answered from an FTS5 index`,
+          }, answered from an FTS5 index, in URI order or x-order=relevance`,
         },
       };
     },

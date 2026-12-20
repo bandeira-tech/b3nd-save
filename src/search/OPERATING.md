@@ -60,6 +60,11 @@ const [[, uris]] = await node.read([
 `node` answers `?search=` locators and passes everything else, including
 `receive`, to `records`.
 
+A scan answers `x-order=relevance` as is, and `x-order=recent` when it is given
+`timeOf` (the protocol's `TimeOf`; see
+[`PROTOCOLS.md`](PROTOCOLS.md#a-protocols-time)). A ranked scan reads its whole
+region whatever `ordered` says: the rows it answers first can be anywhere in it.
+
 ## FTS5
 
 The index lives in the same database as the records, in tables named from
@@ -589,6 +594,25 @@ What it gives: a write is found by the next search after `receive` returns (with
   until a backfill repairs it. Run the backfill after an outage, or on a
   schedule.
 
+### Ranked orders, and mounting Neo4j
+
+To answer `x-order=recent` too, give the node the protocol's `TimeOf`
+(`timeOf: noteTime`; see [`PROTOCOLS.md`](PROTOCOLS.md#a-protocols-time)).
+Without it, `recent` is refused; `relevance` needs nothing more. Each doc keeps
+`brevity` (for relevance) and, with `timeOf`, `time`, both mapped by
+`provisionElasticsearchSearch`. The mapping is strict, so an index provisioned
+before those fields existed refuses every write until they are added
+(`PUT /<index>/_mapping` with
+`{"properties":{"brevity":{"type":"integer"},"time":{"type":"double"}}}`) and
+`backfillElasticsearchSearch` has rewritten its docs, or until it is made again
+and backfilled.
+
+`neo4jSearch({ executor, textOf, store })` mounts the same way (with `timeOf`, a
+`time` property on each doc), with a `Neo4jExecutor` (`run(cypher, params)`, for
+example over the Query API at `/db/neo4j/query/v2`),
+`provisionNeo4jSearch(executor)` for its constraints, and
+`backfillNeo4j(records, search, { prefix, from, budget })` to repair it.
+
 What to know before running one:
 
 - **It has no auth, and it holds every record's words.** A search node trusts
@@ -613,6 +637,9 @@ What to know before running one:
 - **Neo4j's weak case** is a word rare under the asker's prefix and common
   elsewhere: it keeps no word list per owner (measured: 8,771 db hits, 12 ms
   p50). Elasticsearch filters by scope first and answers it in 21 docs.
+- **A ranked search reads every match in scope.** URI order stops at
+  `limit + 1`; `relevance` and `recent` score or sort every match first. A dense
+  word costs what its matches cost, whatever the `limit`.
 - Measured numbers for both: [`README.md`](README.md#measured).
 
 ## Where the index lives
@@ -674,9 +701,14 @@ its own refusals to an empty answer.
 
 ## Not covered yet
 
-- Ranking. Answers come in URI order. A ranked order (relevance, recency) would
-  be a declared extension whose rows equal the floor's in any order, with a
-  cursor that stays stable while writes land; nothing here builds it.
+- Ranked orders beyond `relevance` and `recent`: "nearest in time to a moment"
+  for events is not built (see [`README.md`](README.md#another-order-later)).
+- `recent` on FTS5: the index keeps no time, so `ftsSearch` refuses it.
+- `recent` on postings, and `relevance`: refused; postings are read in URI order
+  and keep no key.
+- A ranked search cannot stop early: every node reads every match in scope
+  before it answers the first page (measured in
+  [`README.md`](README.md#measured)).
 - D1 is untested. FTS5 there should behave as in a Durable Object; nothing has
   checked it.
 - A finished backfill cannot skip the listing: a rerun reads the whole scope. A

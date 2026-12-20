@@ -13,10 +13,41 @@
  *
  * A failure throws with the seed, the locator and the difference, so it can
  * be replayed with `{ seed }`.
+ *
+ * Ranked orders (`rank.ts`) are an extension a subject declares in
+ * `orders`. Every order it does not declare must be refused, never
+ * answered in URI order. For the orders it declares, some searches ask
+ * with `x-order=…` instead, and then:
+ *
+ *   - the rows across pages are the floor's rows, each once, in any order
+ *     for `relevance`, and for `recent` in the order of the protocol's time
+ *     (the `TimeOf` handed to `make`: latest first, none last, ties by URI);
+ *   - some pagings write between pages (new records, rewrites, deletes, in
+ *     scope and out of it), and then every steady row (it matched before the
+ *     first page and nothing wrote its URI until the last) is answered
+ *     exactly once, every other row answered was written during the paging,
+ *     and none is answered more often than once plus the writes to it. For
+ *     `recent` the steady rows also keep their order.
+ *
+ * Records then carry a time (`at`) that `TimeOf` reads and `TextOf` leaves
+ * out; the draws for ranking come from a stream of their own, so a run
+ * without `orders` asks exactly what it asked before.
  */
 
 import type { Output } from "@bandeira-tech/b3nd-core/types";
-import { jsonText, matches, parseSearch, type TextOf } from "./text.ts";
+import {
+  AFTER_PARAM,
+  ORDER_PARAM,
+  SEARCH_ORDERS,
+  type SearchOrder,
+} from "./locator.ts";
+import {
+  jsonText,
+  matches,
+  parseSearch,
+  type TextOf,
+  type TimeOf,
+} from "./text.ts";
 
 /** What the check needs from the thing under test. */
 export interface SearchSubject {
@@ -42,6 +73,11 @@ export interface ConformanceOptions {
    * the delete of `receive`. What was deleted must stop being found.
    */
   deletes?: boolean;
+  /**
+   * The ranked orders the subject answers (`x-order`). Each one not named
+   * here must be refused. Default: none, the floor only.
+   */
+  orders?: SearchOrder[];
 }
 
 /** The template every record of the corpus is written under. */
@@ -137,23 +173,67 @@ function compare(a: string, b: string): number {
   return x.length - y.length;
 }
 
+const decoder = new TextDecoder();
+
+/** A payload as the value it holds: JSON bytes are read. */
+function valueOf(payload: unknown): unknown {
+  if (!(payload instanceof Uint8Array)) return payload;
+  try {
+    return JSON.parse(decoder.decode(payload));
+  } catch {
+    return undefined;
+  }
+}
+
+/** The time a corpus record carries in `at`, or null. */
+const corpusTime: TimeOf = (_uri, payload) => {
+  const value = valueOf(payload) as { at?: unknown } | null | undefined;
+  return typeof value?.at === "number" ? value.at : null;
+};
+
+/** Times drawn for records: few, so that ties are common. */
+const TIMES = [-5, 0, 1.5, 7, 7, 30, 1_700_000_000_000, 1e21];
+
 /** Run the check. Throws on the first wrong answer. */
 export async function searchConformance(
-  make: (textOf: TextOf) => Promise<SearchSubject>,
+  make: (textOf: TextOf, timeOf: TimeOf) => Promise<SearchSubject>,
   options: ConformanceOptions = {},
 ): Promise<{ searches: number; found: number }> {
   const seed = options.seed ?? 1;
   const random = prng(seed);
   const pick = <T>(list: readonly T[]): T =>
     list[Math.floor(random() * list.length)];
+  // Draws for ranked orders: their own stream, so the floor's do not move.
+  const orders = options.orders ?? [];
+  const ranking = prng(seed ^ 0x5bd1e995);
   const fail = (message: string): never => {
     throw new Error(`search conformance (seed ${seed}): ${message}`);
   };
+  for (const order of orders) {
+    if (!SEARCH_ORDERS.includes(order)) fail(`${order} is not an order`);
+  }
 
-  // A sealed record has no text, whatever its payload holds.
-  const textOf: TextOf = (uri, payload) =>
-    uri.endsWith("-sealed") ? null : jsonText(uri, payload);
-  const subject = await make(textOf);
+  // A sealed record has no text, whatever its payload holds. The time a
+  // record carries is not its text.
+  const textOf: TextOf = (uri, payload) => {
+    if (uri.endsWith("-sealed")) return null;
+    const value = valueOf(payload);
+    if (
+      value !== null && typeof value === "object" && !Array.isArray(value) &&
+      "at" in value
+    ) {
+      const { at: _at, ...rest } = value as Record<string, unknown>;
+      return jsonText(uri, rest);
+    }
+    return jsonText(uri, payload);
+  };
+  const timeOf = corpusTime;
+  const subject = await make(textOf, timeOf);
+  /** A payload with a time when ranked orders are checked. */
+  const timed = (payload: Record<string, unknown>) => {
+    if (orders.length === 0 || ranking() < 0.15) return payload;
+    return { ...payload, at: TIMES[Math.floor(ranking() * TIMES.length)] };
+  };
 
   const orgs = ["acme", "beta", "c"];
   const accounts = ["u1", "u2", "u10", "u_9"];
@@ -170,9 +250,11 @@ export async function searchConformance(
     const uri = `mutable://app/orgs/${pick(orgs)}/${
       pick(accounts)
     }/notes/${id}`;
-    const payload = random() < 0.2
-      ? { title: sentence(), n: Math.floor(random() * 3000) }
-      : { title: sentence(), body: sentence(), tags: [pick(VOCABULARY)] };
+    const payload = timed(
+      random() < 0.2
+        ? { title: sentence(), n: Math.floor(random() * 3000) }
+        : { title: sentence(), body: sentence(), tags: [pick(VOCABULARY)] },
+    );
     records.push([uri, payload]);
     truth.set(uri, payload);
   }
@@ -191,7 +273,7 @@ export async function searchConformance(
     const again: Output[] = [];
     for (const uri of truth.keys()) {
       if (random() < 0.33) {
-        const payload = { title: sentence() };
+        const payload = timed({ title: sentence() });
         again.push([uri, payload]);
         truth.set(uri, payload);
       }
@@ -209,6 +291,42 @@ export async function searchConformance(
     }
     await subject.write(gone);
   }
+
+  /**
+   * Writes landing between two pages of a search: a few new records, a few
+   * rewritten, a few deleted, anywhere in the corpus. The URIs written.
+   */
+  const writeAmid = async (): Promise<string[]> => {
+    const draw = <T>(list: readonly T[]): T =>
+      list[Math.floor(ranking() * list.length)];
+    const say = () =>
+      Array.from(
+        { length: 1 + Math.floor(ranking() * 4) },
+        () => draw(VOCABULARY),
+      ).join(" ");
+    const batch = new Map<string, unknown>();
+    for (let i = Math.floor(ranking() * 3); i > 0; i--) {
+      const uri = `mutable://app/orgs/${draw(orgs)}/${draw(accounts)}/notes/w${
+        Math.floor(ranking() * 1000)
+      }`;
+      batch.set(uri, timed({ title: say() }));
+    }
+    const held = [...truth.keys()];
+    for (let i = Math.floor(ranking() * 3); i > 0 && held.length > 0; i--) {
+      batch.set(draw(held), timed({ title: say() }));
+    }
+    for (let i = Math.floor(ranking() * 2); i > 0 && held.length > 0; i--) {
+      batch.set(draw(held), null);
+    }
+    const outputs: Output[] = [...batch.entries()];
+    if (outputs.length === 0) return [];
+    await subject.write(outputs);
+    for (const [uri, payload] of outputs) {
+      if (payload === null) truth.delete(uri);
+      else truth.set(uri, payload);
+    }
+    return outputs.map(([uri]) => uri);
+  };
 
   let found = 0;
   const asked = options.searches ?? 120;
@@ -261,10 +379,27 @@ export async function searchConformance(
     const locator = `${shaped}&search=${encodeURIComponent(search)}${
       limit === undefined ? "" : `&limit=${limit}`
     }`;
+    // A ranked order, at times, from the stream of its own.
+    const order: SearchOrder | null = orders.length > 0 && ranking() < 0.5
+      ? orders[Math.floor(ranking() * orders.length)]
+      : null;
+    const amid = order !== null && limit !== undefined && ranking() < 0.5;
+    const asking = order === null
+      ? locator
+      : `${locator}&${ORDER_PARAM}=${order}`;
+    /** How many times each URI was written while this search paged. */
+    const touched = new Map<string, number>();
     const got: string[] = [];
-    let at: string | null = locator;
+    let at: string | null = asking;
     for (let page = 0; at !== null; page++) {
-      if (page > expected.length + 2) fail(`${locator} does not stop paging`);
+      if (page > expected.length + touched.size + 2) {
+        fail(`${asking} does not stop paging`);
+      }
+      if (page > 0 && amid) {
+        for (const uri of await writeAmid()) {
+          touched.set(uri, (touched.get(uri) ?? 0) + 1);
+        }
+      }
       const [[, answer]] = await subject.read([at]);
       let shaped: ReturnType<typeof urisOf>;
       try {
@@ -276,32 +411,73 @@ export async function searchConformance(
       if (limit !== undefined && uris.length > limit) {
         fail(`${at} answered ${uris.length} rows for limit=${limit}`);
       }
+      if (order !== null && next !== null && next !== undefined) {
+        const query = new URLSearchParams(next.split("?")[1] ?? "");
+        if (
+          query.get(ORDER_PARAM) !== order || !query.has(AFTER_PARAM) ||
+          query.get("cursor") !== uris[uris.length - 1]
+        ) {
+          fail(`${at} answered a cursor that is not its last row: ${next}`);
+        }
+      }
       got.push(...uris);
       at = limit === undefined ? null : (next ?? null);
     }
-    const missing = expected.filter((uri) => !got.includes(uri));
-    const extra = got.filter((uri) => !expected.includes(uri));
-    const twice = got.filter((uri, i) => got.indexOf(uri) !== i);
+    const steady = expected.filter((uri) => !touched.has(uri));
+    const missing = steady.filter((uri) => !got.includes(uri));
+    const extra = got.filter((uri) =>
+      !expected.includes(uri) && !touched.has(uri)
+    );
+    const twice = got.filter((uri, i) =>
+      got.indexOf(uri) !== i &&
+      got.filter((u) => u === uri).length > 1 + (touched.get(uri) ?? 0)
+    );
     if (missing.length || extra.length || twice.length) {
       fail(
-        `${locator}\n  missing ${JSON.stringify(missing)}\n  extra ${
+        `${asking}\n  missing ${JSON.stringify(missing)}\n  extra ${
           JSON.stringify(extra)
-        }\n  twice ${JSON.stringify(twice)}`,
+        }\n  twice ${JSON.stringify(twice)}${
+          touched.size > 0
+            ? `\n  written while paging ${JSON.stringify([...touched.keys()])}`
+            : ""
+        }`,
       );
     }
-    for (let i = 1; i < got.length; i++) {
-      if (compare(got[i - 1], got[i]) >= 0) {
-        fail(`${locator} answered out of order at ${JSON.stringify(got[i])}`);
+    if (order !== "relevance") {
+      // URI order, or the protocol's time; among steady rows when writes
+      // landed between pages.
+      const shown = got.filter((uri) => !touched.has(uri));
+      const time = (uri: string) => timeOf(uri, truth.get(uri));
+      for (let i = 1; i < shown.length; i++) {
+        const [a, b] = [shown[i - 1], shown[i]];
+        const before = order === null ? compare(a, b) < 0 : (() => {
+          const [x, y] = [time(a), time(b)];
+          if (x !== y) return y === null || (x !== null && x > y);
+          return compare(a, b) < 0;
+        })();
+        if (!before) {
+          fail(`${asking} answered out of order at ${JSON.stringify(b)}`);
+        }
       }
     }
     found += got.length;
   }
 
-  // Refusals: a search with no words, and one with too many.
-  for (const bad of ["", "  ,, ", "a b c d e f g h i"]) {
+  // Refusals: a search with no words, and one with too many; an order no
+  // search knows, and each order the subject does not declare.
+  const refusals = [
+    "search=",
+    "search=%20%20%2C%2C%20",
+    `search=${encodeURIComponent("a b c d e f g h i")}`,
+    `search=ana&${ORDER_PARAM}=nearest`,
+    ...SEARCH_ORDERS.filter((order) => !orders.includes(order)).map(
+      (order) => `search=ana&${ORDER_PARAM}=${order}`,
+    ),
+  ];
+  for (const query of refusals) {
     const locator = `${
       CORPUS_TEMPLATE.replace("{org}", "acme")
-    }?fn=find&search=${encodeURIComponent(bad)}`;
+    }?fn=find&${query}`;
     let refused = false;
     try {
       await subject.read([locator]);

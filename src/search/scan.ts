@@ -32,6 +32,12 @@
  *     whole region and keeps the first `limit + 1` matches in code-point
  *     order. Exact, and as costly as the region.
  *
+ * A ranked search (`x-order=relevance`, or `x-order=recent` when a
+ * `timeOf` is given; see `rank.ts`) reads its whole region whatever the
+ * node behind promises, since the rows it answers first can be anywhere in
+ * it, and keeps the `limit + 1` that come first after the cursor. Its
+ * relevance is the reference one, `relevance` of `rank.ts`.
+ *
  * Every other locator, and every `receive` and `observe`, passes through.
  */
 
@@ -47,7 +53,15 @@ import {
   parseSearchLocator,
   type SearchLocator,
 } from "./locator.ts";
-import { matches, type TextOf } from "./text.ts";
+import {
+  compareRanked,
+  rankedAfterCursor,
+  type RankedRow,
+  refuseOrder,
+  relevance,
+  timeKey,
+} from "./rank.ts";
+import { matchesWords, type TextOf, type TimeOf, words } from "./text.ts";
 
 export interface SearchableOptions {
   /**
@@ -63,6 +77,20 @@ export interface SearchableOptions {
    * a walk stop before the end of its region. Default false.
    */
   ordered?: boolean;
+  /**
+   * A record's time, as its protocol reads it. Given, the node also answers
+   * `x-order=recent`; without it, that order is refused. No time is
+   * assumed: there is no default.
+   */
+  timeOf?: TimeOf;
+}
+
+/** The options of a scan, settled. */
+interface Settled {
+  textOf: TextOf;
+  page: number;
+  ordered: boolean;
+  timeOf: TimeOf | undefined;
 }
 
 /** One locator of a batch: what it sends this round, and its answer. */
@@ -143,20 +171,40 @@ function pageOf(
 /** A search answered by walking its region in the node behind. */
 function scanning(
   locator: string,
-  options: Required<SearchableOptions>,
+  options: Settled,
 ): Job {
   const asked: SearchLocator = parseSearchLocator(locator);
-  const { textOf, page, ordered } = options;
+  const { textOf, page, timeOf } = options;
+  refuseOrder(
+    asked,
+    timeOf === undefined ? ["relevance"] : ["relevance", "recent"],
+    "searchable",
+  );
+  const ranked = asked.order !== null;
+  // A walk in URI order can stop early only when the answer is in URI order.
+  const ordered = options.ordered && !ranked;
   const shape = (row: Output): string | Output =>
     asked.rows === "uris" ? row[0] : row;
-  const found = ([uri, payload]: Output): boolean => {
-    if (payload === undefined || payload === null) return false;
-    if (!asked.inScope(uri)) return false;
-    if (asked.cursor !== undefined && compareUris(uri, asked.cursor) <= 0) {
-      return false;
-    }
+  /** The row as answered, with its key, or null when it is not answered. */
+  const found = (row: Output): RankedRow | null => {
+    const [uri, payload] = row;
+    if (payload === undefined || payload === null) return null;
+    if (!asked.inScope(uri)) return null;
+    if (
+      !ranked && asked.cursor !== undefined &&
+      compareUris(uri, asked.cursor) <= 0
+    ) return null;
     const text = textOf(uri, payload);
-    return text !== null && matches(text, asked.search);
+    if (text === null) return null;
+    const said = words(text);
+    if (!matchesWords(said, asked.search)) return null;
+    const key = asked.order === "relevance"
+      ? relevance(said, asked.search)
+      : asked.order === "recent"
+      ? timeKey(timeOf!, uri, payload)
+      : null;
+    if (ranked && !rankedAfterCursor(asked, key, uri)) return null;
+    return { key, uri, row: shape(row) };
   };
 
   // The region, as the node behind lists it: a template lowered as
@@ -167,15 +215,22 @@ function scanning(
     // Every variable had a value: one URI, read once.
     if (asked.plan.tail.length === 0) {
       const uri = asked.plan.prefix;
-      let rows: (string | Output)[] = [];
+      let rows: RankedRow[] = [];
       let sent = false;
       return {
         want: () => sent ? null : lowered,
         take: (answer) => {
           sent = true;
-          if (found([uri, answer])) rows = [shape([uri, answer])];
+          const one = found([uri, answer]);
+          if (one !== null) rows = [one];
         },
-        answer: () => answerPage(asked, rows, false),
+        answer: () =>
+          answerPage(
+            asked,
+            rows.map((r) => r.row),
+            false,
+            rows.map((r) => r.key),
+          ),
       };
     }
     const mark = lowered.indexOf("?");
@@ -188,8 +243,9 @@ function scanning(
 
   const enough = asked.limit === undefined ? Infinity : asked.limit + 1;
   // What has matched so far. Ordered, it is ascending and never more than
-  // `enough`. Unordered, it is cut back to the first `enough` now and then.
-  let kept: Output[] = [];
+  // `enough`. Unordered or ranked, it is cut back to the first `enough` in
+  // the order asked now and then.
+  let kept: RankedRow[] = [];
   const keptUris = new Set<string>();
   let done = false;
 
@@ -216,9 +272,13 @@ function scanning(
   }
 
   const cut = () => {
-    kept.sort(([a], [b]) => compareUris(a, b));
+    kept.sort((a, b) =>
+      ranked
+        ? compareRanked(a.key, a.uri, b.key, b.uri)
+        : compareUris(a.uri, b.uri)
+    );
     if (kept.length > enough) {
-      for (const [uri] of kept.slice(enough)) keptUris.delete(uri);
+      for (const { uri } of kept.slice(enough)) keptUris.delete(uri);
       kept = kept.slice(0, enough);
     }
   };
@@ -255,8 +315,10 @@ function scanning(
             return;
           }
         }
-        if (!found(row) || keptUris.has(uri)) continue;
-        kept.push(row);
+        if (keptUris.has(uri)) continue;
+        const hit = found(row);
+        if (hit === null) continue;
+        kept.push(hit);
         keptUris.add(uri);
         if (ordered && kept.length >= enough) {
           done = true;
@@ -282,7 +344,12 @@ function scanning(
     },
     answer() {
       cut();
-      return answerPage(asked, kept.map(shape), false);
+      return answerPage(
+        asked,
+        kept.map((r) => r.row),
+        false,
+        kept.map((r) => r.key),
+      );
     },
   };
 }
@@ -295,11 +362,18 @@ export function searchable(
   if (typeof options?.textOf !== "function") {
     throw new Error("searchable: textOf is required");
   }
-  const settled: Required<SearchableOptions> = {
+  if (options.timeOf !== undefined && typeof options.timeOf !== "function") {
+    throw new Error("searchable: timeOf, when given, must be a function");
+  }
+  const settled: Settled = {
     textOf: options.textOf,
     page: Math.max(1, Math.floor(options.page ?? 256)),
     ordered: options.ordered ?? false,
+    timeOf: options.timeOf,
   };
+  const orders = settled.timeOf === undefined
+    ? " x-order=relevance reads the whole region."
+    : " x-order=relevance and x-order=recent read the whole region.";
   return {
     receive: (outputs) => inner.receive(outputs),
 
@@ -331,9 +405,11 @@ export function searchable(
         ...status,
         details: {
           ...(status.details ?? {}),
-          search: settled.ordered
-            ? "read takes ?search= on a listing or a template, answered by scanning in URI order and stopping at the page asked for."
-            : "read takes ?search= on a listing or a template, answered by scanning the whole region it names.",
+          search:
+            (settled.ordered
+              ? "read takes ?search= on a listing or a template, answered by scanning in URI order and stopping at the page asked for."
+              : "read takes ?search= on a listing or a template, answered by scanning the whole region it names.") +
+            orders,
         },
       };
     },
