@@ -97,6 +97,7 @@ import type {
 } from "@bandeira-tech/b3nd-core/types";
 import { IDENTIFIER_PATTERN, isValidIdentifier } from "../identifiers.ts";
 import type { SqliteExecutor } from "../sqlite/mod.ts";
+import { upperBound } from "../template/template.ts";
 import {
   answerPage,
   compareUris,
@@ -236,31 +237,48 @@ interface Change {
   words: string[] | null;
 }
 
-/** Wrap a node so it also answers `?search=` locators from an FTS5 index. */
-export function ftsSearch(
-  inner: ProtocolInterfaceNode,
-  options: FtsSearchOptions,
-): ProtocolInterfaceNode {
+/** A record as the index holds it. */
+interface Held {
+  id: number;
+  words: string;
+}
+
+/**
+ * The index's two tables, and the one way anything is written to them, so
+ * that `receive` and `backfillFts` index a record alike.
+ */
+function openIndex(options: FtsSearchOptions, who: string) {
   const { executor, textOf, scope } = options;
-  if (!executor) throw new Error("ftsSearch: executor is required");
+  if (!executor) throw new Error(`${who}: executor is required`);
   if (typeof textOf !== "function") {
-    throw new Error("ftsSearch: textOf is required");
+    throw new Error(`${who}: textOf is required`);
   }
   if (!Array.isArray(scope) || scope.length === 0) {
-    throw new Error("ftsSearch: scope must name at least one URI prefix");
+    throw new Error(`${who}: scope must name at least one URI prefix`);
   }
   const t = tables(options.table);
-  const covers = (uri: string) =>
-    scope.some((prefix) => uri.startsWith(prefix));
 
-  function apply(changes: Change[]): void {
+  /** What the index should hold for a record, as `receive` reads it. */
+  function changeFor(uri: string, payload: unknown): Change {
+    const text = payload === null ? null : textOf(uri, payload);
+    const said = text === null ? [] : words(text);
+    return { uri, words: said.length === 0 ? null : said };
+  }
+
+  /**
+   * Write changes in one transaction. A change that leaves a record's words
+   * as they were writes nothing. `held` says what the index already holds
+   * for some of the URIs (absent from it: ask; `null`: nothing).
+   */
+  function apply(changes: Change[], held?: Map<string, Held | null>): void {
     executor.transaction((tx) => {
       for (const { uri, words: next } of changes) {
-        const found = tx.query(
-          `SELECT id, words FROM "${t.docs}" WHERE uri = ?`,
-          [uri],
-        ).rows[0] as { id: number; words: string } | undefined;
+        const found = held?.has(uri)
+          ? held.get(uri) ?? undefined
+          : (tx.query(`SELECT id, words FROM "${t.docs}" WHERE uri = ?`, [uri])
+            .rows as unknown as Held[])[0];
         const joined = next === null ? null : next.join(" ");
+        if (found === undefined && joined === null) continue;
         if (found !== undefined && found.words === joined) continue;
         if (found !== undefined) {
           tx.query(`DELETE FROM "${t.fts}" WHERE rowid = ?`, [found.id]);
@@ -272,7 +290,7 @@ export function ftsSearch(
               found.id,
             ]);
           }
-        } else if (joined !== null) {
+        } else {
           tx.query(`INSERT INTO "${t.docs}" (uri, words) VALUES (?, ?)`, [
             uri,
             joined,
@@ -291,6 +309,10 @@ export function ftsSearch(
   }
 
   let codePointOrder: boolean | undefined;
+  /**
+   * True when the database compares text by code point, which every walk
+   * of the index in URI order needs. Asked once.
+   */
   function ordersByCodePoint(): boolean {
     if (codePointOrder === undefined) {
       try {
@@ -304,6 +326,26 @@ export function ftsSearch(
     }
     return codePointOrder;
   }
+
+  return {
+    executor,
+    scope,
+    t,
+    covers: (uri: string) => scope.some((prefix) => uri.startsWith(prefix)),
+    changeFor,
+    apply,
+    ordersByCodePoint,
+  };
+}
+
+/** Wrap a node so it also answers `?search=` locators from an FTS5 index. */
+export function ftsSearch(
+  inner: ProtocolInterfaceNode,
+  options: FtsSearchOptions,
+): ProtocolInterfaceNode {
+  const index = openIndex(options, "ftsSearch");
+  const { executor, scope, t, covers, changeFor, apply, ordersByCodePoint } =
+    index;
 
   /**
    * The URIs that match, in order, after the cursor: `limit + 1` of them
@@ -409,9 +451,7 @@ export function ftsSearch(
       const changes: Change[] = [];
       outputs.forEach(([uri, payload], i) => {
         if (!results[i]?.accepted || !covers(uri)) return;
-        const text = payload === null ? null : textOf(uri, payload);
-        const said = text === null ? [] : words(text);
-        changes.push({ uri, words: said.length === 0 ? null : said });
+        changes.push(changeFor(uri, payload));
       });
       // The node behind has kept these records. If the index cannot follow,
       // say so loudly: a quiet failure would leave searches answering what
@@ -449,4 +489,147 @@ export function ftsSearch(
       };
     },
   };
+}
+
+/** Records listed from the node behind, and indexed, per transaction. */
+const BACKFILL_PAGE = 100;
+
+export interface BackfillRun {
+  /** Go on after this URI: the mark a run before this one returned. */
+  from?: string;
+  /**
+   * Stop at the first page boundary after this many records have been
+   * listed. Without it, the run goes to the end.
+   */
+  budget?: number;
+}
+
+export interface BackfillResult {
+  /** The last URI done, to go on from; null once the whole scope is done. */
+  mark: string | null;
+  /** Records listed from the node behind in this run. */
+  records: number;
+}
+
+/**
+ * Bring the index in step with what the node behind holds under `scope`,
+ * for records written before the index was there, or past it.
+ *
+ *     let mark: string | null = null;
+ *     do {
+ *       ({ mark } = await backfillFts(inner, options, { from: mark ?? undefined, budget: 500 }));
+ *     } while (mark !== null);
+ *
+ * It lists the scope through `inner`, a page at a time in code-point order,
+ * and indexes each record as `receive` does: the same `textOf`, nothing
+ * written for words the index already holds. Beside each page it reads
+ * what the index holds over the same stretch of URIs, so a record the
+ * index has and the node behind no longer has is taken out too. Run again
+ * over a scope in step, it writes nothing.
+ *
+ * A run stops after about `budget` records and returns the last URI it
+ * did; a later run given that mark goes on from there, so a Durable
+ * Object can do it from an alarm, a budget at a time. Records written
+ * through the wrapper meanwhile are indexed by `receive` as usual.
+ */
+export async function backfillFts(
+  inner: ProtocolInterfaceNode,
+  options: FtsSearchOptions,
+  run: BackfillRun = {},
+): Promise<BackfillResult> {
+  const index = openIndex(options, "backfillFts");
+  const { executor, scope, t } = index;
+  const budget = run.budget ?? Infinity;
+  if (budget !== Infinity && (!Number.isInteger(budget) || budget < 1)) {
+    throw new Error(
+      `backfillFts: budget must be a whole number above 0: ${budget}`,
+    );
+  }
+  if (!index.ordersByCodePoint()) {
+    throw new Error(
+      "backfillFts: this database does not compare text by code point, so it cannot walk URIs in order",
+    );
+  }
+  // Each prefix once, none inside another, in order: then every record in
+  // scope is under exactly one of them, and they follow one another.
+  const prefixes = [...new Set(scope)]
+    .filter((p) => !scope.some((q) => q !== p && p.startsWith(q)))
+    .sort(compareUris);
+  for (const prefix of prefixes) {
+    if (/[*?#{]/.test(prefix)) {
+      throw new Error(
+        `backfillFts: ${prefix} holds a character a listing reads as a wildcard, so it cannot be listed as itself`,
+      );
+    }
+  }
+
+  let mark = run.from ?? null;
+  let records = 0;
+  for (const prefix of prefixes) {
+    let after: string | null = null;
+    if (mark !== null) {
+      if (mark.startsWith(prefix)) after = mark;
+      else if (compareUris(mark, prefix) > 0) continue;
+    }
+    const end = upperBound(prefix);
+    for (;;) {
+      if (records >= budget) return { mark, records };
+      const params = new URLSearchParams({
+        fn: "find",
+        limit: String(Math.min(BACKFILL_PAGE, budget - records)),
+      });
+      if (after !== null) params.set("cursor", after);
+      const listing = `${prefix}**?${params}`;
+      const [[, answer]] = await inner.read([listing]);
+      if (!Array.isArray(answer) || answer.length === 0) {
+        throw new Error(
+          `backfillFts: ${listing} was not answered with a page`,
+        );
+      }
+      const slot = answer[answer.length - 1] as [string, { next?: unknown }];
+      const rows = (answer.slice(0, -1) as Output[]).filter(([uri]) =>
+        uri.startsWith(prefix) &&
+        (after === null || compareUris(uri, after) > 0)
+      );
+      const done = rows.length === 0 || slot?.[1]?.next === null;
+
+      // What the index holds over the stretch this page covers: from where
+      // the page starts to its last row, or to the end of the prefix.
+      const args: unknown[] = [after ?? prefix];
+      let range = `uri ${after === null ? ">=" : ">"} ?`;
+      if (!done) {
+        range += ` AND uri <= ?`;
+        args.push(rows[rows.length - 1][0]);
+      } else if (end !== null) {
+        range += ` AND uri < ?`;
+        args.push(end);
+      }
+      const heldRows = executor.query(
+        `SELECT id, uri, words FROM "${t.docs}" WHERE ${range}`,
+        args,
+      ).rows as unknown as (Held & { uri: string })[];
+      const held = new Map<string, Held | null>();
+      for (const { id, uri, words } of heldRows) held.set(uri, { id, words });
+
+      const changes: Change[] = [];
+      const listed = new Set<string>();
+      for (const [uri, payload] of rows) {
+        listed.add(uri);
+        if (!held.has(uri)) held.set(uri, null);
+        changes.push(index.changeFor(uri, payload));
+      }
+      for (const { uri } of heldRows) {
+        if (!listed.has(uri)) changes.push({ uri, words: null });
+      }
+      index.apply(changes, held);
+
+      records += rows.length;
+      if (rows.length > 0) {
+        mark = rows[rows.length - 1][0];
+        after = mark;
+      }
+      if (done) break;
+    }
+  }
+  return { mark: null, records };
 }

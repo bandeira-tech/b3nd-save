@@ -8,7 +8,14 @@ import { BYTES_ENTITY } from "../entity.ts";
 import { SqliteStore } from "../sqlite/store.ts";
 import type { SqliteExecutor } from "../sqlite/mod.ts";
 import { searchConformance } from "./conformance.ts";
-import { ftsSearch, matchExpression, provisionFtsSearch } from "./fts5.ts";
+import { compareUris } from "./locator.ts";
+import {
+  backfillFts,
+  ftsSearch,
+  type FtsSearchOptions,
+  matchExpression,
+  provisionFtsSearch,
+} from "./fts5.ts";
 import { jsonText, SearchError, type TextOf, words } from "./text.ts";
 
 function executorOf(db: Database): SqliteExecutor {
@@ -62,13 +69,34 @@ async function setup(textOf: TextOf, scope = ["mutable://app/"]) {
   const store = new SqliteStore("t", executor);
   await store.provisionEntity(store.entitySupport(BYTES_ENTITY));
   provisionFtsSearch(executor, "t_search");
-  const node = ftsSearch(new SaveClient(mapJson, BYTES_ENTITY, store), {
+  const inner = new SaveClient(mapJson, BYTES_ENTITY, store);
+  const options: FtsSearchOptions = {
     executor,
     textOf,
     scope,
     table: "t_search",
-  });
-  return { db, executor, node };
+  };
+  const node = ftsSearch(inner, options);
+  return { db, executor, inner, options, node };
+}
+
+/** Backfill a budget at a time until done; the number of runs it took. */
+async function backfillAll(
+  inner: SaveClient<unknown, unknown>,
+  options: FtsSearchOptions,
+  budget: number,
+): Promise<number> {
+  let mark: string | null = null;
+  let runs = 0;
+  do {
+    ({ mark } = await backfillFts(inner, options, {
+      from: mark ?? undefined,
+      budget,
+    }));
+    runs++;
+    if (runs > 10_000) throw new Error("backfill does not finish");
+  } while (mark !== null);
+  return runs;
 }
 
 Deno.test("fts5 - FTS5 is compiled into the SQLite the tests use", () => {
@@ -331,6 +359,105 @@ Deno.test("fts5 - a search outside the index's scope is refused, and what is out
     assertEquals(
       db.prepare("SELECT uri FROM t_search_docs").all(),
       [{ uri: "mutable://app/in/1" }],
+    );
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("fts5 - backfill: searchConformance passes when every write reaches the index only by backfill", async () => {
+  const dbs: Database[] = [];
+  try {
+    for (const [seed, budget] of [[1, 7], [2, 50], [3, 1000]] as const) {
+      await searchConformance(async (textOf) => {
+        const { db, inner, options, node } = await setup(textOf);
+        dbs.push(db);
+        return {
+          write: async (outputs) => {
+            // Past the wrapper: the index learns of it only by backfill,
+            // deletes and rewrites included.
+            await inner.receive(outputs);
+            await backfillAll(inner, options, budget);
+          },
+          read: (locators) => node.read(locators),
+        };
+      }, { seed, globs: true });
+    }
+  } finally {
+    for (const db of dbs) db.close();
+  }
+});
+
+Deno.test("fts5 - backfill: in budgeted runs, then a rerun writes nothing", async () => {
+  const { db, inner, options, node } = await setup(jsonText, [
+    "mutable://app/a/",
+    "mutable://app/b",
+    "mutable://app/a/deep/",
+  ]);
+  // What the index holds, and what a search under one prefix finds.
+  const held = () =>
+    (db.prepare("SELECT uri FROM t_search_docs").all() as { uri: string }[])
+      .map(({ uri }) => uri).sort();
+  const find = async (search: string) =>
+    (await node.read<string[]>([
+      `mutable://app/a/**?fn=find&format=uris&search=${search}`,
+    ]))[0][1];
+  try {
+    const records: Output[] = [];
+    for (let i = 0; i < 250; i++) {
+      const root = ["a/", "a/deep/", "b", "b/x/", "c/"][i % 5];
+      records.push([`mutable://app/${root}${i}`, { title: `ana ${i}` }]);
+    }
+    records.push(["mutable://app/b", { title: "ana at the prefix" }]);
+    await inner.receive(records);
+    assertEquals(await find("ana"), []);
+    assertEquals(held(), []);
+
+    const runs = await backfillAll(inner, options, 30);
+    assertEquals(runs >= 7, true, `${runs} runs`);
+    const expected = records.map(([uri]) => uri)
+      .filter((uri) => !uri.startsWith("mutable://app/c/"))
+      .sort();
+    assertEquals(held(), expected);
+    assertEquals(
+      await find("ana"),
+      expected.filter((uri) => uri.startsWith("mutable://app/a/")).sort(
+        compareUris,
+      ),
+    );
+
+    // In step: a rerun reads, and writes nothing.
+    const before = db.totalChanges;
+    const again = await backfillFts(inner, options);
+    assertEquals(again, { mark: null, records: expected.length });
+    assertEquals(db.totalChanges - before, 0);
+
+    // Kept by the node behind no longer: backfill takes it out.
+    await inner.receive([
+      ["mutable://app/a/0", null],
+      ["mutable://app/b5", null],
+      ["mutable://app/a/deep/1", { title: "bruno" }],
+    ]);
+    await backfillFts(inner, options);
+    assertEquals(
+      held(),
+      expected.filter((uri) =>
+        uri !== "mutable://app/a/0" && uri !== "mutable://app/b5"
+      ),
+    );
+    assertEquals(await find("bruno"), ["mutable://app/a/deep/1"]);
+    assertEquals((await find("ana")).includes("mutable://app/a/deep/1"), false);
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("fts5 - backfill refuses what it cannot do as asked", async () => {
+  const { db, inner, options } = await setup(jsonText);
+  try {
+    await assertRejects(() => backfillFts(inner, options, { budget: 0 }));
+    await assertRejects(() =>
+      backfillFts(inner, { ...options, scope: ["mutable://app/*/"] })
     );
   } finally {
     db.close();
