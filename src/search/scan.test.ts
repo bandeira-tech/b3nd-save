@@ -1,0 +1,345 @@
+/// <reference lib="deno.ns" />
+/**
+ * `searchable(node)`: `?search=` answered by scanning, over the memory
+ * store and the SQLite store, through the four operations and nothing else.
+ */
+
+import { assert, assertEquals, assertRejects } from "@std/assert";
+import { type BindValue, Database } from "@db/sqlite";
+import type {
+  Output,
+  ProtocolInterfaceNode,
+} from "@bandeira-tech/b3nd-core/types";
+import { mapToBytes, SaveClient } from "../clients/mod.ts";
+import { BYTES_ENTITY } from "../entity.ts";
+import { MemoryStore } from "../memory/mod.ts";
+import { SqliteStore } from "../sqlite/store.ts";
+import type { SqliteExecutor } from "../sqlite/mod.ts";
+import { searchConformance, type SearchSubject } from "./conformance.ts";
+import { searchable, type SearchableOptions } from "./scan.ts";
+import type { TextOf } from "./text.ts";
+
+const encoder = new TextEncoder();
+
+/** What the wire carries: a payload as JSON bytes, or null to delete. */
+const asBytes = (outputs: Output[]): Output[] =>
+  outputs.map(([uri, payload]) => [
+    uri,
+    payload === null ? null : encoder.encode(JSON.stringify(payload)),
+  ]);
+
+/** Rows the database handed back, and statements it ran. */
+interface Meter {
+  rows: number;
+  statements: number;
+}
+
+function sqliteNode(meter: Meter = { rows: 0, statements: 0 }) {
+  const db = new Database(":memory:");
+  const executor: SqliteExecutor = {
+    query(sql, args) {
+      const stmt = db.prepare(sql);
+      if (/^\s*(SELECT|PRAGMA)\b/i.test(sql)) {
+        const rows = stmt.all(...((args ?? []) as BindValue[])) as Record<
+          string,
+          unknown
+        >[];
+        meter.rows += rows.length;
+        meter.statements++;
+        return { rows, rowCount: rows.length };
+      }
+      stmt.run(...((args ?? []) as BindValue[]));
+      return { rows: [], rowCount: db.changes };
+    },
+    transaction: (fn) => fn(executor),
+  };
+  const store = new SqliteStore("t", executor);
+  return {
+    store,
+    node: new SaveClient(mapToBytes, BYTES_ENTITY, store),
+    close: () => db.close(),
+  };
+}
+
+async function memoryNode() {
+  const store = new MemoryStore();
+  await store.provisionEntity(store.entitySupport(BYTES_ENTITY));
+  return new SaveClient(mapToBytes, BYTES_ENTITY, store);
+}
+
+function subject(
+  inner: ProtocolInterfaceNode,
+  textOf: TextOf,
+  options: SearchableOptions = {},
+): SearchSubject {
+  const node = searchable(inner, { ...options, textOf });
+  return {
+    write: async (outputs) => {
+      const results = await node.receive(asBytes(outputs));
+      if (!results.every((r) => r.accepted)) throw new Error("not accepted");
+    },
+    read: (locators) => node.read(locators),
+  };
+}
+
+const SEEDS = [1, 2, 3, 4, 5];
+
+Deno.test("searchable: the check passes over the memory store", async () => {
+  for (const seed of SEEDS) {
+    const { found } = await searchConformance(
+      async (textOf) => subject(await memoryNode(), textOf),
+      { seed, globs: true },
+    );
+    assert(found > 0, `seed ${seed} found nothing`);
+  }
+});
+
+Deno.test("searchable: the check passes over the SQLite store, in URI order", async () => {
+  for (const seed of SEEDS) {
+    const { store, node, close } = sqliteNode();
+    try {
+      await store.provisionEntity(store.entitySupport(BYTES_ENTITY));
+      // A small page, so that most searches turn several pages.
+      const { found } = await searchConformance(
+        (textOf) =>
+          Promise.resolve(subject(node, textOf, { ordered: true, page: 7 })),
+        { seed, globs: true },
+      );
+      assert(found > 0, `seed ${seed} found nothing`);
+    } finally {
+      close();
+    }
+  }
+});
+
+Deno.test("searchable: the check passes over the SQLite store, in any order", async () => {
+  for (const seed of SEEDS.slice(0, 2)) {
+    const { store, node, close } = sqliteNode();
+    try {
+      await store.provisionEntity(store.entitySupport(BYTES_ENTITY));
+      await searchConformance(
+        (textOf) => Promise.resolve(subject(node, textOf, { page: 5 })),
+        { seed, globs: true },
+      );
+    } finally {
+      close();
+    }
+  }
+});
+
+/** A node that answers every listing with its first two rows swapped. */
+function swapping(inner: ProtocolInterfaceNode): ProtocolInterfaceNode {
+  return {
+    ...inner,
+    receive: (outputs) => inner.receive(outputs),
+    read: async <T = unknown>(locators: string[]) => {
+      const answers = await inner.read<T>(locators);
+      return answers.map(([locator, answer]): Output<T> => {
+        if (!Array.isArray(answer) || answer.length < 3) {
+          return [locator, answer];
+        }
+        const rows = [...answer];
+        [rows[0], rows[1]] = [rows[1], rows[0]];
+        return [locator, rows as T];
+      });
+    },
+  };
+}
+
+Deno.test("searchable: a node that does not list in code-point order is refused, not trusted", async () => {
+  const node = searchable(swapping(await memoryNode()), { ordered: true });
+  await node.receive(asBytes([
+    ["mutable://m/u1/a", { t: "ana" }],
+    ["mutable://m/u2/a", { t: "ana" }],
+    ["mutable://m/u3/a", { t: "ana" }],
+  ]));
+  await assertRejects(
+    () => node.read(["mutable://m/**?fn=find&search=ana"]),
+    Error,
+    "not code-point order",
+  );
+});
+
+Deno.test("searchable: the memory store lists in code-point order, so it may be trusted", async () => {
+  // "u_9" sorts after "u1" by code point and before it by locale.
+  for (const seed of SEEDS) {
+    await searchConformance(
+      async (textOf) => subject(await memoryNode(), textOf, { ordered: true }),
+      { seed, globs: true },
+    );
+  }
+});
+
+/** A node that keeps what it was asked, round by round. */
+function recording(inner: ProtocolInterfaceNode) {
+  const rounds: string[][] = [];
+  const node: ProtocolInterfaceNode = {
+    receive: (outputs) => inner.receive(outputs),
+    read: <T = unknown>(locators: string[]) => {
+      rounds.push(locators);
+      return inner.read<T>(locators);
+    },
+    observe: (locators, signal) => inner.observe(locators, signal),
+    status: () => inner.status(),
+  };
+  return { node, rounds };
+}
+
+Deno.test("searchable: plain locators pass through, in one read per round with the searches", async () => {
+  const { node: inner, rounds } = recording(await memoryNode());
+  const node = searchable(inner, { page: 2 });
+  await node.receive(asBytes([
+    ["mutable://m/notes/1", { t: "Ana dentist" }],
+    ["mutable://m/notes/2", { t: "José" }],
+    ["mutable://m/notes/3", { t: "ana again" }],
+    ["mutable://m/notes/4", { t: "nothing" }],
+    ["mutable://m/notes/5", { t: "anais" }],
+  ]));
+  const plain = [
+    "mutable://m/notes/2",
+    "mutable://m/notes/?fn=ls&format=uris",
+    "mutable://m/notes/9",
+  ];
+  const asked = [
+    plain[0],
+    "mutable://m/notes/{id}?search=ana",
+    plain[1],
+    "mutable://m/**?fn=find&format=uris&search=ana&limit=2",
+    plain[2],
+  ];
+  const answers = await node.read(asked);
+  assertEquals(answers.map(([locator]) => locator), asked);
+  assertEquals(
+    new TextDecoder().decode(answers[0][1] as Uint8Array),
+    JSON.stringify({ t: "José" }),
+  );
+  assertEquals(answers[1][1], [
+    "mutable://m/notes/1",
+    "mutable://m/notes/3",
+    "mutable://m/notes/5",
+  ]);
+  assertEquals(
+    (answers[2][1] as string[]).length,
+    5,
+  );
+  assertEquals(answers[3][1], [
+    "mutable://m/notes/1",
+    "mutable://m/notes/3",
+    [
+      "mutable://m/**?fn=find&format=uris&search=ana&limit=2&cursor=mutable%3A%2F%2Fm%2Fnotes%2F3",
+      { next: "mutable://m/notes/3" },
+    ],
+  ]);
+  assertEquals(answers[4][1], undefined);
+  // The plain locators went out untouched, all in the first round, with
+  // the first page of each search; later rounds carry searches only.
+  assertEquals(rounds[0].filter((l) => plain.includes(l)), plain);
+  assertEquals(rounds[0].length, plain.length + 2);
+  for (const round of rounds.slice(1)) {
+    assert(round.every((l) => !plain.includes(l)), JSON.stringify(round));
+    assert(round.length <= 2);
+  }
+  assert(rounds.length > 1, "a page of 2 takes several rounds");
+});
+
+Deno.test("searchable: a template answers rows with format=records, a listing URIs with format=uris", async () => {
+  const node = searchable(await memoryNode());
+  await node.receive(asBytes([
+    ["mutable://m/a/1", { t: "dentist" }],
+    ["mutable://m/a/2", { t: "café" }],
+  ]));
+  const [[, records], [, rows], [, uris], [, one]] = await node.read([
+    "mutable://m/a/{id}?search=CAFE&format=records",
+    "mutable://m/a/*?fn=ls&search=cafe",
+    "mutable://m/a/*?fn=ls&search=dent&format=uris",
+    "mutable://m/a/2{/none}?search=caf",
+  ]);
+  for (const answer of [records, rows]) {
+    const list = answer as Output[];
+    assertEquals(list.length, 1);
+    assertEquals(list[0][0], "mutable://m/a/2");
+    assert(list[0][1] instanceof Uint8Array);
+  }
+  assertEquals(uris, ["mutable://m/a/1"]);
+  assertEquals(one, ["mutable://m/a/2"]);
+});
+
+Deno.test("searchable: sealed records are never found", async () => {
+  const sealed: TextOf = (uri, payload) =>
+    uri.includes("/sealed/") ? null : payload === undefined ? null : "open";
+  const node = searchable(await memoryNode(), { textOf: sealed });
+  await node.receive(asBytes([
+    ["mutable://m/sealed/1", { t: "open" }],
+    ["mutable://m/open/1", { t: "open" }],
+  ]));
+  const [[, found]] = await node.read([
+    "mutable://m/**?fn=find&format=uris&search=open",
+  ]);
+  assertEquals(found, ["mutable://m/open/1"]);
+});
+
+Deno.test("searchable: a refused search rejects the read", async () => {
+  const node = searchable(await memoryNode());
+  for (
+    const locator of [
+      "mutable://m/{id}?search=",
+      "mutable://m/{id}?search=a%20b%20c%20d%20e%20f%20g%20h%20i",
+      "mutable://m/a/*?fn=ls&search=x&page=2",
+      "mutable://m/a?search=x",
+      "mutable://m/*/{id}?search=x",
+    ]
+  ) {
+    await assertRejects(() => node.read([locator]), Error, undefined, locator);
+  }
+});
+
+Deno.test("searchable: status says it answers searches", async () => {
+  const status = await searchable(await memoryNode()).status();
+  assert(typeof status.details?.search === "string");
+});
+
+Deno.test("searchable: a page of a dense search reads far less than its region", async () => {
+  const meter = { rows: 0, statements: 0 };
+  const { store, node: inner, close } = sqliteNode(meter);
+  try {
+    await store.provisionEntity(store.entitySupport(BYTES_ENTITY));
+    const records: Output[] = Array.from({ length: 5000 }, (_, i) => [
+      `mutable://m/notes/${String(i).padStart(5, "0")}`,
+      { t: i % 3 === 0 ? "nothing here" : "Ana dentist" },
+    ]);
+    const node = searchable(inner, { ordered: true });
+    await node.receive(asBytes(records));
+    await node.read(["mutable://m/notes/x"]); // the store's own questions
+    const page = async (locator: string) => {
+      meter.rows = 0;
+      const [[, answer]] = await node.read<unknown[]>([locator]);
+      return { answer, rows: meter.rows };
+    };
+
+    const first = await page(
+      "mutable://m/notes/{id}?search=dent&limit=5",
+    );
+    assertEquals(first.answer.length, 6);
+    assert(first.rows < 50, `read ${first.rows} rows for a page of 5`);
+
+    // The next page starts at the cursor; it does not read the first again.
+    const [again] = first.answer.slice(-1) as [string, { next: string }][];
+    assertEquals(again[1].next, "mutable://m/notes/00007");
+    const second = await page(again[0]);
+    assertEquals(
+      second.answer.slice(0, 5),
+      ["00008", "00010", "00011", "00013", "00014"].map((id) =>
+        `mutable://m/notes/${id}`
+      ),
+    );
+    assert(second.rows < 50, `read ${second.rows} rows for the second page`);
+
+    // For scale: in any order, nothing can be ruled out unread.
+    const anyOrder = searchable(inner);
+    meter.rows = 0;
+    await anyOrder.read(["mutable://m/notes/{id}?search=dent&limit=5"]);
+    assert(meter.rows >= 5000, `read ${meter.rows}`);
+  } finally {
+    close();
+  }
+});

@@ -1,0 +1,335 @@
+/**
+ * @module
+ * Answering `?search=` by scanning: walk what the locator names inside the
+ * node that holds it, a page at a time, and keep what matches.
+ *
+ *     const node = searchable(new SaveClient(mapToBytes, BYTES_ENTITY, store), {
+ *       ordered: true,
+ *     });
+ *     await node.read(["mutable://app/orgs/acme/{account}/notes/{id}?search=dent&limit=20"]);
+ *
+ * Nothing new is written and nothing behind changes. The node behind is
+ * asked for the listings it already answers (`src/url.ts`), with records,
+ * since the text is in the payload. The text of a record comes from the
+ * protocol's `TextOf`, never from the store. Only matches cross the wire,
+ * but every record in scope is still read where it is kept.
+ *
+ * Memory stays bounded by the page size and the `limit`, not by the
+ * region. How much is read depends on what the node behind promises:
+ *
+ *   - `ordered: true`: the node lists a region in code-point order of URI
+ *     when asked with `sortBy=uri`, and its cursor means "after" in that
+ *     order (the SQLite store in a UTF-8 database does, and so does every
+ *     store that orders a listing through `applyReadParams`, memory among
+ *     them). Then the walk
+ *     starts at the cursor and stops as soon as it holds `limit + 1`
+ *     matches, so a dense search reads about as many records as it
+ *     answers. A page that comes back out of that order is refused.
+ *   - otherwise (the default): the node may list in any order it pages
+ *     consistently (a node across the network, whose order is not known).
+ *     Then no
+ *     record can be ruled out before it is read, so every search reads its
+ *     whole region and keeps the first `limit + 1` matches in code-point
+ *     order. Exact, and as costly as the region.
+ *
+ * Every other locator, and every `receive` and `observe`, passes through.
+ */
+
+import type {
+  Output,
+  ProtocolInterfaceNode,
+} from "@bandeira-tech/b3nd-core/types";
+import { toGlobLocator } from "../template/template.ts";
+import {
+  answerPage,
+  compareUris,
+  isSearch,
+  parseSearchLocator,
+  type SearchLocator,
+} from "./locator.ts";
+import { jsonText, matches, type TextOf } from "./text.ts";
+
+export interface SearchableOptions {
+  /** What a record's text is. Default `jsonText`. */
+  textOf?: TextOf;
+  /** The most records asked of the node behind in one read. Default 256. */
+  page?: number;
+  /**
+   * True when the node behind lists in code-point order of URI under
+   * `sortBy=uri`, its cursor meaning "after" in that order. Only then can
+   * a walk stop before the end of its region. Default false.
+   */
+  ordered?: boolean;
+}
+
+/** One locator of a batch: what it sends this round, and its answer. */
+interface Job {
+  /** The locator to send this round, or null when the job is done. */
+  want(): string | null;
+  take(answer: unknown): void;
+  answer(): unknown;
+}
+
+/** A locator that is not a search: sent once, answered as it comes back. */
+function passing(locator: string): Job {
+  let sent = false;
+  let got: unknown;
+  return {
+    want: () => sent ? null : locator,
+    take: (answer) => {
+      sent = true;
+      got = answer;
+    },
+    answer: () => got,
+  };
+}
+
+/**
+ * The largest convenient string below `key`: what sorts between the two
+ * starts with the result. It turns "at or after" into the "after" a
+ * listing cursor means. Null when `key` is empty: start at the beginning.
+ */
+function justBelow(key: string): string | null {
+  const points = Array.from(key);
+  const last = points.pop();
+  if (last === undefined) return null;
+  const code = last.codePointAt(0)!;
+  if (code === 0) return points.join("");
+  const down = code === 0xe000 ? 0xd7ff : code - 1;
+  return points.join("") + String.fromCodePoint(down) + "\u{10ffff}";
+}
+
+/** A listing locator with `params` set on it. */
+function withParams(locator: string, params: Record<string, string>): string {
+  const mark = locator.indexOf("?");
+  const path = mark < 0 ? locator : locator.slice(0, mark);
+  const query = new URLSearchParams(mark < 0 ? "" : locator.slice(mark + 1));
+  for (const [key, value] of Object.entries(params)) query.set(key, value);
+  return `${path}?${query}`;
+}
+
+/** The rows of a page and its cursor slot, if the answer has one. */
+function pageOf(
+  answer: unknown,
+  locator: string,
+): { rows: Output[]; next: string | null | undefined } {
+  if (!Array.isArray(answer)) {
+    throw new Error(`The inner node did not answer a list for ${locator}`);
+  }
+  let rows: unknown[] = answer;
+  let next: string | null | undefined = undefined;
+  const slot = answer[answer.length - 1];
+  if (
+    Array.isArray(slot) && typeof slot[0] === "string" &&
+    slot[1] !== null && typeof slot[1] === "object" && "next" in slot[1]
+  ) {
+    const n = (slot[1] as { next: unknown }).next;
+    next = typeof n === "string" ? n : null;
+    rows = answer.slice(0, -1);
+  }
+  for (const row of rows) {
+    if (!Array.isArray(row) || typeof row[0] !== "string") {
+      throw new Error(
+        `The inner node answered ${locator} with a row that is not a record`,
+      );
+    }
+  }
+  return { rows: rows as Output[], next };
+}
+
+/** A search answered by walking its region in the node behind. */
+function scanning(
+  locator: string,
+  options: Required<SearchableOptions>,
+): Job {
+  const asked: SearchLocator = parseSearchLocator(locator);
+  const { textOf, page, ordered } = options;
+  const shape = (row: Output): string | Output =>
+    asked.rows === "uris" ? row[0] : row;
+  const found = ([uri, payload]: Output): boolean => {
+    if (payload === undefined || payload === null) return false;
+    if (!asked.inScope(uri)) return false;
+    if (asked.cursor !== undefined && compareUris(uri, asked.cursor) <= 0) {
+      return false;
+    }
+    const text = textOf(uri, payload);
+    return text !== null && matches(text, asked.search);
+  };
+
+  // The region, as the node behind lists it: a template lowered as
+  // `templates` lowers it, asked for records and not only URIs.
+  let region: string;
+  if (asked.plan !== null) {
+    const lowered = toGlobLocator({ ...asked.plan, query: "" });
+    // Every variable had a value: one URI, read once.
+    if (asked.plan.tail.length === 0) {
+      const uri = asked.plan.prefix;
+      let rows: (string | Output)[] = [];
+      let sent = false;
+      return {
+        want: () => sent ? null : lowered,
+        take: (answer) => {
+          sent = true;
+          if (found([uri, answer])) rows = [shape([uri, answer])];
+        },
+        answer: () => answerPage(asked, rows, false),
+      };
+    }
+    const mark = lowered.indexOf("?");
+    const query = new URLSearchParams(lowered.slice(mark + 1));
+    query.delete("format");
+    region = `${lowered.slice(0, mark)}?${query}`;
+  } else {
+    region = asked.listing;
+  }
+
+  const enough = asked.limit === undefined ? Infinity : asked.limit + 1;
+  // What has matched so far. Ordered, it is ascending and never more than
+  // `enough`. Unordered, it is cut back to the first `enough` now and then.
+  let kept: Output[] = [];
+  const keptUris = new Set<string>();
+  let done = false;
+
+  // Where the next page starts in the node behind (its cursor), and the
+  // last URI read there, which every row of the next page must follow.
+  let after: string | null = null;
+  let previous: string | null = null;
+  let size = page;
+  if (ordered) {
+    // Start at the later of the cursor and the region's lower bound.
+    const start = asked.cursor !== undefined &&
+        compareUris(asked.cursor, asked.lower) >= 0
+      ? asked.cursor
+      : null;
+    after = start ?? justBelow(asked.lower);
+    previous = after;
+    if (
+      start !== null && asked.upper !== null &&
+      compareUris(start, asked.upper) >= 0
+    ) done = true;
+    // A dense search fills a page with about as many records as it
+    // answers, so ask for that first and grow while matches are rare.
+    size = Math.min(page, enough);
+  }
+
+  const cut = () => {
+    kept.sort(([a], [b]) => compareUris(a, b));
+    if (kept.length > enough) {
+      for (const [uri] of kept.slice(enough)) keptUris.delete(uri);
+      kept = kept.slice(0, enough);
+    }
+  };
+
+  let sent = "";
+  return {
+    want() {
+      if (done) return null;
+      const params: Record<string, string> = {
+        sortBy: "uri",
+        limit: String(size),
+      };
+      if (after !== null) params.cursor = after;
+      sent = withParams(region, params);
+      return sent;
+    },
+    take(answer) {
+      const { rows, next } = pageOf(answer, sent);
+      for (const row of rows) {
+        const uri = row[0];
+        if (ordered) {
+          if (previous !== null && compareUris(uri, previous) <= 0) {
+            throw new Error(
+              `${locator}: the inner node answered ${
+                JSON.stringify(uri)
+              } after ${
+                JSON.stringify(previous)
+              }, which is not code-point order; search it without ordered: true`,
+            );
+          }
+          previous = uri;
+          if (asked.upper !== null && compareUris(uri, asked.upper) >= 0) {
+            done = true;
+            return;
+          }
+        }
+        if (!found(row) || keptUris.has(uri)) continue;
+        kept.push(row);
+        keptUris.add(uri);
+        if (ordered && kept.length >= enough) {
+          done = true;
+          return;
+        }
+        if (!ordered && kept.length >= 2 * enough) cut();
+      }
+      const last = rows.length > 0 ? rows[rows.length - 1][0] : null;
+      // The slot says whether the node behind has more; without one, a
+      // short page does.
+      if (next === null || (next === undefined && rows.length < size)) {
+        done = true;
+        return;
+      }
+      const resume = typeof next === "string" ? next : last;
+      if (resume === null || resume === after) {
+        throw new Error(
+          `${locator}: the inner node answered ${sent} with no way on`,
+        );
+      }
+      after = resume;
+      if (ordered) size = Math.min(page, size * 2);
+    },
+    answer() {
+      cut();
+      return answerPage(asked, kept.map(shape), false);
+    },
+  };
+}
+
+/** Wrap a node so it also answers `?search=` locators, by scanning. */
+export function searchable(
+  inner: ProtocolInterfaceNode,
+  options: SearchableOptions = {},
+): ProtocolInterfaceNode {
+  const settled: Required<SearchableOptions> = {
+    textOf: options.textOf ?? jsonText,
+    page: Math.max(1, Math.floor(options.page ?? 256)),
+    ordered: options.ordered ?? false,
+  };
+  return {
+    receive: (outputs) => inner.receive(outputs),
+
+    async read<T = unknown>(locators: string[]): Promise<Output<T>[]> {
+      // A refused search refuses the whole read, before anything is sent.
+      const jobs = locators.map((locator) =>
+        isSearch(locator) ? scanning(locator, settled) : passing(locator)
+      );
+      // One read of the node behind per round: every job that still has
+      // something to ask asks it together.
+      for (;;) {
+        const round: { job: Job; locator: string }[] = [];
+        for (const job of jobs) {
+          const locator = job.want();
+          if (locator !== null) round.push({ job, locator });
+        }
+        if (round.length === 0) break;
+        const answers = await inner.read(round.map((r) => r.locator));
+        round.forEach((r, i) => r.job.take(answers[i]?.[1]));
+      }
+      return jobs.map((job, i): Output<T> => [locators[i], job.answer() as T]);
+    },
+
+    observe: (locators, signal) => inner.observe(locators, signal),
+
+    async status() {
+      const status = await inner.status();
+      return {
+        ...status,
+        details: {
+          ...(status.details ?? {}),
+          search: settled.ordered
+            ? "read takes ?search= on a listing or a template, answered by scanning in URI order and stopping at the page asked for."
+            : "read takes ?search= on a listing or a template, answered by scanning the whole region it names.",
+        },
+      };
+    },
+  };
+}
