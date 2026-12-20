@@ -750,10 +750,18 @@ A failure is refused the same way, in the slots it touched and no others
   or stall while the other answers. A search for URIs is answered as soon as the
   graph has answered it; a store that stalls or fails holds back only the
   searches for rows.
-- **Elasticsearch**: one `_msearch` per round carries every search, so a failed
-  or stalled `_msearch` refuses every search still going; an error in one of its
-  responses (a shard refusing one query) refuses that search alone. Searches for
-  URIs are answered before the round's store read.
+- **Elasticsearch**: one `_msearch` per round carries every search. Each of its
+  responses is its own search's: one that fails refuses that search alone
+  (`engine`), and the others answer or go on to their next round. A response
+  fails when it holds an error, a status other than 2xx, no hits, hits that
+  cannot be read, or partial hits (`timed_out`, or `_shards.failed` above 0: a
+  page missing a shard's records would be a wrong answer). An `_msearch` that
+  fails or stalls as a whole (its request rejected, or answered with another
+  number of responses) refuses every search still going: the executor does not
+  say which search, if any, made the request fail. Searches for URIs are
+  answered before the round's store read. A backfill throws on a failed or
+  partial response: it takes out what the index holds and the store does not, so
+  it must see all the index holds.
 - **`declaredSearch`**: each index's layer is read apart, so one index's engine
   failing, or stalling past its node's deadline, leaves the other indexes'
   answers and the plain reads as they are. A layer that throws (an operator's

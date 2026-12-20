@@ -14,6 +14,15 @@
   the deadline it answers `unhealthy`
   (`Neo4j did not answer within the deadline of … ms`) and aborts the probe's
   signal. `within(deadlineMs, work)` in `deadline.ts` is the bound.
+- **`elasticsearchSearch`: a failed `_msearch` response refuses its own search
+  only.** A response whose hits could not be read (a hit without its sort
+  values) threw the whole read; a response with partial hits (`timed_out`, or a
+  failed shard in `_shards`) was answered as if whole; a non-2xx `status` with
+  no `error` was read as hits. Each now refuses its own search (`engine`, the
+  reason in `message`) and the other searches of the `_msearch` answer or go on.
+  A request that fails as a whole still refuses every search it held.
+  `backfillElasticsearchSearch` throws on such a response.
+  `ElasticsearchSearchResponse` gains `status`, `timed_out` and `_shards`.
 
 ### Changed — search: batches share their work, fills read what they cover
 
