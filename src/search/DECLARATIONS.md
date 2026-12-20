@@ -163,7 +163,9 @@ so on.
 - **Nodes beside the store.** Strategies that sit beside the store
   (`elasticsearchSearch`, `neo4jSearch`) are put in front of it with the
   receive-then-index split shown in [`OPERATING.md`](OPERATING.md), and become
-  layers the same way. The prototype does not ship that adapter.
+  layers the same way. `declared.test.ts` does this for Elasticsearch with a
+  test-local adapter (`inFront`), against a live cluster when `B3ND_ES_URL` is
+  set. The package does not export the adapter.
 
 Each declaration served adds its own index writes to every receive under its
 `covers`. Scan adds none.
@@ -268,9 +270,8 @@ filled (a known window, the same as `backfillFts` today) or complete.
 
 ## What is not built
 
-- **No adapter for nodes beside the store.** Elasticsearch and Neo4j need a
-  small in-front adapter to be layers (see above); there is no test against
-  them.
+- **No exported adapter for nodes beside the store.** Elasticsearch is tested
+  live through a test-local one; Neo4j is not tested as a layer.
 - **Declarations do not update while running.** The node takes them when it is
   mounted. A new declaration means a new mount and a backfill, by choice: that
   is when its index is filled.

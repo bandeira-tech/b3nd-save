@@ -27,7 +27,13 @@ import {
   type FtsSearchOptions,
   provisionFtsSearch,
 } from "./fts5.ts";
+import {
+  elasticsearchSearch,
+  provisionElasticsearchSearch,
+} from "./elasticsearch.ts";
+import { isSearch } from "./locator.ts";
 import { searchable } from "./scan.ts";
+import { fetchExecutor } from "../../tests/helpers/elasticsearch-search-executor.ts";
 import { jsonText, SearchError } from "./text.ts";
 
 const encoder = new TextEncoder();
@@ -451,4 +457,89 @@ Deno.test("declaredSearch: a sealed note is found through the companion its app 
     (status.details as Record<string, unknown>).indexes,
     ["app-a.sealed-notes@1"],
   );
+});
+
+// ── Elasticsearch, live: skipped unless B3ND_ES_URL is set ──────────
+
+const ES_URL = Deno.env.get("B3ND_ES_URL");
+
+/**
+ * A node beside the store, put in front of it as `OPERATING.md` mounts
+ * one: the store first, then the index; searches to the index, the rest
+ * to the store.
+ */
+function inFront(
+  below: ProtocolInterfaceNode,
+  search: ProtocolInterfaceNode,
+): ProtocolInterfaceNode {
+  return {
+    async receive(outputs) {
+      const kept = await below.receive(outputs);
+      const indexed = await search.receive(
+        outputs.filter((_, i) => kept[i].accepted),
+      );
+      if (!indexed.every((r) => r.accepted)) throw new Error("not indexed");
+      return kept;
+    },
+    async read<T = unknown>(locators: string[]): Promise<Output<T>[]> {
+      const asks = locators.filter(isSearch);
+      const plain = locators.filter((l) => !isSearch(l));
+      const found = asks.length ? await search.read<T>(asks) : [];
+      const kept = plain.length ? await below.read<T>(plain) : [];
+      let s = 0;
+      let p = 0;
+      return locators.map((l) => isSearch(l) ? found[s++] : kept[p++]);
+    },
+    observe: (locators, signal) => below.observe(locators, signal),
+    status: () => below.status(),
+  };
+}
+
+Deno.test({
+  name:
+    "declaredSearch (elasticsearch, live): two declarations, two indexes, two answers",
+  ignore: !ES_URL,
+  async fn() {
+    const executor = fetchExecutor(ES_URL!);
+    const run = crypto.randomUUID().slice(0, 8);
+    const made: string[] = [];
+    try {
+      const node = declaredSearch(await memoryNode(), {
+        declarations: [appA, appB],
+        decoders: {},
+        unnamed: "refuse",
+        layer: (below, d) => {
+          const index = `declare-${run}-${
+            tableFor(d.key).replaceAll("_", "-")
+          }`;
+          made.push(index);
+          return inFront(
+            below,
+            elasticsearchSearch({
+              executor,
+              index,
+              textOf: d.textOf,
+              store: below,
+              refresh: "wait_for",
+            }),
+          );
+        },
+      });
+      for (const index of made) {
+        await provisionElasticsearchSearch(executor, index);
+      }
+      await node.receive(notes);
+      const ask = (index: string) =>
+        uris(node, `${NOTES}{id}?search=dentist&x-search.index=${index}`);
+      assertEquals(await ask("app-a.notes@1"), [`${NOTES}1`, `${NOTES}2`]);
+      assertEquals(await ask("app-b.notes@1"), [`${NOTES}1`]);
+      await assertRejects(
+        () => ask("app-a.notes@2"),
+        SearchError,
+        "does not serve",
+      );
+    } finally {
+      for (const index of made) await executor.deleteIndex(index);
+    }
+  },
 });
