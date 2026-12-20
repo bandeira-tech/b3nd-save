@@ -80,11 +80,14 @@ prefix, so a door that checks cursors as URIs under the root admits it.
 
 ## Where an index lives
 
-Not under the root it indexes. Every existing listing of that root (a region's
-pages, its count, an export) would list the index too. Postings go under a
-sibling root inside the same walls, `<account>/.search/notes/…` for records
-under `<account>/notes/…`, and a node that writes them refuses a configuration
-that puts them inside a scope it indexes.
+Not under any root a client lists. Every listing of such a root (a region's
+pages, its count, an export) would list the index too. That is wider than the
+scope being indexed: an app whose screen lists `apps/agenda/` must not keep the
+index of `apps/agenda/bookings/` under `apps/agenda/.search/`. Postings go under
+a root of their own inside the same walls (`<org>/.search/agenda/bookings`,
+`<account>/.search/notes`), and a node that writes them refuses a configuration
+that puts them inside a scope it indexes; staying out of the other listed
+regions is the protocol's to choose.
 
 ## What a protocol's text is
 
