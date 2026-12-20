@@ -395,6 +395,7 @@ const options = {
   executor,
   index: "notes-search",
   textOf: jsonText, // the protocol's TextOf; see PROTOCOLS.md
+  covers: () => true, // the URIs it holds: a declaration's covers, or all
   store: records, // where rows are read from
   refresh: false as const, // the follower already answers late; write fast
 };
@@ -430,10 +431,51 @@ follower.lag(); // { pending, oldestPendingMs, sweeping, inStep, … }
 await follower.stop(); // on shutdown
 ```
 
-`neo4jSearch({ executor, textOf, store })` mounts the same way, with a
-`Neo4jExecutor` (`run(cypher, params)`, for example over the Query API at
+`neo4jSearch({ executor, space, covers, textOf, store })` mounts the same way,
+with a `Neo4jExecutor` (`run(cypher, params)`, for example over the Query API at
 `/db/neo4j/query/v2`), `provisionNeo4jSearch(executor)` for its constraints, and
-`backfill: (run) => backfillNeo4j(records, search, run)`.
+`backfill: (run) => backfillNeo4j(records, search, run)`. `space` names the
+index's own part of the graph: every doc, word and folder it writes carries it,
+and it reads nothing else, so one Neo4j holds an index per declaration (name it
+from the declaration's key) and `dropNeo4jSpace(executor, space, batch)` takes
+one out. A graph written before spaces holds docs no search reads: wipe it,
+provision again and fill each index.
+
+`covers` is required on both, and says which URIs the index holds: a write to
+any other URI is accepted and sends nothing to the engine. Before it, a node
+kept for one app sent a delete for every other app's write, and Elasticsearch
+keeps a tombstone for each (an index of 9,340 notes held 28,815 deleted docs
+after its first fill in the arena).
+
+### Filling only what an index covers
+
+A backfill reads what its listing names. Bound to the follower's prefix, an
+index of one app reads every app's records under it. `coversReach(covers)` is
+the listings a declaration's records can be in: each template from its literal
+prefix (`literalScope`, cut back to a "/"), through a glob of the rest (`{var}`
+is `*`, the last segment `**`), so `mutable://app/orgs/{org}/{space}/notes/{id}`
+is read as `mutable://app/orgs/` and `*/*/notes/**`. The SQLite store pushes the
+glob down as a `LIKE`, so the other apps' records are skipped there and never
+read into the process. `backfillReach` walks several reaches as one run with one
+mark, so it takes a follower's runs as they are:
+
+```ts
+const reach = coversReach(declared.declaration.covers);
+const backfill = (run: FollowRun) =>
+  backfillReach(
+    reach,
+    run,
+    (r, step) =>
+      backfillElasticsearchSearch(records, options, { ...r, ...step }),
+  );
+```
+
+`backfillElasticsearchSearch` and `backfillNeo4j` take the glob as `glob`, and
+`backfillFts` reads its `scope` the same way (a template entry through its
+glob). Each still brings the index in step over every stretch it lists, and
+takes out what it holds that the listing left out. What it lists and does not
+cover sends nothing to the engine, unless the index held it before (it was
+indexed under other covers), and then it is taken out.
 
 Every knob is required; none has a default. The follower:
 
@@ -627,9 +669,9 @@ before those fields existed refuses every write until they are added
 `backfillElasticsearchSearch` has rewritten its docs, or until it is made again
 and backfilled.
 
-`neo4jSearch({ executor, textOf, store })` mounts the same way (with `timeOf`, a
-`time` property on each doc), with a `Neo4jExecutor` (`run(cypher, params)`, for
-example over the Query API at `/db/neo4j/query/v2`),
+`neo4jSearch({ executor, space, covers, textOf, store })` mounts the same way
+(with `timeOf`, a `time` property on each doc), with a `Neo4jExecutor`
+(`run(cypher, params)`, for example over the Query API at `/db/neo4j/query/v2`),
 `provisionNeo4jSearch(executor)` for its constraints, and
 `backfillNeo4j(records, search, { prefix, from, budget })` to repair it.
 

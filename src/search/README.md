@@ -68,9 +68,12 @@ Each of these answers searches and nothing else, all held to the same check
   carries a token per `/`-ended prefix of its URI, and a search asks for its own
   prefix's token, so a node shared by many members reads only the asking
   member's matches. `scope` names what is indexed, as prefixes or templates with
-  whole-segment holes; a search wider than one scope entry is refused.
-  `backfillFts` fills an index from what the node already holds, a budget at a
-  time. An index made by another layout is refused, not searched.
+  whole-segment holes; a search wider than one scope entry is refused. A batch
+  of search locators shares its work: each search word is looked up once in the
+  index's vocabulary and asked by name, and each round is one statement for
+  every locator. `backfillFts` fills an index from what the node already holds,
+  a budget at a time, reading only what its scope's templates can name. An index
+  made by another layout is refused, not searched.
 - **postings** (`indexing` + `postingSearch`, `postings.ts`,
   `posting-search.ts`): an index kept as plain outputs under a root of its own,
   read by seeking through posting lists over ordered keys. It runs on any store
@@ -90,7 +93,8 @@ Each of these answers searches and nothing else, all held to the same check
   `prefix` query on the words; the scope is a `term` filter; pages follow
   `search_after` on `uri`, whose keyword order is code-point order. A batch of
   search locators is one `_msearch` per round. Rows are read from the store and
-  checked again there, so a row is never a stale copy. `refresh` is the caller's
+  checked again there, so a row is never a stale copy. `covers` says which URIs
+  the index holds; a write to any other sends nothing. `refresh` is the caller's
   choice: `"wait_for"` reads its own writes and costs up to the refresh interval
   per write; `false` is fast and answers late. A lone surrogate in a URI is
   refused (Elasticsearch would store it as U+FFFD).
@@ -99,13 +103,15 @@ Each of these answers searches and nothing else, all held to the same check
 - **graph** (`neo4jSearch`, `neo4j.ts`): a projection beside the store, not in
   front of it. The URI tree is the graph (`(:Folder)-[:HOLDS]->(:Folder|:Doc)`)
   and each doc says its words (`(:Doc)-[:SAYS]->(:Word)`), folded by `text.ts`
-  before Neo4j sees them. It answers which URIs match and reads rows from the
-  store it is given. A batch of search locators, one per root a door admitted,
-  is one Cypher statement per round. Neo4j compares strings by UTF-16 unit, so
-  docs are ordered by `orderKey(uri)`, a spelling with no surrogates whose order
-  is code-point order. `backfillNeo4j` repairs a write the store kept and the
-  graph missed. It has no auth and holds every record's words: the rig reaches
-  it, nothing public does.
+  before Neo4j sees them. Every node of an index carries its `space` (one per
+  declaration), so one Neo4j holds many indexes that answer apart. It answers
+  which URIs match and reads rows from the store it is given. A batch of search
+  locators, one per root a door admitted, is one Cypher statement per round, in
+  which each word's edges are read once for every locator that goes from them.
+  Neo4j compares strings by UTF-16 unit, so docs are ordered by `orderKey(uri)`,
+  a spelling with no surrogates whose order is code-point order. `backfillNeo4j`
+  repairs a write the store kept and the graph missed. It has no auth and holds
+  every record's words: the rig reaches it, nothing public does.
 
 Every way that indexes on `receive` (FTS5, postings, Elasticsearch, Neo4j) can
 be fed by the writer, which then waits for the index, or by `followStore`
@@ -494,14 +500,144 @@ not run at this size. p50 / p95 ms:
   smaller fixture. One keystroke had a p95 of 160.8 ms (`stos G` at 20 locators,
   p50 4.6), on the shared cluster.
 - **FTS5** with prefix lists kept one- to three-letter words cheap. A word of
-  four letters or more is still merged once per locator, and here such words are
-  held by tens of thousands of records or more: `2026` took 667.5 ms p50 at 50
-  locators, and `quorvex` 163.6.
+  four letters or more was still merged once per locator, and here such words
+  are held by tens of thousands of records or more: `2026` took 667.5 ms p50 at
+  50 locators, and `quorvex` 163.6. (Answered since by the batch work below.)
 - **Neo4j**'s weak case grew with the batch. A locator whose folder does not
   hold a word that is dense elsewhere (another member's events, for `quorvex`)
-  walks 256 docs, then reads every edge of the word, and each such locator reads
+  walked 256 docs, then read every edge of the word, and each such locator read
   them again: 2,184,204 db hits and 1,000.2 ms p50 for `quorvex` at 50 locators,
-  and 822,478 db hits for `2026`.
+  and 822,478 db hits for `2026`. (Answered since by the batch work below.)
+
+#### A batch that shares its work
+
+The search arena (`bench/search-arena`) measured the same thing end to end: one
+b3nd node's p95 grew with how many places a person reaches, because FTS5
+answered a batch locator by locator and Neo4j read a word's edges once per
+locator whose folder lacked it. What changed:
+
+- **FTS5** (`fts5.ts`, "A batch of searches"). A word no prefix list holds was
+  merged whole in memory once per locator before the first row came back (about
+  12 ms for `2026` at the typical size, however small the scope beside it). Now
+  each search word is looked up once per batch in the index's vocabulary
+  (`{table}_vocab`, an `fts5vocab` table), and asked by name when it starts at
+  most 32 words, which the engine reads lazily and stops at the page. Each round
+  of the batch is one statement for every locator's engine side and one for
+  their walks (`UNION ALL`), and the rows of every page are one read of the node
+  behind. The index's own statements per keystroke went from two per locator
+  (about 100 at 50 locators) to 2 to 6; the rest of the statements counted are
+  the store's reads of the rows answered.
+- **Neo4j** (`neo4j.ts`). Each word's edges are read once per round for every
+  locator that goes from them, and each doc reached is handed only to the
+  locators of its own folder (a `dir` kept on each doc), so a batch of 50 reads
+  a word once, not 25 times. A locator whose walk gave way weighs its share of
+  that read against the docs left in its range, counted up to 16 pages: fewer,
+  and it walks the rest (`rest`); a range longer than that walks twice as far
+  each round before it turns to the words.
+
+FTS5 with `prefixes: [1, 2, 3]`, before → after, p50 / p95 ms. The two ran in
+one process over one index, keystroke by keystroke in turn (`2026` and `quorvex`
+are the words no prefix list holds):
+
+| org size | locators | `G`                       | `Gesum`                   | `stos Ga`                 | `2026`                          | `quorvex`                    |
+| -------- | -------- | ------------------------- | ------------------------- | ------------------------- | ------------------------------- | ---------------------------- |
+| 16,302   | 1        | 0.2 / 0.5 → 0.2 / 0.6     | 0.2 / 0.4 → 0.2 / 0.7     | 0.2 / 3.9 → 0.3 / 2.8     | 1.3 / 2.3 → 0.4 / 1.0           | 0.2 / 0.7 → 0.2 / 0.5        |
+| 16,302   | 5        | 1.2 / 2.3 → 1.2 / 3.7     | 1.8 / 3.8 → 1.9 / 5.0     | 1.2 / 2.2 → 1.3 / 1.6     | 7.4 / 12.7 → 1.9 / 2.2          | 11.8 / 28.9 → 10.5 / 40.6    |
+| 16,302   | 20       | 5.5 / 28.2 → 5.6 / 20.4   | 4.2 / 8.0 → 3.5 / 10.0    | 3.0 / 5.2 → 3.1 / 5.1     | 25.1 / 26.6 → 6.2 / 18.6        | 14.1 / 23.9 → 11.7 / 20.1    |
+| 16,302   | 50       | 10.7 / 23.6 → 10.8 / 20.3 | 5.4 / 12.3 → 4.4 / 11.5   | 6.1 / 11.9 → 5.8 / 10.8   | 59.3 / 106.1 → 14.2 / 27.0      | 21.9 / 39.1 → 15.5 / 20.0    |
+| 328,302  | 1        | 0.3 / 0.7 → 0.4 / 0.8     | 0.4 / 0.6 → 0.3 / 0.8     | 0.4 / 8.3 → 0.6 / 0.7     | 13.8 / 14.8 → 0.3 / 0.6         | 2.8 / 3.5 → 0.2 / 0.3        |
+| 328,302  | 5        | 1.3 / 4.2 → 1.4 / 4.5     | 5.6 / 6.3 → 4.1 / 5.0     | 7.0 / 9.2 → 7.3 / 8.5     | 98.0 / 129.5 → 1.9 / 2.7        | 48.7 / 78.6 → 19.9 / 25.1    |
+| 328,302  | 20       | 3.9 / 4.1 → 4.1 / 5.4     | 12.4 / 13.2 → 7.7 / 17.3  | 11.3 / 12.1 → 11.3 / 41.9 | 321.8 / 393.7 → 4.6 / 61.1      | 101.7 / 129.7 → 25.2 / 32.5  |
+| 328,302  | 50       | 11.1 / 13.4 → 11.6 / 12.8 | 31.5 / 36.8 → 17.8 / 20.2 | 25.3 / 40.0 → 25.2 / 55.5 | 1,064.7 / 1,339.7 → 14.5 / 24.7 | 249.8 / 495.9 → 34.3 / 104.7 |
+
+Without prefix lists, on the 16,302-record fixture at 50 locators: `2026` 54.2 /
+88.4 → 13.4 / 37.5, `quorvex` 20.6 / 44.6 → 14.3 / 27.1, `Gesum` 4.7 / 9.8 → 3.9
+/ 7.8; one- and two-letter words start more than 32 words each and are asked as
+before (`G` 44.6 → 44.3 p50, `s` 79.6 → 80.2). Prefix lists are still what makes
+them cheap. Every answer was checked against `matches` before it was timed, and
+the rows read were the same within the vocabulary lookups (up to 32 rows per
+word). A short prefix whose words are few and rare is merged as before: asked by
+name it was slower (`stos Ga` at 50 locators, 5.4 → 15.5 ms p50, before that
+rule).
+
+Most of what `quorvex` costs at 5 locators and more is the whole-org glob, which
+walks the tenant's 3,000 events and 3,000 notes in URI order to find its 6 rows
+(16,400 rows read, before and after).
+
+The machine was loaded throughout (8 cores, load average 10 to 18: the arena's
+run, other agents' tests and containers), so p95 is noisy; the before and after
+of each cell ran under the same load.
+
+Neo4j at the typical size (328,302 records), db hits and p50 / p95 ms, before →
+after. Before ran with the graph and constraints of `c7323b5`; after on a graph
+with spaces, filled the same way:
+
+| keystroke | locators | db hits before → after | round trips | p50 / p95 ms before → after       |
+| --------- | -------- | ---------------------- | ----------- | --------------------------------- |
+| `G`       | 50       | 5,421 → 5,421          | 1 → 1       | 28.5 / 193.7 → 13.3 / 16.7        |
+| `Gesum`   | 5        | 17,998 → 10,899        | 2 → 2       | 17.3 / 24.6 → 11.8 / 14.7         |
+| `Gesum`   | 50       | 180,071 → 45,622       | 2 → 2       | 158.0 / 335.1 → 32.5 / 36.3       |
+| `stos Ga` | 50       | 203,841 → 48,571       | 2 → 2       | 181.0 / 1,127.9 → 35.7 / 54.0     |
+| `2026`    | 1        | 22 → 22                | 1 → 1       | 1.8 / 2.7 → 3.0 / 10.2            |
+| `2026`    | 5        | 821,623 → 5,951        | 2 → 2       | 703.2 / 1,061.8 → 5.0 / 8.1       |
+| `2026`    | 50       | 822,478 → 6,806        | 2 → 2       | 1,300.5 / 7,553.9 → 18.3 / 50.6   |
+| `quorvex` | 1        | 80,879 → 6,013         | 2 → 2       | 55.4 / 86.9 → 6.9 / 37.4          |
+| `quorvex` | 5        | 323,534 → 44,638       | 2 → 6       | 282.5 / 2,535.7 → 25.7 / 75.4     |
+| `quorvex` | 20       | 970,699 → 116,891      | 2 → 6       | 1,800.2 / 13,105.9 → 83.8 / 206.0 |
+| `quorvex` | 50       | 2,184,204 → 197,316    | 2 → 6       | 1,000.2 / 1,019.2 → 98.2 / 152.2  |
+
+- `2026` is a dense word under a small folder: the shared folder has 46 docs
+  left after its first walk, so it walks them (`rest`) instead of reading the
+  word's 200,000 edges.
+- `quorvex` at 50: after one walk, 26 locators go from the word in one shared
+  read (each folder's 1,744 to 2,744 docs left are more than its share, 40,047
+  edges over 26); that round, with the count of each folder's docs left, is
+  153,510 of the 197,316 db hits. The whole-org glob takes the 6 round trips: it
+  is not one folder, so it does not share, and it walks twice as far each round
+  until it has its page.
+- One- and two-word names (`Gesum`, `stos Ga`) at 50 locators read their word
+  once for the batch where they read it per locator.
+- Before at 50 locators for `quorvex` is the figure measured above (the same
+  script and fixture). Measured again here it ran the Neo4j container out of
+  memory (killed, exit 137) on a virtual machine that other runs shared; the
+  container was then started again with a 2 GB heap and a 1 GB page cache, and
+  every after figure ran on that. Wall times are noisy under that load; db hits
+  are not.
+
+### Filling a new declaration
+
+The arena's fifth app took 1.3 s to be findable on FTS5, 9.6 s on Elasticsearch
+and 11.3 s on Neo4j at its default scale, and 6.8, 63.6 and 67.3 s at 5×: each
+fill listed every record under the follower's prefix, Elasticsearch took a
+delete for every record the declaration did not cover (and kept a tombstone for
+each), and Neo4j, one graph for every declaration, swept all of it again.
+
+Now a fill reads the declaration's reach (`coversReach`): each template from its
+literal prefix, through a glob of its holes, which the SQLite store answers with
+a `LIKE` on the URI column. A URI the index does not cover sends nothing to the
+engine, unless the index held it. Neo4j keeps a space per declaration, so a new
+one fills its own and leaves the others alone.
+
+`tests/search-fill-measure.ts`: five apps under
+`mutable://app/orgs/{org}/{space}/{app}/{id}`, a fifth of the records each, so
+all five share the literal prefix `mutable://app/orgs/`. Four are declared and
+filled, then the fifth is, 500 records a run. Before is `feat/search` at
+`c7323b5`, after is this code:
+
+| records | engine        | fill ms before → after | records listed   | sent to the engine                                                    |
+| ------- | ------------- | ---------------------- | ---------------- | --------------------------------------------------------------------- |
+| 50,000  | FTS5          | 1,575 → 820            | 50,000 → 10,000  | 20,000 rows written, both                                             |
+| 50,000  | Elasticsearch | 7,608 → 2,617          | 50,000 → 10,000  | 10,000 index + 40,000 delete → 10,000 index; deleted docs 40,000 → 0  |
+| 50,000  | Neo4j         | 10,861 → 5,016         | 50,000 → 10,000  | 50,000 rows (the whole graph again) → 10,000 (its own space)          |
+| 250,000 | FTS5          | 16,236 → 11,624        | 250,000 → 50,000 | 100,000 rows written, both                                            |
+| 250,000 | Elasticsearch | 73,511 → 8,663         | 250,000 → 50,000 | 50,000 index + 200,000 delete → 50,000 index; deleted docs 74,600 → 0 |
+
+FTS5's fill is mostly its own writes, which do not change. Its scope was already
+read from the literal head of each entry, so with the apps laid out app first
+(`mutable://app/{app}/{org}/{space}/{id}`) it listed 10,000 records before and
+after (1,188 and 1,358 ms); the glob is what narrows a shared prefix. The FTS5
+runs at 250,000 ran side by side, the rest one after the other, under the load
+described above. Elasticsearch was the shared cluster.
 
 ## Doors
 
@@ -528,7 +664,7 @@ Who may read what stays the door's job. What each wrapper refuses on its own:
 - `postingSearch` passes a search its layout does not cover to the node behind,
   where a store refuses it as an unknown param.
 - `neo4jSearch` refuses every locator that is not a search, and refuses nothing
-  about where a search reaches: one graph holds every owner's words, so the
+  about where a search reaches: one space holds every owner's words, so the
   door's check of each locator's literal prefix is the only wall.
 
 A paged search's cursor is the URI of the last row it returned, inside the same
