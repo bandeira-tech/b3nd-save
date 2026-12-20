@@ -263,14 +263,14 @@
         <section class="card">
           <h2>End to end, p50 per settled keystroke</h2>
           <div
-            class="cap">ms, 5 s windows, settled keystrokes that every target answered</div>
+            class="cap">ms, log scale, 5 s windows, settled keystrokes that every target answered</div>
           <div class="legend" data-for="line"></div>
           <div id="c-p50"></div>
         </section>
         <section class="card">
           <h2>End to end, p95 per settled keystroke</h2>
           <div
-            class="cap">ms, 5 s windows; the 150 ms line is the proposed end-to-end budget</div>
+            class="cap">ms, log scale, 5 s windows; the 150 ms line is the proposed end-to-end budget</div>
           <div class="legend" data-for="line"></div>
           <div id="c-p95"></div>
         </section>
@@ -288,7 +288,7 @@
         <section class="card">
           <h2>Freshness: write acknowledged → findable</h2>
           <div
-            class="cap">ms per probe; a probe writes a note with a new word, then searches until it is found</div>
+            class="cap">ms, log scale, per probe; a probe writes a note with a new word, then searches until it is found</div>
           <div class="legend" data-for="line"></div>
           <div id="c-fresh"></div>
         </section>
@@ -426,11 +426,20 @@
         return;
       }
       const x0 = Math.min(...xsAll), x1 = Math.max(...xsAll, x0 + 1);
-      const ymax = niceMax(
-        Math.max(budget ?? 0, ...archs.flatMap((a) => get(a).map((p) => p.y ?? 0))),
+      // Log scale: the architectures differ by orders of magnitude.
+      const top = Math.max(
+        budget ?? 0,
+        ...archs.flatMap((a) => get(a).map((p) => p.y ?? 0)),
+      );
+      const ymin = 1;
+      const ymax = Math.pow(
+        10,
+        Math.max(1, Math.ceil(Math.log10(Math.max(top, 2)))),
       );
       const sx = (x) => L + ((x - x0) / (x1 - x0)) * (W - L - R);
-      const sy = (y) => T + (1 - y / ymax) * (H - T - B);
+      const ly = (y) => Math.log10(Math.max(ymin, y));
+      const sy = (y) =>
+        T + (1 - (ly(y) - ly(ymin)) / (ly(ymax) - ly(ymin))) * (H - T - B);
       for (const w of windows ?? []) {
         const a = Math.max(x0, w.from),
           b = Math.min(x1, isFinite(w.to) ? w.to : x1);
@@ -443,16 +452,18 @@
             fill: "var(--grid)",
             opacity: 0.6,
           }, svg);
+          text(svg, sx(a) + 3, T + 11, w.name.replace(/^fail: /, ""), {
+            "font-size": 10,
+          });
         }
       }
-      for (let i = 0; i <= 4; i++) {
-        const y = (ymax * i) / 4;
+      for (let y = ymin; y <= ymax; y *= 10) {
         el("line", {
           x1: L,
           x2: W - R,
           y1: sy(y),
           y2: sy(y),
-          stroke: i === 0 ? "var(--axis)" : "var(--grid)",
+          stroke: y === ymin ? "var(--axis)" : "var(--grid)",
           "stroke-width": 1,
         }, svg);
         text(svg, L - 6, sy(y) + 4, fmtMs(y), { "text-anchor": "end" });
@@ -513,6 +524,12 @@
       ends.sort((p, q) => p.y - q.y);
       for (let i = 1; i < ends.length; i++) {
         ends[i].y = Math.max(ends[i].y, ends[i - 1].y + 12);
+      }
+      for (let i = ends.length - 1; i >= 0; i--) {
+        ends[i].y = Math.min(
+          ends[i].y,
+          i === ends.length - 1 ? H - B - 2 : ends[i + 1].y - 12,
+        );
       }
       for (const e of ends) text(svg, W - R + 6, e.y + 4, e.a, { class: "label" });
       const cross = el("line", {

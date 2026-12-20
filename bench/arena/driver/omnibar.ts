@@ -298,3 +298,35 @@ export function b0Backend(url: () => string, timeoutMs: number): Backend {
     },
   };
 }
+
+/** B0, run in `b0-worker.ts` so its parsing stays off the driver's loop. */
+export function b0InWorker(url: () => string, timeoutMs: number): Backend {
+  const worker = new Worker(new URL("./b0-worker.ts", import.meta.url).href, {
+    type: "module",
+  });
+  const waiting = new Map<number, (a: Answer) => void>();
+  let next = 0;
+  worker.onmessage = (ev: MessageEvent<{ id: number; answer: Answer }>) => {
+    waiting.get(ev.data.id)?.(ev.data.answer);
+    waiting.delete(ev.data.id);
+  };
+  return {
+    arch: "B0",
+    search(person, q, apps, places, mode) {
+      const id = next++;
+      return new Promise<Answer>((resolve) => {
+        waiting.set(id, resolve);
+        worker.postMessage({
+          id,
+          url: url(),
+          timeoutMs,
+          person,
+          q,
+          apps: apps.map((e) => e.model.name),
+          places,
+          mode,
+        });
+      });
+    },
+  };
+}

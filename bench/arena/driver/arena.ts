@@ -29,7 +29,7 @@ import {
   type Answer,
   type Arch,
   ARCHS,
-  b0Backend,
+  b0InWorker,
   type Backend,
   bBackend,
 } from "./omnibar.ts";
@@ -45,7 +45,7 @@ const flag = (name: string, fallback: string) =>
     fallback;
 const K = {
   scale: Number(flag("scale", "1")),
-  duration: Number(flag("duration", "180")),
+  duration: Number(flag("duration", "240")),
   typists: Number(flag("typists", "8")),
   seed: Number(flag("seed", "7")),
   keyMs: Number(flag("key-ms", "120")),
@@ -234,7 +234,7 @@ for (const arch of archs) {
     backends.set(
       arch,
       arch === "B0"
-        ? b0Backend(urlOfB(arch), K.timeoutMs)
+        ? b0InWorker(urlOfB(arch), K.timeoutMs)
         : bBackend(arch, urlOfB(arch), K.timeoutMs),
     );
     lanes.set(arch, new Lane(bTarget(arch, urlOfB(arch)), 1000));
@@ -950,10 +950,12 @@ async function failWindow(
 }
 
 async function failures() {
+  // Each step starts at its share of the run, and never before the one
+  // before it has recovered.
   const at = (f: number) =>
-    sleep(Math.max(0, liveFrom + f * K.duration * 1000 - now()));
+    sleep(Math.max(5000, liveFrom + f * K.duration * 1000 - now()));
   // A: one custom backend dies; the others keep answering.
-  await at(0.22);
+  await at(0.18);
   if (!running) return;
   const events = procs.find((p) => p.name === "A2 events")!;
   await failWindow(
@@ -971,7 +973,7 @@ async function failures() {
     },
   );
   // B: the search node itself dies.
-  await at(0.40);
+  await at(0.34);
   if (!running) return;
   const fts = procs.find((p) => p.name === "B-FTS5");
   if (fts) {
@@ -991,7 +993,7 @@ async function failures() {
     );
   }
   // B: the engine behind the node stops answering; the node stays up.
-  await at(0.55);
+  await at(0.50);
   if (!running) return;
   if (K.engines.includes("neo4j")) {
     let peak = 0;
@@ -1026,7 +1028,7 @@ async function failures() {
 
 const fifth: Record<string, unknown> = {};
 async function addLateApps() {
-  await sleep(Math.max(0, liveFrom + 0.70 * K.duration * 1000 - now()));
+  await sleep(Math.max(5000, liveFrom + 0.68 * K.duration * 1000 - now()));
   if (!running || LATE_APPS.length === 0) return;
   for (const e of LATE_APPS) {
     const app = e.model.name;
@@ -1234,10 +1236,10 @@ const loops = [
   foldLoop(),
   ...archs.map((a, i) => probeLoop(a, (i * K.probeMs) / archs.length)),
 ];
-const side = [
-  K.failures ? failures() : Promise.resolve(),
-  K.fifth ? addLateApps() : Promise.resolve(),
-];
+const side = [(async () => {
+  if (K.failures) await failures();
+  if (K.fifth) await addLateApps();
+})()];
 await sleep(K.duration * 1000);
 running = false;
 phase = "settling";

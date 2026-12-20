@@ -1,7 +1,7 @@
 {
   "tasks": {
     "arena": "deno run -A driver/arena.ts",
-    "check": "deno check driver/arena.ts b/node.ts apps/*/a-service.ts"
+    "check": "deno check driver/arena.ts driver/b0-worker.ts b/node.ts apps/*/a-service.ts"
   },
   "imports": {
     "@bandeira-tech/b3nd-core": "jsr:@bandeira-tech/b3nd-core@^0.25.0",

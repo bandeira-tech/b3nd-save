@@ -14,7 +14,7 @@ export interface Proc {
   pid: number | null;
   up: boolean;
   /** ms of CPU at the last sample, and when. */
-  cpu?: { at: number; ms: number };
+  cpu?: { at: number; ms: number; pid: number };
   cpuPct: number | null;
   rssMb: number | null;
   ready: () => Promise<boolean>;
@@ -108,10 +108,10 @@ export async function sample(procs: Proc[]): Promise<void> {
     const row = rows.get(p.pid!);
     if (!row) continue;
     const [ms, rss] = row;
-    if (p.cpu) {
+    if (p.cpu && p.cpu.pid === p.pid) {
       p.cpuPct = (100 * (ms - p.cpu.ms)) / Math.max(1, now - p.cpu.at);
     }
-    p.cpu = { at: now, ms };
+    p.cpu = { at: now, ms, pid: p.pid! };
     p.rssMb = rss / 1024;
   }
 }
