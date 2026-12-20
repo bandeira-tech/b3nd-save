@@ -32,8 +32,13 @@ export const MAX_WORD = 64;
 /** A search may hold at most this many distinct words. */
 export const MAX_TERMS = 8;
 
-/** A search that cannot be answered as asked. */
+/**
+ * A search that cannot be answered as asked. The caller's mistake, so it
+ * carries the code b3nd uses for a locator a node rejects, which a
+ * transport answers with a 4xx (as `LocatorError` and `TemplateError` do).
+ */
 export class SearchError extends Error {
+  readonly code = "INVALID_URI";
   constructor(message: string) {
     super(message);
     this.name = "SearchError";
