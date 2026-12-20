@@ -417,7 +417,7 @@
 
     /** One y axis, x in seconds; a crosshair snaps to the nearest x. */
     function lineChart(host, archs, get, { budget, windows } = {}) {
-      const W = host.clientWidth || 440, H = 220, L = 44, R = 64, T = 8, B = 24;
+      const W = host.clientWidth || 440, H = 220, L = 56, R = 64, T = 8, B = 24;
       const svg = el("svg", { width: W, height: H, role: "img" });
       const xsAll = archs.flatMap((a) => get(a).map((p) => p.x));
       if (xsAll.length === 0) {
@@ -452,9 +452,10 @@
             fill: "var(--grid)",
             opacity: 0.6,
           }, svg);
-          text(svg, sx(a) + 3, T + 11, w.name.replace(/^fail: /, ""), {
-            "font-size": 10,
-          });
+          const label = w.short ?? w.name;
+          if (sx(b) - sx(a) > label.length * 5.5) {
+            text(svg, sx(a) + 3, T + 11, label, { "font-size": 10 });
+          }
         }
       }
       for (let y = ymin; y <= ymax; y *= 10) {

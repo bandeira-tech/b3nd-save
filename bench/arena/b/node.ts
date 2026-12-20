@@ -36,10 +36,15 @@ import {
   backfillElasticsearchSearch,
   backfillFts,
   backfillNeo4j,
+  type DeclarationLedger,
+  type DeclaredSearch,
   declaredSearch,
+  type ElasticsearchRefresh,
   elasticsearchSearch,
   type ElasticsearchSearchOptions,
+  type FollowBackfillResult,
   type Follower,
+  type FollowRun,
   followStore,
   ftsSearch,
   type FtsSearchOptions,
@@ -138,25 +143,10 @@ const seedMs = performance.now() - t0;
 
 // ── the engine ─────────────────────────────────────────────────────
 
-interface Mounted {
-  declared: Interpreted;
-  follower: Follower | null;
-}
-const mounted = new Map<string, Mounted>();
-const filling = (key: string) => {
-  const m = mounted.get(key);
-  if (!m) return true;
-  if (ENGINE === "none") return false;
-  if (ENGINE === "neo4j") {
-    // The one graph is swept again whenever a declaration is added; the
-    // ones it already held stay answerable, the new one fills.
-    if (!(neo4jFollower?.lag().sweeping ?? true)) neo4jFilling.clear();
-    return neo4jFollower === null || neo4jFilling.has(key);
-  }
-  return m.follower?.lag().sweeping ?? true;
-};
+/** Each declaration as interpreted here, by key: the engines read it. */
+const declared = new Map<string, Interpreted>();
 
-/** Searches go to `search`, after the declaration's own checks. */
+/** Searches go to `search`; every other locator to the node below. */
 function front(
   below: ProtocolInterfaceNode,
   d: Interpreted,
@@ -168,9 +158,6 @@ function front(
     async read<T = unknown>(locators: string[]): Promise<Output<T>[]> {
       const asks = locators.filter(isSearch);
       for (const l of asks) {
-        if (filling(d.key)) {
-          throw new SearchError(`${d.key} is filling; asked ${l}`);
-        }
         // One graph answers every declaration: hold each to what it covers.
         if (checkScope && !d.covers(`${literalScope(l)}x`)) {
           throw new SearchError(`${d.key} does not cover ${l}`);
@@ -191,7 +178,7 @@ function front(
 const noMark = async () => {};
 const follow = (
   target: Pick<ProtocolInterfaceNode, "receive">,
-  backfill: Parameters<typeof followStore>[0]["backfill"],
+  backfill: (run: FollowRun) => Promise<FollowBackfillResult>,
 ) =>
   followStore({
     store: records,
@@ -209,13 +196,57 @@ const scopeOf = (d: IndexDeclaration) =>
   d.covers.map((c) => c.slice(0, c.lastIndexOf("/") + 1));
 const indexName = (key: string) => key.replace(/[^a-z0-9]+/g, "_");
 
+/** Where the content hash of each version served is kept: in the store. */
+const LEDGER = "mutable://arena/ledger/";
+const ledger: DeclarationLedger = {
+  async recorded(key) {
+    const [[, payload]] = await records.read([`${LEDGER}${key}`]);
+    return payload instanceof Uint8Array
+      ? new TextDecoder().decode(payload)
+      : null;
+  },
+  async record(key, hash) {
+    const [r] = await records.receive([[
+      `${LEDGER}${key}`,
+      new TextEncoder().encode(hash),
+    ]]);
+    if (!r.accepted) throw new Error(`ledger: ${r.error}`);
+  },
+};
+
+let node: DeclaredSearch | null = null;
+
+/**
+ * A follower's backfill: while the declaration fills, each run is a
+ * `fill` step of the declared node, which serves the index when a run
+ * answers `mark: null`; once served, a run is the backfill alone.
+ */
+const filled = (
+  key: string,
+  backfill: (from: string | undefined, budget: number) => Promise<
+    FollowBackfillResult
+  >,
+) =>
+async (run: FollowRun): Promise<FollowBackfillResult> => {
+  const state = node!.indexes().find((i) => i.key === key)?.state;
+  if (state !== "filling") return backfill(run.from, run.budget);
+  let result!: FollowBackfillResult;
+  await node!.fill(
+    key,
+    async (from) => (result = await backfill(from, run.budget)),
+  );
+  return result;
+};
+
 let layer: (
   below: ProtocolInterfaceNode,
   d: Interpreted,
-) => ProtocolInterfaceNode;
-let mountEngine: (d: Interpreted) => Promise<Follower | null>;
-let neo4jFollower: Follower | null = null;
-const neo4jFilling = new Set<string>();
+) => ProtocolInterfaceNode = (below) => below;
+/** Make the declaration's index; run before `declare` builds its layer. */
+let prepare: (d: Interpreted) => Promise<void> = async () => {};
+/** Keep the index in step once declared: start its follower. */
+let keep: (d: Interpreted) => Promise<void> = async () => {};
+const followers = new Map<string, Follower>();
 let engineStatus: () => Promise<unknown> = async () => null;
 
 if (ENGINE === "fts5") {
@@ -226,16 +257,34 @@ if (ENGINE === "fts5") {
     table: `ix_${indexName(d.key)}`,
   });
   layer = (below, d) => front(below, d, ftsSearch(below, opts(d)), false);
-  mountEngine = async (d) => {
+  prepare = async (d) => {
     provisionFtsSearch(executor, opts(d).table, { prefixes: [1, 2, 3] });
-    return follow(
-      ftsSearch(alreadyKept(records, ORGS_ROOT), opts(d)),
-      ({ from, budget }) => backfillFts(records, opts(d), { from, budget }),
+  };
+  keep = async (d) => {
+    followers.set(
+      d.key,
+      follow(
+        ftsSearch(alreadyKept(records, ORGS_ROOT), opts(d)),
+        filled(
+          d.key,
+          (from, budget) => backfillFts(records, opts(d), { from, budget }),
+        ),
+      ),
     );
   };
 } else if (ENGINE === "es") {
   const es = fetchExecutor(flag("es-url")!);
   const prefix = flag("es-prefix")!;
+  const given = flag("es-refresh")!;
+  const refresh: ElasticsearchRefresh = given === "wait_for"
+    ? "wait_for"
+    : given === "true"
+    ? true
+    : given === "false"
+    ? false
+    : (() => {
+      throw new Error("--es-refresh= is false, true or wait_for");
+    })();
   const nodes = new Map<string, ProtocolInterfaceNode>();
   const opts = (d: Interpreted): ElasticsearchSearchOptions => ({
     executor: es,
@@ -243,17 +292,29 @@ if (ENGINE === "fts5") {
     textOf: d.textOf,
     store: records,
     page: 256,
-    refresh: false,
+    refresh,
   });
   layer = (below, d) => front(below, d, nodes.get(d.key)!, false);
-  mountEngine = async (d) => {
+  prepare = async (d) => {
     if (fresh) await es.deleteIndex(opts(d).index);
     await provisionElasticsearchSearch(es, opts(d).index);
-    const node = elasticsearchSearch(opts(d));
-    nodes.set(d.key, node);
-    return follow(
-      node,
-      (run) => backfillElasticsearchSearch(records, opts(d), run),
+    nodes.set(d.key, elasticsearchSearch(opts(d)));
+  };
+  keep = async (d) => {
+    followers.set(
+      d.key,
+      follow(
+        nodes.get(d.key)!,
+        filled(
+          d.key,
+          (from, budget) =>
+            backfillElasticsearchSearch(records, opts(d), {
+              prefix: ORGS_ROOT,
+              from,
+              budget,
+            }),
+        ),
+      ),
     );
   };
   engineStatus = async () => {
@@ -267,11 +328,12 @@ if (ENGINE === "fts5") {
   const http = neo4jHttp(flag("neo4j-url")!);
   await provisionNeo4jSearch(http);
   if (fresh) await http.wipe();
-  // One graph for every declaration: a record's text is that of the
-  // declaration that covers it. Declarations here cover disjoint URIs.
+  // One graph for every declaration (Neo4j Community has one database and
+  // the graph has no namespace): a record's text is that of the
+  // declaration that covers it. These declarations cover disjoint URIs.
   const textOf: TextOf = (uri, payload) => {
-    for (const m of mounted.values()) {
-      if (m.declared.covers(uri)) return m.declared.textOf(uri, payload);
+    for (const d of declared.values()) {
+      if (d.covers(uri)) return d.textOf(uri, payload);
     }
     return null;
   };
@@ -282,60 +344,63 @@ if (ENGINE === "fts5") {
     page: 256,
   });
   layer = (below, d) => front(below, d, graph, true);
-  mountEngine = async (d) => {
-    neo4jFilling.add(d.key);
-    // A new declaration changes what the one graph holds: sweep it all.
-    await neo4jFollower?.stop();
-    neo4jFollower = follow(
-      graph,
-      (run) => backfillNeo4j(records, graph, run),
+  keep = async () => {
+    // A new declaration changes what the one graph holds: sweep it all
+    // again, and let each filling index take the runs as its fill.
+    await followers.get("graph")?.stop();
+    followers.set(
+      "graph",
+      follow(graph, async (run) => {
+        const result = await backfillNeo4j(records, graph, run);
+        for (const i of node!.indexes()) {
+          if (i.state === "filling") {
+            await node!.fill(i.key, async () => result);
+          }
+        }
+        return result;
+      }),
     );
-    return null;
   };
-} else {
-  layer = (below) => below;
-  mountEngine = async () => null;
 }
 
 // ── declarations, read from the store ─────────────────────────────
 
 let reads: ProtocolInterfaceNode = records;
+if (ENGINE !== "none") {
+  node = await declaredSearch(records, {
+    declarations: [],
+    decoders: DECODERS,
+    unnamed: "refuse",
+    ledger,
+    layer,
+  });
+  reads = node;
+}
+const declaredAt = new Map<string, number>();
 
+/** Declare what the store holds and this node does not serve yet. */
 async function loadDeclarations(): Promise<string[]> {
   const [[, page]] = await records.read([`${APPS_ROOT}**?fn=find`]);
-  const found: IndexDeclaration[] = [];
-  // An unpaged listing ends in no cursor slot: keep the rows with bytes.
-  for (const row of page as unknown as Output[]) {
-    const [uri, bytes] = row;
-    if (!(bytes instanceof Uint8Array) || !/\/indexes\//.test(uri)) continue;
-    found.push(
-      parseDeclaration(
-        JSON.parse(new TextDecoder().decode(bytes as Uint8Array)),
-      ),
-    );
-  }
   const added: string[] = [];
-  for (const declaration of found) {
-    const declared = interpret(declaration, { decoders: DECODERS });
-    if (mounted.has(declared.key)) continue;
-    const entry: Mounted = { declared, follower: null };
-    mounted.set(declared.key, entry);
-    entry.follower = await mountEngine(declared);
-    added.push(declared.key);
-  }
-  if (ENGINE !== "none" && mounted.size > 0) {
-    reads = declaredSearch(records, {
-      declarations: [...mounted.values()].map((m) => m.declared.declaration),
-      decoders: DECODERS,
-      unnamed: "refuse",
-      layer,
-    });
+  // An unpaged listing ends in no cursor slot: keep the rows with bytes.
+  for (const [uri, bytes] of page as unknown as Output[]) {
+    if (!(bytes instanceof Uint8Array) || !/\/indexes\//.test(uri)) continue;
+    const declaration = parseDeclaration(
+      JSON.parse(new TextDecoder().decode(bytes)),
+    );
+    const d = interpret(declaration, { decoders: DECODERS });
+    if (declared.has(d.key)) continue;
+    declared.set(d.key, d);
+    declaredAt.set(d.key, Date.now());
+    added.push(d.key);
+    if (node === null) continue;
+    await prepare(d);
+    await node.declare(declaration);
+    await keep(d);
   }
   return added;
 }
-
-const mountedAt = new Map<string, number>();
-for (const key of await loadDeclarations()) mountedAt.set(key, Date.now());
+await loadDeclarations();
 
 // ── the pin, the door, HTTP ────────────────────────────────────────
 
@@ -356,9 +421,9 @@ const pin: ProtocolInterfaceNode = {
     );
     const results = await records.receive(outputs);
     if (outputs.some(([uri]) => uri.startsWith(APPS_ROOT))) {
+      // An app installed while running: declare, then fill, no restart.
       for (const key of await loadDeclarations()) {
-        mountedAt.set(key, Date.now());
-        console.log(`mounted ${key}`);
+        console.log(`declared ${key}`);
       }
     }
     return results;
@@ -382,13 +447,11 @@ const handlerFor = (token: string) => {
 
 function lag() {
   const out: Record<string, unknown> = {};
-  for (const [key, m] of mounted) {
-    const f = ENGINE === "neo4j" ? neo4jFollower : m.follower;
-    out[key] = f ? f.lag() : null;
-  }
+  for (const [key, f] of followers) out[key] = f.lag();
   return out;
 }
-const ready = () => [...mounted.keys()].every((k) => !filling(k));
+const ready = () =>
+  node === null || node.indexes().every((i) => i.state === "serving");
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), {
@@ -406,7 +469,8 @@ Deno.serve(
         ready: ready(),
         seeded,
         seedMs,
-        mounted: Object.fromEntries(mountedAt),
+        declared: Object.fromEntries(declaredAt),
+        indexes: node?.indexes() ?? [],
         lag: lag(),
         engineStatus: url.searchParams.has("engine")
           ? await engineStatus()
@@ -436,5 +500,5 @@ Deno.serve(
 console.log(
   `b3nd node (${ENGINE}) on ${PORT}: ${seeded} outputs seeded in ${
     seedMs.toFixed(0)
-  } ms; serving ${[...mounted.keys()].join(", ")}`,
+  } ms; declared ${[...declared.keys()].join(", ")}`,
 );

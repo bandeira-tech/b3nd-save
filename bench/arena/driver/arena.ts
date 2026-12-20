@@ -62,6 +62,8 @@ const K = {
   hold: flag("hold", "off") === "on",
   esUrl: flag("es-url", "http://127.0.0.1:9200"),
   neo4jUrl: flag("neo4j-url", "http://127.0.0.1:7478"),
+  /** Elasticsearch `refresh` behind the follower: false, true or wait_for. */
+  esRefresh: flag("es-refresh", "true"),
   neo4jContainer: flag("neo4j-container", "b3nd-search-neo4j-arena"),
   esContainer: flag("es-container", "b3nd-search-es"),
   out: flag("out", new URL("../results", import.meta.url).pathname),
@@ -97,6 +99,8 @@ let phase = "setup";
 /** Windows where a failure or the fifth app was in play. */
 const windows: {
   name: string;
+  /** What the dashboard prints over the window. */
+  short: string;
   arch: Arch | "all";
   from: number;
   to: number;
@@ -186,6 +190,7 @@ async function bProc(engine: string): Promise<Proc> {
       "--retry=500",
       `--es-url=${K.esUrl}`,
       `--es-prefix=${ES_PREFIX}`,
+      `--es-refresh=${K.esRefresh}`,
       `--neo4j-url=${K.neo4jUrl}`,
     ],
     log: `${DIR}/${arch}.log`,
@@ -935,7 +940,18 @@ async function failWindow(
   down: () => Promise<void>,
   up: () => Promise<Record<string, unknown>>,
 ) {
-  const w = { name, arch, from: now(), to: Infinity };
+  const short: Record<string, string> = {
+    "A2": "A2 events down",
+    "B-FTS5": "B-FTS5 down",
+    "B-Neo4j": "Neo4j paused",
+  };
+  const w = {
+    name,
+    short: short[arch] ?? arch,
+    arch,
+    from: now(),
+    to: Infinity,
+  };
   windows.push(w);
   failureNotes[name] = { arch, shown: {}, examples: [], e2e: [], extra: {} };
   say(`failure: ${name}`);
@@ -1034,6 +1050,7 @@ async function addLateApps() {
     const app = e.model.name;
     const w = {
       name: `fifth app: ${app}`,
+      short: `+${app}`,
       arch: "all" as const,
       from: now(),
       to: Infinity,
@@ -1197,7 +1214,12 @@ async function correctness() {
           if (missing.length === 0 && extra.length === 0) d.equal++;
           d.missing += missing.length;
           d.extra += extra.length;
-          if ((missing.length || extra.length) && d.examples.length < 6) {
+          if (
+            (missing.length || extra.length) &&
+            (d.examples.length < 4 ||
+              (missing.length > 0 && d.examples.length < 8 &&
+                !d.examples.some((x) => !x.includes(" 0 missing"))))
+          ) {
             const [app, place] = k.split("|");
             const show = (id: string) => {
               const l = truth.of(app, place).get(id);
@@ -1222,11 +1244,11 @@ async function correctness() {
 
 // ── the run ────────────────────────────────────────────────────────
 
-const pushing = pushLoop();
+pushLoop();
 running = true;
 phase = "live";
 liveFrom = now();
-const resources = resourceLoop();
+resourceLoop();
 say(
   `live for ${K.duration} s: ${typists.length} typists, writes every ${K.writeMs} ms per app, debounce ${K.debounceMs} ms`,
 );
@@ -1390,8 +1412,12 @@ if (!K.hold) {
   } catch (e) {
     say(`could not delete Elasticsearch indexes: ${e}`);
   }
-  await server.shutdown();
-  await Promise.allSettled([pushing, resources]);
+  // An open dashboard holds its event stream: exit without waiting on it.
+  for (const c of listeners) {
+    try {
+      c.close();
+    } catch { /* closed */ }
+  }
   Deno.exit(0);
 } else {
   say("holding: processes and dashboard stay up until interrupted");
