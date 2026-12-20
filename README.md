@@ -143,6 +143,7 @@ import {
 import { BYTES_ENTITY, TYPE_TAGS } from "@bandeira-tech/b3nd-save/entity";
 import type { EntityStore } from "@bandeira-tech/b3nd-save/entity-store";
 import { ftsSearch, searchable } from "@bandeira-tech/b3nd-save/search";
+import { journalled, tailJournal } from "@bandeira-tech/b3nd-save/journal";
 
 // Root barrel — convenient, namespaced
 import { clients, postgres } from "@bandeira-tech/b3nd-save";
@@ -186,6 +187,24 @@ strings for `bigint`).
 `ReadableStream<Uint8Array>` directly (no buffering). Buffered backends collect
 streamed write input to bytes before storing and always return `Uint8Array` on
 read.
+
+### Change journal
+
+`journalled(store, { journals, entry, retain })`
+(`@bandeira-tech/b3nd-save/journal`) writes, for every change under a scope, one
+more ordinary output under a prefix the operator names, `<prefix><seq>`, in the
+same unit as the change. Reading what changed since a cursor is an ordinary
+paged listing of that prefix (`tailJournal`); there is no new verb. Deletes are
+journalled too; each journal keeps its newest `retain` entries. A search
+follower tails it to see writes from every client and process, and to resume
+after a restart without sweeping (`followStore({ source: "journal", … })`).
+
+A store carries a journal only if it can promise one unit for a change and its
+entry, gap-free numbers, and commit order equal to number order: SQLite (across
+processes) and memory (within its process) do; Postgres, MongoDB on a replica
+set and IndexedDB could; fs, S3, IPFS, localStorage and Elasticsearch cannot,
+and `journalled` refuses them. Design, guarantees, doors and measured restart
+cost: [`src/JOURNAL.md`](src/JOURNAL.md).
 
 ### Read push-down matrix
 
