@@ -15,6 +15,9 @@
  *   - `indexing` + `postingSearch`: an index kept as plain outputs under a
  *     root of its own, read by seeking over ordered keys. Any store that
  *     lists in order; a client can write it under blinded words.
+ *   - `elasticsearchSearch`: an Elasticsearch index kept as a projection
+ *     beside a store, filled on `receive` and by
+ *     `backfillElasticsearchSearch`; rows are read from the store.
  */
 
 export {
@@ -60,6 +63,24 @@ export {
   type PostingLayout,
 } from "./postings.ts";
 export { postingSearch, type PostingSearchOptions } from "./posting-search.ts";
+export {
+  backfillElasticsearchSearch,
+  type ElasticsearchBackfillResult,
+  type ElasticsearchBackfillRun,
+  type ElasticsearchBulkItem,
+  type ElasticsearchBulkOp,
+  type ElasticsearchRefresh,
+  elasticsearchSearch,
+  type ElasticsearchSearchDoc,
+  type ElasticsearchSearchExecutor,
+  elasticsearchSearchIndexBody,
+  type ElasticsearchSearchOptions,
+  elasticsearchSearchQuery,
+  type ElasticsearchSearchResponse,
+  provisionElasticsearchSearch,
+  searchDocId,
+  searchScopes,
+} from "./elasticsearch.ts";
 export {
   type ConformanceOptions,
   CORPUS_TEMPLATE,
