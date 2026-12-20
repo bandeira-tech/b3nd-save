@@ -11,7 +11,7 @@ import type {
   ProtocolInterfaceNode,
   ReceiveResult,
 } from "@bandeira-tech/b3nd-core/types";
-import { HttpError } from "@bandeira-tech/b3nd-move/router/errors";
+import { HttpError } from "../move.ts";
 import {
   indexAsked,
   isSearch,

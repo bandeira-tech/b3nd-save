@@ -133,7 +133,7 @@ console.log(
 head(["", "writes", "failed attempts", "ack p50 ms", "ack p95 ms"]);
 for (const a of archs) {
   const w = d.writes[a];
-  row([a, n(w.done), n(w.failures), ms(w.ackP50), ms(w.ackP95)]);
+  if (w) row([a, n(w.done), n(w.failures), ms(w.ackP50), ms(w.ackP95)]);
 }
 
 console.log(

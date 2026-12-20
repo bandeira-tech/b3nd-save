@@ -23,6 +23,8 @@
       --series-4: #f2a600;
       --series-5: #ee7fac;
       --series-6: #008a17;
+      --series-7: #6a4ce2;
+      --series-8: #ec4647;
     }
     @media (prefers-color-scheme: dark) {
       :root:where(:not([data-theme="light"])) .viz-root {
@@ -40,6 +42,8 @@
         --series-4: #d28e05;
         --series-5: #e24d8b;
         --series-6: #0aac23;
+        --series-7: #9887ef;
+        --series-8: #eb6263;
       }
     }
     :root[data-theme="dark"] .viz-root {
@@ -57,6 +61,8 @@
       --series-4: #d28e05;
       --series-5: #e24d8b;
       --series-6: #0aac23;
+      --series-7: #9887ef;
+      --series-8: #eb6263;
     }
     * {
       box-sizing: border-box;
@@ -113,10 +119,11 @@
     }
     .grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(460px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(min(460px, 100%), 1fr));
       gap: 16px;
     }
     .card {
+      overflow-x: auto;
       background: var(--surface-1);
       border: 1px solid var(--border);
       border-radius: 10px;
@@ -243,6 +250,23 @@
     .scroll {
       overflow-x: auto;
     }
+    /* A phone: the port column goes, cells tighten, every column shows. */
+    @media (max-width: 600px) {
+      .viz-root {
+        padding: 12px 10px 32px;
+      }
+      .card {
+        padding: 12px 10px 10px;
+      }
+      th,
+      td {
+        padding: 3px 4px;
+      }
+      #t-procs th:nth-child(2),
+      #t-procs td:nth-child(2) {
+        display: none;
+      }
+    }
     </style>
   </head>
   <body>
@@ -313,7 +337,7 @@
       </div>
 
       <div class="grid" style="margin-top:16px">
-        <section class="card scroll">
+        <section class="card scroll wide">
           <h2>Apps and nodes</h2>
           <div class="cap">each a process on 127.0.0.1; CPU from ps</div>
           <table id="t-procs"></table>
@@ -342,6 +366,8 @@
       "B-FTS5": 4,
       "B-ES": 5,
       "B-Neo4j": 6,
+      "B-routed": 7,
+      "B-fanout": 8,
     };
     const color = (a) => `var(--series-${ARCH_SLOT[a]})`;
     const $ = (id) => document.getElementById(id);
@@ -813,7 +839,7 @@
       log.replaceChildren();
       for (const l of [...s.log].reverse()) {
         const d = document.createElement("div");
-        d.textContent = `${l.t.toFixed(1)} s  ${l.text}`;
+        d.textContent = `${l.t.toFixed(1)} s after start  ${l.text}`;
         log.appendChild(d);
       }
     }

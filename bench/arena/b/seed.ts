@@ -42,9 +42,11 @@ export const foldOutput = (
 export async function* seedOutputs(
   dir: string,
   size: number,
+  only: string[] | null,
 ): AsyncGenerator<Output[]> {
   let batch: Output[] = [];
   for (const e of [...APPS, ...LATE_APPS]) {
+    if (only !== null && !only.includes(e.model.name)) continue;
     const path = `${dir}/seed-${e.model.name}.jsonl`;
     const text = await Deno.readTextFile(path).catch(() => null);
     if (text === null) continue;

@@ -20,13 +20,12 @@
  * roots and granted indexes.
  */
 
+import { httpApi, httpOutputsFrame } from "../move.ts";
 import { Database } from "@db/sqlite";
 import type {
   Output,
   ProtocolInterfaceNode,
 } from "@bandeira-tech/b3nd-core/types";
-import { httpApi } from "@bandeira-tech/b3nd-move/http/service";
-import { httpOutputsFrame } from "@bandeira-tech/b3nd-move/codecs/http";
 import { mapToBytes, SaveClient } from "../../../src/clients/mod.ts";
 import { BYTES_ENTITY } from "../../../src/entity.ts";
 import { SqliteStore } from "../../../src/sqlite/store.ts";
@@ -83,6 +82,8 @@ const PORT = Number(flag("port"));
 const DB = flag("db")!;
 const SEED_DIR = flag("seed")!;
 const GRANTS = flag("grants")!;
+/** Only these apps' records and declarations (B-routed: one node per app). */
+const ONLY_APPS = flag("apps", false)?.split(",") ?? null;
 /** Records per follower round and per backfill run. */
 const BATCH = Number(flag("batch"));
 /** ms a follower waits after a failed round. */
@@ -133,7 +134,7 @@ const records: ProtocolInterfaceNode = new SaveClient(
 const t0 = performance.now();
 let seeded = 0;
 if (fresh) {
-  for await (const batch of seedOutputs(SEED_DIR, 500)) {
+  for await (const batch of seedOutputs(SEED_DIR, 500, ONLY_APPS)) {
     const results = await records.receive(batch);
     if (!results.every((r) => r.accepted)) throw new Error("seed refused");
     seeded += batch.length;
@@ -404,21 +405,8 @@ await loadDeclarations();
 
 // ── the pin, the door, HTTP ────────────────────────────────────────
 
-/**
- * b3nd-move's HTTP binding carries no delete: a payload is always bytes,
- * and removal is an agreement between the parties. Here the agreement is
- * a payload that is the JSON `null`, which the store takes as a delete.
- */
-const NULL_BYTES = new TextEncoder().encode("null");
-const removal = (payload: unknown) =>
-  payload instanceof Uint8Array && payload.length === 4 &&
-  payload.every((b, i) => b === NULL_BYTES[i]);
-
 const pin: ProtocolInterfaceNode = {
-  async receive(given) {
-    const outputs = given.map(([uri, payload]): Output =>
-      removal(payload) ? [uri, null] : [uri, payload]
-    );
+  async receive(outputs) {
     const results = await records.receive(outputs);
     if (outputs.some(([uri]) => uri.startsWith(APPS_ROOT))) {
       // An app installed while running: declare, then fill, no restart.
@@ -432,6 +420,45 @@ const pin: ProtocolInterfaceNode = {
   observe: (locators, signal) => records.observe(locators, signal),
   status: () => records.status(),
 };
+
+/**
+ * The app's server-side worker, co-located with the store. b3nd-move's HTTP
+ * binding carries no delete, on purpose: a sender cannot make a node forget.
+ * Removal is done here, in the node's process, on the same client every
+ * write goes through, so the followers see it. Its jobs come on stdin, one
+ * JSON line each (`{ "id": n, "remove": [uri, …] }`), and each is answered
+ * on stdout as `ARENA-ACK {"id": n, "ok": …}`. stdin is the arena's stand-in
+ * for the app's own job queue; it is not a b3nd binding.
+ */
+async function removals(): Promise<void> {
+  let buffered = "";
+  for await (
+    const chunk of Deno.stdin.readable.pipeThrough(new TextDecoderStream())
+  ) {
+    buffered += chunk;
+    let nl: number;
+    while ((nl = buffered.indexOf("\n")) >= 0) {
+      const line = buffered.slice(0, nl);
+      buffered = buffered.slice(nl + 1);
+      if (!line.trim()) continue;
+      const job = JSON.parse(line) as { id: number; remove: string[] };
+      let ack: { id: number; ok: boolean; error?: string };
+      try {
+        const results = await records.receive(
+          job.remove.map((uri): Output => [uri, null]),
+        );
+        const refused = results.find((r) => !r.accepted);
+        ack = refused
+          ? { id: job.id, ok: false, error: refused.error }
+          : { id: job.id, ok: true };
+      } catch (e) {
+        ack = { id: job.id, ok: false, error: String(e) };
+      }
+      console.log(`ARENA-ACK ${JSON.stringify(ack)}`);
+    }
+  }
+}
+removals();
 
 let grants: Grants = JSON.parse(await Deno.readTextFile(GRANTS));
 const codec = httpOutputsFrame();

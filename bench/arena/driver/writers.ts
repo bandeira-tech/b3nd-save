@@ -8,9 +8,8 @@
  * The driver keeps the truth: what every app holds, as it was asked to.
  */
 
+import { HttpClient, httpOutputsFrame } from "../move.ts";
 import type { Output } from "@bandeira-tech/b3nd-core/types";
-import { HttpClient } from "@bandeira-tech/b3nd-move/http/client";
-import { httpOutputsFrame } from "@bandeira-tech/b3nd-move/codecs/http";
 import type { AppEntry } from "../apps/registry.ts";
 import type { Fields } from "../apps/model.ts";
 import { recordUri, type SeedRecord, type SeedSibling } from "../world.ts";
@@ -106,20 +105,31 @@ export function aTarget(
 }
 
 const codec = httpOutputsFrame();
-const REMOVE = new TextEncoder().encode("null");
 
-export function bTarget(arch: Arch, url: () => string): Target {
+/**
+ * B: records are written over HTTP (`receive`), as an app's client writes
+ * them. A delete does not travel over HTTP (the binding refuses it): it is
+ * handed to the app's worker inside the node's own process (`remove`).
+ */
+export function bTarget(
+  arch: Arch,
+  url: () => string,
+  remove: (app: string, uris: string[]) => Promise<void>,
+): Target {
   return {
     arch,
     async apply(op) {
+      const app = op.entry.model.name;
+      const uri = recordUri(op.place, app, op.id);
+      if (op.kind === "delete") {
+        return await remove(app, [uri, ...(op.gone ?? []).map((x) => uri + x)]);
+      }
       const c = new HttpClient({
         url: url(),
         codec,
         timeout: 10_000,
         headers: { authorization: `Bearer ${op.token}` },
       });
-      const app = op.entry.model.name;
-      const uri = recordUri(op.place, app, op.id);
       let outputs: Output[];
       if (op.kind === "put") {
         outputs = recordOutputs(op.entry, {
@@ -129,10 +139,6 @@ export function bTarget(arch: Arch, url: () => string): Target {
           fields: op.fields!,
           siblings: op.siblings,
         });
-      } else if (op.kind === "delete") {
-        // Removal by agreement: the JSON null (see b/node.ts).
-        outputs = [uri, ...(op.gone ?? []).map((x) => uri + x)]
-          .map((u): Output => [u, REMOVE]);
       } else {
         outputs = [foldOutput(op.place, app, op.children!)];
       }

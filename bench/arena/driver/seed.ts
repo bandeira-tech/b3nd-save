@@ -71,6 +71,12 @@ export async function writeGrants(
       writes: [`${APPS_ROOT}${e.model.name}/`],
     };
   }
+  // B-routed's rig reaches each app's node with a key of its own.
+  grants["tk-rig"] = {
+    roots: [ORGS_ROOT, APPS_ROOT],
+    indexes,
+    writes: [ORGS_ROOT, APPS_ROOT],
+  };
   // The apps' fold writer rewrites listing folds in every place.
   grants["tk-folder"] = { roots: [], indexes: [], writes: [ORGS_ROOT] };
   const path = `${dir}/grants.json`;
