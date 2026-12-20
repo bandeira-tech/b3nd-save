@@ -226,6 +226,8 @@ async function measure(sorted: boolean) {
     textOf: jsonText,
     timeOf,
     refresh: "wait_for",
+    page: 256,
+    deadlineMs: 60_000,
   });
 
   // ── writes ──
@@ -245,6 +247,8 @@ async function measure(sorted: boolean) {
     textOf: jsonText,
     timeOf,
     refresh: false,
+    page: 256,
+    deadlineMs: 60_000,
   });
   let t = performance.now();
   for (let i = 0; i < corpus.length; i += batch) {

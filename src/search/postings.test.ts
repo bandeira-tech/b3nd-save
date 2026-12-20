@@ -245,6 +245,39 @@ Deno.test("postings - a term finds every word it starts, and only those", async 
   }
 });
 
+Deno.test("postings - a row the postings name and the node no longer holds is skipped, and the page still fills", async () => {
+  const t = await small();
+  const pages = async (first: string) => {
+    const out: string[][] = [];
+    for (let at: string | null = first; at !== null;) {
+      const [[, answer]] = await t.read([at]);
+      const rows = answer as unknown[];
+      const [again, { next }] = rows[rows.length - 1] as [
+        string,
+        { next: string | null },
+      ];
+      out.push(rows.slice(0, -1).map((row) => (row as Output)[0]));
+      at = next === null ? null : again;
+      if (out.length > 20) throw new Error("the paging does not end");
+    }
+    return out;
+  };
+  try {
+    const uris = [1, 2, 3, 4, 5, 6].map((i) => `${NOTES}${i}`);
+    await t.write(uris.map((uri) => [uri, { title: "Ana dentist" }]));
+    // Deletes made past `indexing`: the postings still name 3 and 4.
+    await t.node.receive([[uris[2], null], [uris[3], null]]);
+    assertEquals(
+      await pages(`${SEARCH}dent&format=records&limit=2`),
+      [[uris[0], uris[1]], [uris[4], uris[5]]],
+    );
+    // URIs only: the postings alone answer, and still name them.
+    assertEquals(await t.find("dent"), uris);
+  } finally {
+    t.close();
+  }
+});
+
 Deno.test("postings - what a record no longer says stops finding it", async () => {
   const t = await small();
   try {

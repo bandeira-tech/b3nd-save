@@ -394,6 +394,57 @@ Deno.test("fts5 - records come back as records, other locators pass through", as
   }
 });
 
+Deno.test("fts5 - a row the index names and the node behind no longer holds is skipped, and the page still fills", async () => {
+  const { db, inner, node } = await setup(jsonText);
+  const pages = async (first: string) => {
+    const out: string[][] = [];
+    for (let at: string | null = first; at !== null;) {
+      const [[, answer]] = await node.read([at]);
+      const rows = answer as unknown[];
+      const [again, { next }] = rows[rows.length - 1] as [
+        string,
+        { next: string | null },
+      ];
+      out.push(rows.slice(0, -1).map((row) => (row as Output)[0]));
+      at = next === null ? null : again;
+      if (out.length > 20) throw new Error("the paging does not end");
+    }
+    return out;
+  };
+  try {
+    const uris = [1, 2, 3, 4, 5, 6].map((i) => `mutable://app/notes/${i}`);
+    await node.receive(uris.map((uri) => [uri, { title: "Ana dentist" }]));
+    // The node behind takes deletes the index has not followed yet.
+    const deleted = await inner.receive([[uris[2], null], [uris[3], null]]);
+    assertEquals(deleted.map((r) => r.accepted), [true, true]);
+    for (const order of ["", "&x-order=relevance"]) {
+      assertEquals(
+        await pages(
+          `mutable://app/notes/{id}?search=dent&format=records&limit=2${order}`,
+        ),
+        [[uris[0], uris[1]], [uris[4], uris[5]]],
+        order,
+      );
+    }
+    const [[, all]] = await node.read([
+      "mutable://app/notes/{id}?search=dent&format=records",
+    ]);
+    assertEquals((all as Output[]).map(([uri]) => uri), [
+      uris[0],
+      uris[1],
+      uris[4],
+      uris[5],
+    ]);
+    // URIs only: the index alone answers, and still names them.
+    const [[, named]] = await node.read([
+      "mutable://app/notes/{id}?search=dent",
+    ]);
+    assertEquals(named, uris);
+  } finally {
+    db.close();
+  }
+});
+
 Deno.test("fts5 - a search outside the index's scope is refused, and what is outside is not indexed", async () => {
   const { db, node } = await setup(jsonText, ["mutable://app/in/"]);
   try {
