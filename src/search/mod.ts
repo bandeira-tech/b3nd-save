@@ -32,7 +32,8 @@
  * Index declarations (`./DECLARATIONS.md`): an app says as data what it
  * expects indexed (`IndexDeclaration`), `interpret` turns that into a
  * `TextOf` and a `TimeOf`, and `declaredSearch` serves several, each
- * asked for by name with `x-search.index=name@version`.
+ * asked for by name with `x-search.index=name@version`. It takes them at
+ * mount and while it runs (`declare`, `fill`, `retire`).
  */
 
 export {
@@ -142,6 +143,7 @@ export {
   followStore,
 } from "./follow.ts";
 export {
+  declarationHash,
   declarationKey,
   type Decoder,
   type IndexDeclaration,
@@ -151,9 +153,14 @@ export {
   parseIndexKey,
 } from "./declaration.ts";
 export {
+  type DeclarationLedger,
+  type DeclaredSearch,
   declaredSearch,
   type DeclaredSearchOptions,
+  type FillRun,
   indexAsked,
+  type IndexState,
+  type IndexStatus,
   type Unnamed,
   withIndex,
 } from "./declared.ts";

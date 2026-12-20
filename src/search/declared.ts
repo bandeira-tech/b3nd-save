@@ -1,27 +1,55 @@
 /**
  * @module
  * A node that serves index declarations: each search names the contract it
- * expects, and is answered under that contract or refused.
+ * expects, and is answered under that contract or refused. Declarations
+ * are taken at mount and while the node runs.
  *
- *     const node = declaredSearch(records, {
- *       declarations: [notesA, notesB],
+ *     const node = await declaredSearch(records, {
+ *       declarations: [notesA],        // served from the start; may be []
  *       decoders: {},
  *       unnamed: "refuse",
+ *       ledger,                        // where content hashes are kept
  *       layer: (below, d) =>
  *         ftsSearch(below, { executor, textOf: d.textOf, scope, table: tableFor(d.key) }),
  *     });
- *     await node.read([
- *       "mutable://app/accounts/ana/notes/{id}?search=dent&x-search.index=app-a.notes@1",
- *     ]);
+ *
+ *     // An app is installed: its declaration gets an index of its own,
+ *     // filling until a fill run says the scope is done.
+ *     const d = await node.declare(notesB);
+ *     let state;
+ *     do {
+ *       state = await node.fill(d.key, (from) =>
+ *         backfillFts(records, { executor, textOf: d.textOf, scope, table: tableFor(d.key) },
+ *           { from, budget: 500 }));
+ *     } while (state.state === "filling");
+ *
+ *     // The app is removed: its index stops being served at once.
+ *     await node.retire(d.key);
  *
  * `layer` builds one search node per declaration, from the declaration's
- * `TextOf` (and `TimeOf`), in front of the one below it: the first in front
- * of `records`, the next in front of that, and so on. Any strategy that
- * stands in front of a node (`searchable`, `ftsSearch`) fits as it is, and
- * each keeps an index of its own (a table, an Elasticsearch index), named
- * by the operator from `key`. So a write reaches `records` once and every
- * index after it, and two versions of one declaration are two indexes side
- * by side.
+ * `TextOf` (and `TimeOf`), in front of the node below it: the first in
+ * front of `records`, the next in front of that, and so on. A declaration
+ * added while running goes on top; a retired one is taken out of the stack,
+ * and the one above it is joined to the one below. Any strategy that stands
+ * in front of a node (`searchable`, `ftsSearch`) fits as it is, and each
+ * keeps an index of its own (a table, an Elasticsearch index), named by the
+ * operator from `key`. So a write reaches `records` once and every index
+ * after it, and two versions of one declaration are two indexes side by
+ * side.
+ *
+ * An index is `filling`, then `serving`, then `retired`:
+ *
+ *   - `declare` adds one, filling. Writes reach its index from then on;
+ *     what the store held before is brought in by `fill`, a run at a time.
+ *     A run is the strategy's backfill, bound by the operator. While a run
+ *     goes, writes to URIs the declaration covers wait for it, and it waits
+ *     for writes already going, so a run never reads a record a write is
+ *     changing under it.
+ *   - The run that answers `mark: null` finishes the fill: the content hash
+ *     is checked against the ledger, recorded there if it is the first time
+ *     this `name@version` is served, and the index is served.
+ *   - `retire` takes it out. A reader still naming it is refused, and the
+ *     refusal says it is retired and what is served.
  *
  * Reads:
  *
@@ -29,13 +57,18 @@
  *     without that param, to its own layer; the cursor slot of the answer
  *     names the index again, so the next page is asked under the same
  *     contract;
- *   - one that is not served is refused with `SearchError`, naming what is;
+ *   - one naming an index that is filling is refused, and the refusal says
+ *     how far the fill stands. It is never answered from a part-filled
+ *     index;
+ *   - one naming an index that is retired, or that this node never served,
+ *     is refused with `SearchError`, naming what is served;
  *   - one with no `x-search.index` is what `unnamed` says, which has no
  *     default;
  *   - `x-search.index` on a locator that is not a search is refused;
  *   - every other locator goes to `records`.
  *
- * Nothing here judges who may read what. That is the door's, in front.
+ * Nothing here judges who may read what, or who may declare. That is the
+ * door's, and the install flow's, in front.
  */
 
 import type {
@@ -43,12 +76,14 @@ import type {
   ProtocolInterfaceNode,
 } from "@bandeira-tech/b3nd-core/types";
 import {
+  declarationHash,
   type Decoder,
   type IndexDeclaration,
   interpret,
   type Interpreted,
   parseIndexKey,
 } from "./declaration.ts";
+import type { FollowBackfillResult } from "./follow.ts";
 import { INDEX_PARAM, isSearch } from "./locator.ts";
 import { SearchError } from "./text.ts";
 
@@ -60,12 +95,30 @@ import { SearchError } from "./text.ts";
  *   - `"pass"`: it goes to `records` untouched, which answers it under its
  *     own text if it is a search node, or refuses it if it is a store.
  *   - `{ as: "name@version" }`: it is answered under that index, and the
- *     cursor slot names it, so the reader learns which.
+ *     cursor slot names it, so the reader learns which. Refused, as a
+ *     named search would be, while that index is not served.
  */
 export type Unnamed = "refuse" | "pass" | { as: string };
 
+/**
+ * Where content hashes are kept, one per `name@version`, from the first
+ * time the key is served. Required: without it a node restarted, or a
+ * second node, would take a rewritten version as new. Over the data layer
+ * it is a record per key under a prefix the operator owns; a ledger shared
+ * by several nodes should refuse to overwrite a key (`record` throws).
+ */
+export interface DeclarationLedger {
+  /** The hash recorded for `key`; null when it was never served. */
+  recorded(key: string): Promise<string | null>;
+  /** Record `hash` for `key`. Called once per key, when first served. */
+  record(key: string, hash: string): Promise<void>;
+}
+
 export interface DeclaredSearchOptions {
-  /** The declarations served, read from the data layer. One per key. */
+  /**
+   * The declarations served from the start, read from the data layer. One
+   * per key; may be empty. The operator vouches their indexes are filled.
+   */
   declarations: IndexDeclaration[];
   /** The decoders declarations may name. Required; may be empty. */
   decoders: Record<string, Decoder>;
@@ -75,6 +128,59 @@ export interface DeclaredSearchOptions {
     declared: Interpreted,
   ) => ProtocolInterfaceNode;
   unnamed: Unnamed;
+  /** Where the content hash of each version served is kept. */
+  ledger: DeclarationLedger;
+}
+
+/** Where an index stands. */
+export type IndexState = "filling" | "serving" | "retired";
+
+/** One index, as `indexes()` and `status()` report it. */
+export interface IndexStatus {
+  /** `name@version`. */
+  key: string;
+  state: IndexState;
+  /** The declaration's content hash (`declarationHash`). */
+  hash: string;
+  /** Filling: the mark the last fill run returned; null: at the head. */
+  mark: string | null;
+  /** Filling: records the fill runs have listed so far. */
+  records: number;
+}
+
+/**
+ * One fill run: the strategy's backfill, bound to its store and options,
+ * from where the last run stopped (`undefined`: the head).
+ */
+export type FillRun = (
+  from: string | undefined,
+) => Promise<FollowBackfillResult>;
+
+/** A search node that takes declarations while it runs. */
+export interface DeclaredSearch extends ProtocolInterfaceNode {
+  /**
+   * Add a declaration while running. Its index is built by `layer`, put on
+   * top, and filling: writes reach it from now on, searches naming it are
+   * refused until `fill` finishes. Refused when the key is declared here
+   * already, or when the ledger holds another hash for it.
+   */
+  declare(declaration: IndexDeclaration): Promise<Interpreted>;
+  /**
+   * Run one fill step of a filling index. `run` is handed where the last
+   * step stopped; the mark it answers is kept, and `null` serves the index
+   * (after its hash is checked and, the first time, recorded). Writes to
+   * URIs the declaration covers wait while a step runs.
+   */
+  fill(key: string, run: FillRun): Promise<IndexStatus>;
+  /**
+   * Stop serving a declaration, filling or served. Resolves once nothing
+   * that began before is still reading or writing through its index, so
+   * the operator may then drop it. A retired key may be declared again
+   * (under the hash it was served with, if it ever was) and fills again.
+   */
+  retire(key: string): Promise<void>;
+  /** Every index this node knows: filling, serving and retired. */
+  indexes(): IndexStatus[];
 }
 
 /** The value of `x-search.index` on a locator, or null. */
@@ -110,33 +216,64 @@ function named(answer: unknown, asked: string, key: string): unknown {
   return [...answer.slice(0, -1), [withIndex(slot[0], key), slot[1]]];
 }
 
-/** Wrap `records` so it answers searches under the declarations served. */
-export function declaredSearch(
+/**
+ * The node a layer stands on. It forwards to whatever is below it now, so
+ * a layer taken out of the stack is stepped over without rebuilding the
+ * layers above it.
+ */
+class Link implements ProtocolInterfaceNode {
+  constructor(public to: ProtocolInterfaceNode) {}
+  receive: ProtocolInterfaceNode["receive"] = (outputs) =>
+    this.to.receive(outputs);
+  read: ProtocolInterfaceNode["read"] = (locators) => this.to.read(locators);
+  observe: ProtocolInterfaceNode["observe"] = (locators, signal) =>
+    this.to.observe(locators, signal);
+  status: ProtocolInterfaceNode["status"] = () => this.to.status();
+}
+
+/** A declaration this node holds an index for. */
+interface Entry {
+  declared: Interpreted;
+  hash: string;
+  state: "filling" | "serving";
+  /** Its layer. */
+  node: ProtocolInterfaceNode;
+  /** What its layer stands on. */
+  below: Link;
+  mark: string | null;
+  records: number;
+}
+
+/** A fill step under way: writes it covers wait for `done`. */
+interface Running {
+  covers: (uri: string) => boolean;
+  done: Promise<void>;
+}
+
+/**
+ * Wrap `records` so it answers searches under the declarations served, and
+ * takes declarations while it runs.
+ */
+export async function declaredSearch(
   records: ProtocolInterfaceNode,
   options: DeclaredSearchOptions,
-): ProtocolInterfaceNode {
+): Promise<DeclaredSearch> {
   const who = "declaredSearch";
-  const { declarations, decoders, layer, unnamed } = options ?? {};
-  if (!Array.isArray(declarations) || declarations.length === 0) {
-    throw new Error(`${who}: declarations must name at least one`);
+  const { declarations, decoders, layer, unnamed, ledger } = options ?? {};
+  if (!Array.isArray(declarations)) {
+    throw new Error(`${who}: declarations is required (it may be empty)`);
   }
   if (decoders === undefined || decoders === null) {
     throw new Error(`${who}: decoders is required (it may be empty)`);
   }
   if (typeof layer !== "function") throw new Error(`${who}: layer is required`);
-
-  const served = new Map<string, ProtocolInterfaceNode>();
-  let top = records;
-  for (const declaration of declarations) {
-    const declared = interpret(declaration, { decoders });
-    if (served.has(declared.key)) {
-      throw new Error(`${who}: ${declared.key} is declared twice`);
-    }
-    top = layer(top, declared);
-    served.set(declared.key, top);
+  if (
+    ledger === undefined || ledger === null ||
+    typeof ledger.recorded !== "function" ||
+    typeof ledger.record !== "function"
+  ) {
+    throw new Error(`${who}: ledger is required, with recorded and record`);
   }
-  const keys = [...served.keys()];
-
   if (unnamed !== "refuse" && unnamed !== "pass") {
     if (
       unnamed === null || typeof unnamed !== "object" ||
@@ -146,9 +283,118 @@ export function declaredSearch(
         `${who}: unnamed is "refuse", "pass" or { as: "name@version" }`,
       );
     }
-    if (!served.has(unnamed.as)) {
-      throw new Error(`${who}: unnamed answers as ${unnamed.as}, not served`);
+  }
+
+  /** Bottom to top: the order of the stack. */
+  const entries = new Map<string, Entry>();
+  /** Retired here, with the hash each was served under. */
+  const retired = new Map<string, string>();
+  /** Keys a `declare` is working on. */
+  const reserved = new Set<string>();
+  const running = new Map<string, Running>();
+  const receiving = new Set<Promise<unknown>>();
+  const reading = new Set<Promise<unknown>>();
+  let top: ProtocolInterfaceNode = records;
+
+  /** Join each layer to the one below it, and find the top. */
+  function relink(): void {
+    let below: ProtocolInterfaceNode = records;
+    for (const entry of entries.values()) {
+      entry.below.to = below;
+      below = entry.node;
     }
+    top = below;
+  }
+
+  function newer(key: string): string {
+    const { name, version } = parseIndexKey(key);
+    return `${name}@${version + 1}`;
+  }
+
+  /** Refuse `hash` when the ledger holds another for `key`. */
+  async function checkHash(key: string, hash: string): Promise<boolean> {
+    const recorded = await ledger.recorded(key);
+    if (recorded !== null && recorded !== hash) {
+      throw new Error(
+        `${key} was first served as ${recorded}; this declaration hashes ${hash}. A version is never rewritten: declare ${
+          newer(key)
+        }`,
+      );
+    }
+    return recorded !== null;
+  }
+
+  /** Check the hash, and record it the first time the key is served. */
+  async function recordServed(key: string, hash: string): Promise<void> {
+    if (!await checkHash(key, hash)) await ledger.record(key, hash);
+  }
+
+  function serving(): string[] {
+    return [...entries.values()]
+      .filter((e) => e.state === "serving")
+      .map((e) => e.declared.key);
+  }
+
+  function servedList(): string {
+    const keys = serving();
+    return keys.length === 0 ? "none" : keys.join(", ");
+  }
+
+  function statusOf(entry: Entry): IndexStatus {
+    return {
+      key: entry.declared.key,
+      state: entry.state,
+      hash: entry.hash,
+      mark: entry.mark,
+      records: entry.records,
+    };
+  }
+
+  // The declarations served from the start.
+  for (const declaration of declarations) {
+    const declared = interpret(declaration, { decoders });
+    if (entries.has(declared.key)) {
+      throw new Error(`${who}: ${declared.key} is declared twice`);
+    }
+    const hash = await declarationHash(declared.declaration);
+    await checkHash(declared.key, hash);
+    const below = new Link(top);
+    const node = layer(below, declared);
+    entries.set(declared.key, {
+      declared,
+      hash,
+      state: "serving",
+      node,
+      below,
+      mark: null,
+      records: 0,
+    });
+    top = node;
+  }
+  if (typeof unnamed === "object" && !entries.has(unnamed.as)) {
+    throw new Error(`${who}: unnamed answers as ${unnamed.as}, not served`);
+  }
+  // Served from now on: recorded once every check above has passed.
+  for (const entry of entries.values()) {
+    await recordServed(entry.declared.key, entry.hash);
+  }
+
+  /** The entry a search naming `key` is answered by, or the refusal. */
+  function served(asked: string, key: string): Entry {
+    const entry = entries.get(key);
+    if (entry?.state === "serving") return entry;
+    if (entry?.state === "filling") {
+      throw new SearchError(
+        `This node does not serve the index ${asked} yet: it is filling (${entry.records} records listed, at ${
+          entry.mark ?? "the head"
+        }), and is answered once its fill completes, never part-filled; it serves ${servedList()}`,
+      );
+    }
+    throw new SearchError(
+      `This node does not serve the index ${asked}${
+        retired.has(key) ? ", which is retired" : ""
+      }; it serves ${servedList()}. It refuses rather than answer under another contract`,
+    );
   }
 
   /** Where a locator goes, and what it is sent as. */
@@ -168,80 +414,248 @@ export function declaredSearch(
       if (unnamed === "refuse") {
         throw new SearchError(
           `${locator} names no index; this node answers a search only under the one it names (${INDEX_PARAM}=${
-            keys.join(" or ")
+            serving().join(" or ") || "none served"
           })`,
         );
       }
       if (unnamed === "pass") {
         return { node: records, send: locator, key: null };
       }
-      return { node: served.get(unnamed.as)!, send: locator, key: unnamed.as };
+      return {
+        node: served(unnamed.as, unnamed.as).node,
+        send: locator,
+        key: unnamed.as,
+      };
     }
     const { name, version } = parseIndexKey(asked);
     const key = `${name}@${version}`;
-    const node = served.get(key);
-    if (node === undefined) {
-      throw new SearchError(
-        `This node does not serve the index ${asked}; it serves ${
-          keys.join(", ")
-        }. It refuses rather than answer under another contract`,
-      );
-    }
-    return { node, send: withIndex(locator, null), key };
+    return {
+      node: served(asked, key).node,
+      send: withIndex(locator, null),
+      key,
+    };
+  }
+
+  /** Track an operation until it settles. */
+  function track<T>(set: Set<Promise<unknown>>, p: Promise<T>): Promise<T> {
+    set.add(p);
+    p.then(() => set.delete(p), () => set.delete(p));
+    return p;
   }
 
   return {
-    receive: (outputs) => top.receive(outputs),
+    async receive(outputs) {
+      // Wait out every fill step that covers one of these URIs.
+      for (;;) {
+        const waits: Promise<void>[] = [];
+        for (const r of running.values()) {
+          if (
+            outputs.some(([uri]) => typeof uri === "string" && r.covers(uri))
+          ) {
+            waits.push(r.done);
+          }
+        }
+        if (waits.length === 0) break;
+        await Promise.all(waits);
+      }
+      // No await between the check above and here: a fill step that
+      // starts after this sees this write among those going.
+      const to = top;
+      return await track(receiving, (async () => await to.receive(outputs))());
+    },
 
-    async read<T = unknown>(locators: string[]): Promise<Output<T>[]> {
+    read<T = unknown>(locators: string[]): Promise<Output<T>[]> {
       // A refused locator refuses the whole read, before anything is sent.
-      const routes = locators.map(route);
-      // One read per node, every locator bound for it together.
-      const groups = new Map<ProtocolInterfaceNode, number[]>();
-      routes.forEach((r, i) => {
-        const group = groups.get(r.node);
-        if (group) group.push(i);
-        else groups.set(r.node, [i]);
-      });
-      const out = new Array<Output<T>>(locators.length);
-      await Promise.all(
-        [...groups].map(async ([node, indexes]) => {
-          const answers = await node.read<T>(
-            indexes.map((i) => routes[i].send),
-          );
-          indexes.forEach((i, j) => {
-            const { key, send } = routes[i];
-            const answer = answers[j]?.[1];
-            out[i] = [
-              locators[i],
-              (key === null ? answer : named(answer, send, key)) as T,
-            ];
+      let routes: ReturnType<typeof route>[];
+      try {
+        routes = locators.map(route);
+      } catch (e) {
+        return Promise.reject(e);
+      }
+      return track(
+        reading,
+        (async () => {
+          // One read per node, every locator bound for it together.
+          const groups = new Map<ProtocolInterfaceNode, number[]>();
+          routes.forEach((r, i) => {
+            const group = groups.get(r.node);
+            if (group) group.push(i);
+            else groups.set(r.node, [i]);
           });
-        }),
+          const out = new Array<Output<T>>(locators.length);
+          await Promise.all(
+            [...groups].map(async ([node, indexes]) => {
+              const answers = await node.read<T>(
+                indexes.map((i) => routes[i].send),
+              );
+              indexes.forEach((i, j) => {
+                const { key, send } = routes[i];
+                const answer = answers[j]?.[1];
+                out[i] = [
+                  locators[i],
+                  (key === null ? answer : named(answer, send, key)) as T,
+                ];
+              });
+            }),
+          );
+          return out;
+        })(),
       );
-      return out;
     },
 
     observe: (locators, signal) => records.observe(locators, signal),
 
     async status() {
       const status = await top.status();
+      const filling: Record<string, { mark: string | null; records: number }> =
+        {};
+      for (const entry of entries.values()) {
+        if (entry.state === "filling") {
+          filling[entry.declared.key] = {
+            mark: entry.mark,
+            records: entry.records,
+          };
+        }
+      }
+      const keys = serving();
       return {
         ...status,
         details: {
           ...(status.details ?? {}),
           search: `read takes ?search= with ${INDEX_PARAM}=${
-            keys.join(" or ")
+            keys.join(" or ") || "(none served)"
           }; one with no ${INDEX_PARAM} is ${
             unnamed === "refuse"
               ? "refused"
               : unnamed === "pass"
               ? "passed to the node behind"
               : `answered as ${unnamed.as}`
-          }`,
+          }; an index filling or retired is refused`,
           indexes: keys,
+          filling,
+          retired: [...retired.keys()],
         },
       };
+    },
+
+    async declare(declaration) {
+      const declared = interpret(declaration, { decoders });
+      const { key } = declared;
+      const had = entries.get(key);
+      if (had !== undefined || reserved.has(key)) {
+        throw new Error(
+          `${who}: ${key} is already declared here (${
+            had?.state ?? "being declared"
+          })`,
+        );
+      }
+      reserved.add(key);
+      try {
+        const hash = await declarationHash(declared.declaration);
+        await checkHash(key, hash);
+        const below = new Link(top);
+        const node = layer(below, declared);
+        entries.set(key, {
+          declared,
+          hash,
+          state: "filling",
+          node,
+          below,
+          mark: null,
+          records: 0,
+        });
+        retired.delete(key);
+        relink();
+        return declared;
+      } finally {
+        reserved.delete(key);
+      }
+    },
+
+    async fill(key, run) {
+      if (typeof run !== "function") {
+        throw new Error(`${who}: fill takes a run, the strategy's backfill`);
+      }
+      const entry = entries.get(key);
+      if (entry === undefined || entry.state !== "filling") {
+        throw new Error(
+          `${who}: ${key} is not filling here (${
+            entry?.state ?? (retired.has(key) ? "retired" : "not declared")
+          })`,
+        );
+      }
+      if (running.has(key)) {
+        throw new Error(`${who}: a fill run of ${key} is already going`);
+      }
+      let release!: () => void;
+      const done = new Promise<void>((resolve) => release = resolve);
+      running.set(key, { covers: entry.declared.covers, done });
+      const gone = () =>
+        new Error(`${who}: ${key} was retired while its fill ran`);
+      try {
+        // Writes already going finish first; new ones it covers wait.
+        await Promise.allSettled([...receiving]);
+        if (entries.get(key) !== entry) throw gone();
+        const result = await run(entry.mark ?? undefined);
+        if (
+          result === null || typeof result !== "object" ||
+          (result.mark !== null && typeof result.mark !== "string") ||
+          typeof result.records !== "number" || !(result.records >= 0)
+        ) {
+          throw new Error(
+            `${who}: a fill run answered ${
+              JSON.stringify(result)
+            }, not { mark, records }`,
+          );
+        }
+        if (entries.get(key) !== entry) throw gone();
+        entry.records += result.records;
+        if (result.mark !== null) {
+          entry.mark = result.mark;
+          return statusOf(entry);
+        }
+        await recordServed(key, entry.hash);
+        if (entries.get(key) !== entry) throw gone();
+        entry.state = "serving";
+        entry.mark = null;
+        return statusOf(entry);
+      } finally {
+        running.delete(key);
+        release();
+      }
+    },
+
+    async retire(key) {
+      const entry = entries.get(key);
+      if (entry === undefined) {
+        throw new Error(
+          `${who}: ${key} is not declared here${
+            retired.has(key) ? " (already retired)" : ""
+          }`,
+        );
+      }
+      entries.delete(key);
+      retired.set(key, entry.hash);
+      relink();
+      const fillRun = running.get(key);
+      await Promise.allSettled([
+        ...receiving,
+        ...reading,
+        ...(fillRun ? [fillRun.done] : []),
+      ]);
+    },
+
+    indexes() {
+      return [
+        ...[...entries.values()].map(statusOf),
+        ...[...retired].map(([key, hash]): IndexStatus => ({
+          key,
+          state: "retired",
+          hash,
+          mark: null,
+          records: 0,
+        })),
+      ];
     },
   };
 }
