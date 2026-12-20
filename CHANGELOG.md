@@ -9,6 +9,11 @@
   `elasticsearchSearch` and `neo4jSearch`. Both defaulted to 256; a missing or
   meaningless `page` (not a whole number from 1) now throws when the node is
   made.
+- **`neo4jSearch`'s `status()` is bounded by `deadlineMs`.** Its probe
+  (`RETURN 1`) had no deadline, so a stalled Neo4j hung every health check. Past
+  the deadline it answers `unhealthy`
+  (`Neo4j did not answer within the deadline of … ms`) and aborts the probe's
+  signal. `within(deadlineMs, work)` in `deadline.ts` is the bound.
 
 ### Changed — search: batches share their work, fills read what they cover
 

@@ -771,6 +771,12 @@ its own patience, well above the engine's p95 (the omnibar measures put every
 engine under 50 ms p95 at 50 locators on the small fixture, and Neo4j at up to 1
 s p50 on the large one; see [`README.md`](README.md#omnibar)).
 
+`status()` is bounded the same way. `neo4jSearch` probes the graph (`RETURN 1`)
+under its `deadlineMs`: a graph that does not answer in time is reported
+`unhealthy` (`Neo4j did not answer within the deadline of … ms`) and the probe
+is handed an aborted signal, so a health check on a paused Neo4j returns instead
+of hanging. `elasticsearchSearch`'s `status()` asks the engine nothing.
+
 A node that cannot be reached at all still throws: its transport failed, and
 there is no slot to answer in. A rig that routes one `read` to several nodes
 fails the batch when any of them throws (`Rig.read` waits on every route with

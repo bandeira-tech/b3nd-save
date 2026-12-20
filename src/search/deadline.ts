@@ -33,6 +33,40 @@ export function checkDeadline(value: unknown, who: string): number {
   return value;
 }
 
+/**
+ * Await `work` for at most `deadlineMs`: `{ late: false, value }` when it
+ * answers in time, `{ late: true }` when the deadline passes first. Then
+ * the signal handed to `work` is aborted, and what it answers later is
+ * dropped. A rejection of `work` in time rejects as it did.
+ */
+export async function within<T>(
+  deadlineMs: number,
+  work: (signal: AbortSignal) => Promise<T>,
+): Promise<{ late: false; value: T } | { late: true }> {
+  const controller = new AbortController();
+  let timer: number | undefined;
+  const late = new Promise<{ late: true }>((resolve) => {
+    timer = setTimeout(() => resolve({ late: true }), deadlineMs);
+  });
+  const running = work(controller.signal).then((value) => ({
+    late: false as const,
+    value,
+  }));
+  try {
+    const first = await Promise.race([running, late]);
+    if (first.late) {
+      controller.abort(
+        new Error(`did not answer within the deadline of ${deadlineMs} ms`),
+      );
+      // What it answers after the deadline is nobody's.
+      running.catch(() => {});
+    }
+    return first;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** The slots of a read being answered. */
 export interface Slots {
   /** Fires at the deadline: pass it to the engine's request. */

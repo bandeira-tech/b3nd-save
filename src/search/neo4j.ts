@@ -153,7 +153,7 @@ import {
   timeKey,
 } from "./rank.ts";
 import { SearchError, type TextOf, type TimeOf, words } from "./text.ts";
-import { answerEach, checkDeadline, type Slots } from "./deadline.ts";
+import { answerEach, checkDeadline, type Slots, within } from "./deadline.ts";
 
 /** Runs one Cypher statement and hands back its rows as objects. */
 export interface Neo4jExecutor {
@@ -205,7 +205,8 @@ export interface Neo4jSearchOptions {
    * The most milliseconds a read may take, rounds and rows together.
    * Required. Past it each search not yet answered is refused in its slot
    * (`code: "deadline"`, `waitingOn` Neo4j or the store), and the statement
-   * in flight is aborted (see `Neo4jExecutor.run`).
+   * in flight is aborted (see `Neo4jExecutor.run`). It bounds `status()`
+   * too: a graph that does not answer its probe in time is `unhealthy`.
    */
   deadlineMs: number;
   /**
@@ -1144,9 +1145,21 @@ export function neo4jSearch(
       };
     },
 
+    // A stalled graph holds a status no longer than it holds a read: past
+    // the deadline the probe is aborted and the node is said unhealthy.
     async status() {
       try {
-        await executor.run("RETURN 1 AS up");
+        const probe = await within(
+          deadlineMs,
+          (signal) => executor.run("RETURN 1 AS up", {}, { signal }),
+        );
+        if (probe.late) {
+          return {
+            status: "unhealthy" as const,
+            message:
+              `Neo4j did not answer within the deadline of ${deadlineMs} ms`,
+          };
+        }
       } catch (e) {
         return {
           status: "unhealthy" as const,
