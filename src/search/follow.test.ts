@@ -13,8 +13,12 @@
  *     B3ND_NEO4J_URL=http://127.0.0.1:7474 \
  *       deno test -A src/search/follow.test.ts
  *
- * Each Elasticsearch test works in an index of its own, named `follow-…`,
- * and deletes it. The Neo4j tests clear the graph they are pointed at.
+ * Each Elasticsearch test works in an index of its own, named `follow-…`
+ * after `B3ND_ES_INDEX_PREFIX` when it is set, and deletes it. The Neo4j
+ * tests clear the graph they are pointed at.
+ *
+ * No step of a strategy check waits more than `STEP_MS`: a stall fails,
+ * naming the step and the followers' lag, instead of hanging.
  */
 
 import { assert, assertEquals, assertThrows } from "@std/assert";
@@ -69,17 +73,25 @@ const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 const wait = (ms: number) =>
   new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-/** A promise, or a failure naming what did not happen in time. */
-async function within<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+/**
+ * A promise, or a failure naming what did not happen in time. `what` may be
+ * a function, asked when the time is up, so the failure says how things
+ * stood then.
+ */
+async function within<T>(
+  p: Promise<T>,
+  ms: number,
+  what: string | (() => string),
+): Promise<T> {
   let timer: number | undefined;
   try {
     return await Promise.race([
       p,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(
-          () => reject(new Error(`${what} did not happen in ${ms} ms`)),
-          ms,
-        );
+        timer = setTimeout(() => {
+          const said = typeof what === "function" ? what() : what;
+          reject(new Error(`${said} did not happen in ${ms} ms`));
+        }, ms);
       }),
     ]);
   } finally {
@@ -434,6 +446,14 @@ async function route(rig: Rig, locators: string[]): Promise<Output[]> {
   return locators.map((l) => isSearch(l) ? found[s++] : kept[p++]);
 }
 
+/**
+ * How long a strategy check waits for one step: a catch-up, a stop, a
+ * search, a teardown. Against a healthy backend each takes well under a
+ * second. A step that takes this long has stalled, and the check fails
+ * naming the step and the followers' lag; it does not hang.
+ */
+const STEP_MS = 30_000;
+
 /** Followers over every lane, each keeping its mark in `marks`. */
 class Fleet {
   followers: Follower[] = [];
@@ -448,7 +468,32 @@ class Fleet {
   stopAfterRuns = 0;
   stopped: Promise<void> | null = null;
   pendingAtStop = 0;
+  private selfStopped: {
+    resolve: () => void;
+    reject: (e: unknown) => void;
+  } | null = null;
   constructor(readonly rig: Rig, readonly batch: number) {}
+
+  /** Resolves once the fleet stops itself; ask before `start`. */
+  stopsItself(): Promise<void> {
+    return new Promise((resolve, reject) => {
+      this.selfStopped = { resolve, reject };
+    });
+  }
+
+  private stopItself(): void {
+    const waiting = this.selfStopped;
+    this.selfStopped = null;
+    this.stopped = this.stop().then(
+      () => waiting?.resolve(),
+      (e) => waiting?.reject(e),
+    );
+  }
+
+  /** Each follower's lag, for a failure to show how things stood. */
+  lags(): string {
+    return JSON.stringify(this.followers.map((f) => f.lag()));
+  }
 
   start(): void {
     this.followers = this.rig.lanes.map((lane) => {
@@ -462,7 +507,7 @@ class Fleet {
             this.handed.set(lane.prefix, this.handed.get(lane.prefix)! + 1);
             if (this.stopAtFirstHand && this.stopped === null) {
               this.pendingAtStop = this.pending();
-              this.stopped = this.stop();
+              this.stopItself();
             }
             return lane.target.receive(outputs);
           },
@@ -472,7 +517,7 @@ class Fleet {
           const runs = this.runs.get(lane.prefix)! + 1;
           this.runs.set(lane.prefix, runs);
           if (runs === this.stopAfterRuns && this.stopped === null) {
-            this.stopped = this.stop();
+            this.stopItself();
           }
           return out;
         },
@@ -488,21 +533,34 @@ class Fleet {
   }
 
   async stop(): Promise<void> {
-    await Promise.all(this.followers.map((f) => f.stop()));
+    await within(
+      Promise.all(this.followers.map((f) => f.stop())),
+      STEP_MS,
+      () => `the followers stopping (lag: ${this.lags()})`,
+    );
     this.followers = [];
   }
 
   async caughtUp(): Promise<void> {
     await within(
       Promise.all(this.followers.map((f) => f.caughtUp())),
-      120_000,
-      "the followers catching up",
+      STEP_MS,
+      () => `the followers catching up (lag: ${this.lags()})`,
     );
   }
 
   pending(): number {
     return this.followers.reduce((n, f) => n + f.lag().pending, 0);
   }
+}
+
+/** `route`, failing with the locators asked if it takes `STEP_MS`. */
+function routeWithin(rig: Rig, locators: string[]): Promise<Output[]> {
+  return within(
+    route(rig, locators),
+    STEP_MS,
+    () => `reading ${locators.join(" ")}`,
+  );
 }
 
 /** Write in small pieces, yielding between them, so followers interleave. */
@@ -529,7 +587,7 @@ function followed(rig: Rig, batch: number): {
       write: (outputs) => trickle(rig.store, outputs),
       async read(locators) {
         await fleet.caughtUp();
-        return await route(rig, locators);
+        return await routeWithin(rig, locators);
       },
     },
   };
@@ -560,15 +618,13 @@ function restarted(
       writes++;
       if (writes === 1 && mode === "drain") {
         fleet.stopAtFirstHand = true;
+        const stopped = fleet.stopsItself();
         fleet.start();
         await put(rig.store, outputs);
         await within(
-          (async () => {
-            while (fleet.stopped === null) await tick();
-            await fleet.stopped;
-          })(),
-          60_000,
-          "a first hand-on",
+          stopped,
+          STEP_MS,
+          () => `a first hand-on (lag: ${fleet.lags()})`,
         );
         fleet.stopAtFirstHand = false;
         fleet.stopped = null;
@@ -578,14 +634,12 @@ function restarted(
       if (writes === 1 && mode === "sweep") {
         await trickle(rig.store, outputs);
         fleet.stopAfterRuns = 2;
+        const stopped = fleet.stopsItself();
         fleet.start();
         await within(
-          (async () => {
-            while (fleet.stopped === null) await tick();
-            await fleet.stopped;
-          })(),
-          60_000,
-          "two backfill runs",
+          stopped,
+          STEP_MS,
+          () => `two backfill runs (lag: ${fleet.lags()})`,
         );
         fleet.stopAfterRuns = 0;
         fleet.stopped = null;
@@ -601,7 +655,7 @@ function restarted(
         fleet.start();
       }
       await fleet.caughtUp();
-      return await route(rig, locators);
+      return await routeWithin(rig, locators);
     },
   };
   return { subject, fleet };
@@ -622,6 +676,36 @@ type MakeRig = (
   textOf: TextOf,
 ) => Promise<Rig & { close?: () => Promise<void> | void }>;
 
+/**
+ * Run `check`, then stop the fleet and close the rig it made, each bounded.
+ * When the check failed, its failure is the one reported: a teardown that
+ * fails after it is logged, not thrown over it.
+ */
+async function thenTearDown<T>(
+  check: () => Promise<T>,
+  made: () => {
+    rig: Awaited<ReturnType<MakeRig>> | undefined;
+    fleet: Fleet | undefined;
+  },
+): Promise<T> {
+  const tearDown = async () => {
+    const { rig, fleet } = made();
+    await fleet?.stop();
+    await within(Promise.resolve(rig?.close?.()), STEP_MS, "closing the rig");
+  };
+  let result: T;
+  try {
+    result = await check();
+  } catch (e) {
+    await tearDown().catch((after) =>
+      console.error(`and tearing down after it: ${(after as Error).message}`)
+    );
+    throw e;
+  }
+  await tearDown();
+  return result;
+}
+
 /** Run the three checks of a strategy: live, stopped mid-drain, mid-sweep. */
 async function checkStrategy(
   name: string,
@@ -633,18 +717,17 @@ async function checkStrategy(
   for (const seed of seeds) {
     let rig: Awaited<ReturnType<MakeRig>> | undefined;
     let fleet: Fleet | undefined;
-    try {
-      const { found } = await searchConformance(async (textOf) => {
-        rig = await make(textOf);
-        const f = followed(rig, batch.live);
-        fleet = f.fleet;
-        return f.subject;
-      }, { seed, globs: true, orders });
-      assert(found > 0, `${name} seed ${seed} found something`);
-    } finally {
-      await fleet?.stop();
-      await rig?.close?.();
-    }
+    const { found } = await thenTearDown(
+      () =>
+        searchConformance(async (textOf) => {
+          rig = await make(textOf);
+          const f = followed(rig, batch.live);
+          fleet = f.fleet;
+          return f.subject;
+        }, { seed, globs: true, orders }),
+      () => ({ rig, fleet }),
+    );
+    assert(found > 0, `${name} seed ${seed} found something`);
   }
   for (const mode of ["drain", "sweep"] as const) {
     const seen = {
@@ -654,22 +737,21 @@ async function checkStrategy(
     };
     let rig: Awaited<ReturnType<MakeRig>> | undefined;
     let fleet: Fleet | undefined;
-    try {
-      await searchConformance(async (textOf) => {
-        rig = await make(textOf);
-        const r = restarted(
-          rig,
-          mode === "sweep" ? batch.sweep : batch.live,
-          mode,
-          seen,
-        );
-        fleet = r.fleet;
-        return r.subject;
-      }, { seed: seeds[0], globs: true, orders });
-    } finally {
-      await fleet?.stop();
-      await rig?.close?.();
-    }
+    await thenTearDown(
+      () =>
+        searchConformance(async (textOf) => {
+          rig = await make(textOf);
+          const r = restarted(
+            rig,
+            mode === "sweep" ? batch.sweep : batch.live,
+            mode,
+            seen,
+          );
+          fleet = r.fleet;
+          return r.subject;
+        }, { seed: seeds[0], globs: true, orders }),
+      () => ({ rig, fleet }),
+    );
     if (mode === "drain") {
       assert(seen.stoppedPending > 0, `${name}: stopped with changes pending`);
     } else assertBothSides(seen.marks, seen.touched);
@@ -770,6 +852,8 @@ Deno.test("follow - postings kept in step: while writing, and across a stop", as
 
 const ES_URL = Deno.env.get("B3ND_ES_URL");
 const NEO4J_URL = Deno.env.get("B3ND_NEO4J_URL");
+/** Put before the test indexes' names, for a cluster shared with other runs. */
+const ES_INDEX_PREFIX = Deno.env.get("B3ND_ES_INDEX_PREFIX") ?? "";
 
 Deno.test({
   name: "follow - Elasticsearch kept in step: while writing, and across a stop",
@@ -781,7 +865,9 @@ Deno.test({
     let n = 0;
     const made: string[] = [];
     const esRig: MakeRig = async (textOf) => {
-      const index = `follow-${Date.now().toString(36)}-${n++}`;
+      const index = `${ES_INDEX_PREFIX}follow-${
+        Date.now().toString(36)
+      }-${n++}`;
       made.push(index);
       await provisionElasticsearchSearch(executor, index);
       const store = await memoryStore();
@@ -790,7 +876,14 @@ Deno.test({
         index,
         textOf,
         store,
-        refresh: "wait_for",
+        // A search right after a catch-up must see what was handed on, so
+        // each `_bulk` refreshes before it answers. `"wait_for"` would also
+        // see it, but it waits for the next scheduled refresh: about 1 s per
+        // `_bulk`. The follower hands on in many small rounds (about 90 per
+        // rig here, most of them for the writes a ranked paging makes
+        // between its pages), so `"wait_for"` made this test take minutes,
+        // which looked like a hang. `true` takes a few ms per `_bulk`.
+        refresh: true,
       };
       const search = elasticsearchSearch(options);
       return {
