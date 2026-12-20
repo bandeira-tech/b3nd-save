@@ -412,23 +412,40 @@ export function nodeKeys(node: ProtocolInterfaceNode): OrderedKeys {
     // "after the string just below `from`"; the rare key that sorts
     // between the two is skipped, and the listing asked again past it.
     let cursor = open ? from : from === under ? null : justBelow(from);
+    // A listing never answers its own prefix as a key (the memory store
+    // leaves it out), yet `under` itself may be one. When the stretch
+    // starts at `under`, ask for it as a point read in the same round.
+    let self = !open && from === under;
     for (;;) {
       const want = limit - out.length;
       const locator = `${under}?fn=find&format=uris&sortBy=uri&limit=${want}` +
         (cursor === null ? "" : `&cursor=${encodeURIComponent(cursor)}`);
-      const [[, answer]] = await node.read<unknown[]>([locator]);
+      const asked = self ? [locator, `${under}?fn=read`] : [locator];
+      const answers = await node.read<unknown>(asked);
+      const answer = answers[0][1];
       // A listing with a limit ends in a marker for the next page; the
       // keys are the strings.
-      const got = (Array.isArray(answer) ? answer : []).filter((
+      const raw = (Array.isArray(answer) ? answer : []).filter((
         entry,
       ): entry is string => typeof entry === "string");
-      for (const key of got) {
+      if (self) {
+        self = false;
+        const found = answers[1][1];
+        if (found !== null && found !== undefined) {
+          if (below !== null && byCodePoint(under, below) >= 0) return out;
+          out.push(under);
+          if (out.length >= limit) return out;
+        }
+      }
+      for (const key of raw) {
+        if (key === under) continue;
+        if (out.length >= limit) return out;
         if (below !== null && byCodePoint(key, below) >= 0) return out;
         const d = byCodePoint(key, from);
         if (d > 0 || (d === 0 && !open)) out.push(key);
       }
-      if (out.length >= limit || got.length < want) return out;
-      cursor = got[got.length - 1];
+      if (out.length >= limit || raw.length < want) return out;
+      cursor = raw[raw.length - 1];
     }
   };
 }
