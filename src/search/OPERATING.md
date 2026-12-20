@@ -444,7 +444,10 @@ What to know before running one:
   a single write); `false` costs 0.07 ms a record in bulk and answers late.
 - **Neo4j's weak case** is a word rare under the asker's prefix and common
   elsewhere: it keeps no word list per owner (measured: 8,771 db hits, 12 ms
-  p50). Elasticsearch filters by scope first and answers it in 21 docs.
+  p50). Elasticsearch filters by scope first and answers it in 21 docs. In an
+  omnibar's batch each locator whose folder lacks the word reads its edges
+  again: 1 s p50 for 50 locators over 328,302 records
+  ([README](README.md#every-member-as-large-as-the-tenant)).
 - Measured numbers for both: [`README.md`](README.md#measured).
 
 ## Where the index lives
