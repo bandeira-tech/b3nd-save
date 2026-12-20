@@ -77,6 +77,16 @@ Each of these answers searches and nothing else, all held to the same check
   Each output is a store row, and the SQLite store keeps a second index on `uri`
   that triples what a row costs to write (dropped for new tables on
   `perf/sqlite-one-index`).
+- **graph** (`neo4jSearch`, `neo4j.ts`): a projection beside the store, not in
+  front of it. The URI tree is the graph (`(:Folder)-[:HOLDS]->(:Folder|:Doc)`)
+  and each doc says its words (`(:Doc)-[:SAYS]->(:Word)`), folded by `text.ts`
+  before Neo4j sees them. It answers which URIs match and reads rows from the
+  store it is given. A batch of search locators, one per root a door admitted,
+  is one Cypher statement per round. Neo4j compares strings by UTF-16 unit, so
+  docs are ordered by `orderKey(uri)`, a spelling with no surrogates whose order
+  is code-point order. `backfillNeo4j` repairs a write the store kept and the
+  graph missed. It has no auth and holds every record's words: the rig reaches
+  it, nothing public does.
 
 ## Measured
 
@@ -139,6 +149,9 @@ Who may read what stays the door's job. What each wrapper refuses on its own:
   the node behind, which answers what that node answers.
 - `postingSearch` passes a search its layout does not cover to the node behind,
   where a store refuses it as an unknown param.
+- `neo4jSearch` refuses every locator that is not a search, and refuses nothing
+  about where a search reaches: one graph holds every owner's words, so the
+  door's check of each locator's literal prefix is the only wall.
 
 A paged search's cursor is the URI of the last row it returned, inside the same
 prefix, so a door that checks cursors as URIs under the root admits it.
