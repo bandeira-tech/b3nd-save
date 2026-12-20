@@ -404,8 +404,11 @@ What to know before running one:
 
 - **It has no auth, and it holds every record's words.** A search node trusts
   whoever reaches it. Put it where only the rig reaches it: no public route, no
-  port open beyond the rig's network. Owner isolation is the door's, in front of
-  the rig; the search node never sees a key.
+  port open beyond the rig's network. Running one locally, publish its ports on
+  the loopback address only (`podman run -p 127.0.0.1:9200:9200 …`); a bare
+  `-p 9200:9200` listens on every interface, and anyone on the same network can
+  read and write it. Owner isolation is the door's, in front of the rig; the
+  search node never sees a key.
 - **A write the search node missed is not findable** until a backfill repairs
   it. The store keeps the record and the node does not; `receive` above returns
   what the store kept, so the caller does not learn of the miss. Run the

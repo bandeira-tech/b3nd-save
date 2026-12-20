@@ -3,7 +3,7 @@
  * API, for tests and measurements only: this package injects executors
  * and never makes one. Start a cluster with
  *
- *     podman run -d --name b3nd-search-es -p 9200:9200 \
+ *     podman run -d --name b3nd-search-es -p 127.0.0.1:9200:9200 \
  *       -e discovery.type=single-node -e xpack.security.enabled=false \
  *       -e ES_JAVA_OPTS="-Xms512m -Xmx512m" \
  *       docker.elastic.co/elasticsearch/elasticsearch:8.15.0

@@ -5,7 +5,7 @@
  * The unit tests run anywhere. The integration tests run against a real
  * Neo4j and skip unless `B3ND_NEO4J_URL` names one (its HTTP port):
  *
- *     podman run -d --name b3nd-search-neo4j -p 7474:7474 -p 7687:7687 \
+ *     podman run -d --name b3nd-search-neo4j -p 127.0.0.1:7474:7474 -p 127.0.0.1:7687:7687 \
  *       -e NEO4J_AUTH=none docker.io/library/neo4j:5
  *     B3ND_NEO4J_URL=http://localhost:7474 deno test -A src/search/neo4j.test.ts
  *
