@@ -83,8 +83,11 @@ Each of these answers searches and nothing else, all held to the same check
 On a fixture shaped like a production node: 16,302 records in one SQLite Durable
 Object (run locally), many members, one of them holding 2,000 notes and 3,000
 other records. Today, without search, every query reads both regions whole:
-8,305 rows and about 3.8 MB on the wire, whatever was asked. Rows read per
-search over that member's two regions, `limit=20`:
+8,305 rows and about 3.8 MB of URIs and payloads, whatever was asked. On the
+wire that was 31.4 MB: a listing's rows travel as one JSON slot, so each
+payload's bytes went out as `{"0":123,…}` (b3nd-move
+`fix/listing-bytes-over-http` carries them as bytes for a client that asks).
+Rows read per search over that member's two regions, `limit=20`:
 
 | search                                   | scan  | engine | postings |
 | ---------------------------------------- | ----- | ------ | -------- |
