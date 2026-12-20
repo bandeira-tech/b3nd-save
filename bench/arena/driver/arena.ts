@@ -1411,6 +1411,31 @@ async function addLateApps() {
             headers: { authorization: `Bearer tk-app-${app}` },
           });
           await c.receive([declarationOutput(e)]);
+          // The fill: from the declaration's acknowledgement until every
+          // node that declared it serves it (before the app's records come).
+          const key = `${e.declaration.name}@${e.declaration.version}`;
+          const holders = isStrategy(arch)
+            ? [...sNodes.values()].filter((n) => n.arch === arch).map((n) =>
+              n.port
+            )
+            : [port];
+          const f0 = performance.now();
+          for (;;) {
+            const states = (await Promise.all(holders.map(async (p) =>
+              ((await lagOf(p)).indexes as { key: string; state: string }[])
+                .find((i) =>
+                  i.key === key
+                )?.state
+            ))).filter((x) =>
+              x !== undefined
+            );
+            if (states.length > 0 && states.every((x) => x === "serving")) {
+              break;
+            }
+            if (performance.now() - f0 > 600_000) break;
+            await sleep(50);
+          }
+          timings[`${arch} fill ms`] = Math.round(performance.now() - f0);
           const writer = new HttpClient({
             url: `http://127.0.0.1:${port}`,
             codec: httpOutputsFrame(),
