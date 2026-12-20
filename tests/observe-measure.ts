@@ -23,7 +23,7 @@
  * journal, slot changes), counted at its executor.
  *
  *     deno run -A tests/observe-measure.ts [--sizes 16000,160000] \
- *       [--only name,…] [--pg postgresql://…]
+ *       [--only name,…] [--pg postgresql://…] [--runs 3] [--dir /tmp/…]
  */
 
 import type {
@@ -106,6 +106,13 @@ interface Strategy {
   build: (place: string) => Promise<Built>;
 }
 
+/** Remove a scratch database the measure made, with its WAL and index. */
+async function discard(path: string): Promise<void> {
+  for (const file of [path, `${path}-wal`, `${path}-shm`]) {
+    await Deno.remove(file).catch(() => {});
+  }
+}
+
 const sqliteOpen = async (path: string, journal: boolean) => {
   const w = fileExecutor(path);
   const r = fileExecutor(path);
@@ -126,10 +133,10 @@ const sqliteOpen = async (path: string, journal: boolean) => {
     writer,
     reader,
     other: ["sqlite", path, journal ? "1" : "0"],
-    close: () => {
+    close: async () => {
       w.close();
       r.close();
-      return Promise.resolve();
+      await discard(path);
     },
   };
 };
@@ -889,7 +896,10 @@ const f = (x: number, d = 0) =>
 console.log(
   `observe strategies; batch ${BATCH}; journal poll ${POLL} ms; sweep every ${SWEEP_EVERY} ms\n`,
 );
-const dir = await Deno.makeTempDir({ prefix: "observe-measure-" });
+// One directory, reused: each scratch database is removed when its run
+// closes, so the measure holds one or two at a time.
+const dir = flags.get("dir") ?? "/tmp/observe-measure";
+await Deno.mkdir(dir, { recursive: true });
 
 /** Writing N through each kind of store, the median of `runs`. */
 async function overhead(n: number, runs: number) {

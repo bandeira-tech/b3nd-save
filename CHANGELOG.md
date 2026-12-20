@@ -2,6 +2,44 @@
 
 ## Unreleased
 
+### Added — observe, resumable, and four ways to supply it
+
+`observe` is how a client learns that what it sent has settled, and how a
+follower keeps an index in step. It can now resume, inside the grammar, and a
+follower no longer knows what supplies it. See `src/OBSERVE.md`.
+
+- The locator `<prefix>**?cursor=<token>` resumes a stream after `<token>`
+  (`cursor` is the read parameter `url.ts` already has); `?cursor=` asks for
+  "now". In a yielded batch, `<prefix>**?cursor=…` is a resume point and the
+  bare `<prefix>**` a gap. A supplier that cannot resume refuses a cursor;
+  `SaveClient`'s emitter does. Asking for the next batch acknowledges the last
+  (new subpath `@bandeira-tech/b3nd-save/observe`: `parseObserveLocator`,
+  `resumePoint`, `elementOf`, `withObserve`, `observeNudge`, `waiter`).
+- Suppliers: `observeJournal` (journal, resumable,
+  `@bandeira-tech/b3nd-save/journal`), `observeBySweep` (a listing every
+  interval, for stores with no transaction across keys), `observePgChanges` and
+  `provisionPgChanges` (a Postgres logical replication slot through a `pgoutput`
+  publication of `uri`). Nudges that wake a supplier early: `observeNudge`,
+  `dataVersionNudge` (SQLite), `pgListenNudge` (Postgres `NOTIFY`).
+- `observeConformance` (`@bandeira-tech/b3nd-save/observe/conformance`) holds
+  any supplier to its declared guarantee (`live`, `heartbeat`, `resumable`): no
+  change missed across stops and resumes, a gap where it cannot account.
+- `PostgresStore` carries a journal (`writeJournalled`: an advisory lock per
+  journal, entries in one `INSERT`), and takes `{ notify }` to `NOTIFY` in the
+  journalled write's transaction.
+- SQLite `writeJournalled` writes a batch's entries in one statement and trims
+  in another: 1.08x plain at 160,000 records, against 1.48x one row at a time
+  (same-process A/B, median of 3 rounds); at 16,000 the two cannot be told apart
+  (1.51x, 1.55x).
+- `tests/observe-measure.ts`: every supplier at 16,000 and 160,000 records.
+
+Breaking, for the prototype on this branch: `followStore` loses `source`,
+`mark`/`saveMark` and `journal`; it takes `position: FollowPosition | null`
+(`{ resume, sweeping, sweepMark }`) and `savePosition`, and observes `store`.
+Attach a journal with `withObserve(node, observeJournal(…))`. `lag()` drops
+`source` and `cursor` for `resumable` and `resume`; `sweepCause` is `start`,
+`resumed`, `gap` or `resubscribed`.
+
 ### Added — a change journal, and a follower that resumes from it
 
 A search follower could only learn of changes through `observe`: one
@@ -28,9 +66,8 @@ its changes in b3nd's own grammar, and a follower reads it from a cursor.
   `<prefix>?fn=ls&sortBy=uri&cursor=…&limit=…` (`tailLocator`); it says whether
   the page follows on from `after` or the journal let entries go. `journalHead`,
   `journalStart`, `seqKey`, `seqOf`, `headLocator` beside it.
-- `followStore` takes `source: "journal"` with
-  `journal: { prefix, changeOf,
-  poll }`, `position` and `savePosition`. It
+- (Superseded above by `observeJournal`.) `followStore` took `source: "journal"`
+  with `journal: { prefix, changeOf, poll }`, `position` and `savePosition`. It
   tails from the saved cursor and sweeps only the first time, to finish a sweep
   it was stopped in (from the mark to the end, once), when its cursor is older
   than the journal's oldest entry, or when the journal is behind its cursor.

@@ -195,16 +195,30 @@ read.
 more ordinary output under a prefix the operator names, `<prefix><seq>`, in the
 same unit as the change. Reading what changed since a cursor is an ordinary
 paged listing of that prefix (`tailJournal`); there is no new verb. Deletes are
-journalled too; each journal keeps its newest `retain` entries. A search
-follower tails it to see writes from every client and process, and to resume
-after a restart without sweeping (`followStore({ source: "journal", … })`).
+journalled too; each journal keeps its newest `retain` entries. `observeJournal`
+supplies `observe` from it, resumable from a cursor in the locator
+(`<prefix>**?cursor=<entry>`), so a search follower sees writes from every
+client and process and resumes after a restart without sweeping.
 
 A store carries a journal only if it can promise one unit for a change and its
 entry, gap-free numbers, and commit order equal to number order: SQLite (across
-processes) and memory (within its process) do; Postgres, MongoDB on a replica
-set and IndexedDB could; fs, S3, IPFS, localStorage and Elasticsearch cannot,
-and `journalled` refuses them. Design, guarantees, doors and measured restart
-cost: [`src/JOURNAL.md`](src/JOURNAL.md).
+processes), Postgres (an advisory lock per journal) and memory (within its
+process) do; MongoDB on a replica set and IndexedDB could; fs, S3, IPFS,
+localStorage and Elasticsearch cannot, and `journalled` refuses them. Design,
+guarantees, doors and measured restart cost: [`src/JOURNAL.md`](src/JOURNAL.md).
+
+### Observe, resumable
+
+`observe` is how a client learns that what it sent has settled (`receive`
+promises nothing about settlement), and how a follower keeps an index in step.
+Several suppliers give it, each a protocol with its own guarantee: the
+`SaveClient` emitter (live, one process), a journal (`observeJournal`,
+resumable), a listing every few seconds (`observeBySweep`, for fs and S3), a
+Postgres replication slot (`observePgChanges`, resumable, nothing extra
+written). A resume cursor travels in the locator, `<prefix>**?cursor=<token>`; a
+supplier that cannot resume refuses it. `observeConformance` holds any supplier
+to its declared guarantee. Strategies, guarantees, numbers and recommendations:
+[`src/OBSERVE.md`](src/OBSERVE.md).
 
 ### Read push-down matrix
 
