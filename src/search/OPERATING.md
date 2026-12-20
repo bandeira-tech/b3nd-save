@@ -242,10 +242,13 @@ when it throws (`ctx.storage.transactionSync` on a Durable Object); nested calls
 must join the outer transaction.
 
 Out of step either way, a search that asks for rows (`format=records`) and finds
-a URI the store no longer has throws
-`… is in the search index and not in the node behind it; the index is out of step`.
-`backfillFts` over the scope repairs both directions: it indexes what the store
-has and the index lacks, and takes out what the index has and the store lacks.
+a URI the store no longer has skips that row and asks the index again after it,
+so the page still holds `limit` rows when that many follow. Behind a follower
+that is the ordinary case, not a fault: the store took a delete the index has
+not followed yet. A search for URIs reads no rows, so it can still name such a
+URI until the delete is followed. `backfillFts` over the scope repairs both
+directions: it indexes what the store has and the index lacks, and takes out
+what the index has and the store lacks.
 
 ### Durable Objects
 
@@ -397,6 +400,8 @@ const options = {
   textOf: jsonText, // the protocol's TextOf; see PROTOCOLS.md
   store: records, // where rows are read from
   refresh: false as const, // the follower already answers late; write fast
+  page: 256, // hits asked of the engine per search per round
+  deadlineMs: 2_000, // the most a read may take; see "A stalled engine"
 };
 const search = elasticsearchSearch(options);
 
@@ -430,10 +435,10 @@ follower.lag(); // { pending, oldestPendingMs, sweeping, inStep, … }
 await follower.stop(); // on shutdown
 ```
 
-`neo4jSearch({ executor, textOf, store })` mounts the same way, with a
-`Neo4jExecutor` (`run(cypher, params)`, for example over the Query API at
-`/db/neo4j/query/v2`), `provisionNeo4jSearch(executor)` for its constraints, and
-`backfill: (run) => backfillNeo4j(records, search, run)`.
+`neo4jSearch({ executor, textOf, store, page, deadlineMs })` mounts the same
+way, with a `Neo4jExecutor` (`run(cypher, params, { signal })`, for example over
+the Query API at `/db/neo4j/query/v2`), `provisionNeo4jSearch(executor)` for its
+constraints, and `backfill: (run) => backfillNeo4j(records, search, run)`.
 
 Every knob is required; none has a default. The follower:
 
@@ -627,10 +632,10 @@ before those fields existed refuses every write until they are added
 `backfillElasticsearchSearch` has rewritten its docs, or until it is made again
 and backfilled.
 
-`neo4jSearch({ executor, textOf, store })` mounts the same way (with `timeOf`, a
-`time` property on each doc), with a `Neo4jExecutor` (`run(cypher, params)`, for
-example over the Query API at `/db/neo4j/query/v2`),
-`provisionNeo4jSearch(executor)` for its constraints, and
+`neo4jSearch({ executor, textOf, store, page, deadlineMs })` mounts the same way
+(with `timeOf`, a `time` property on each doc), with a `Neo4jExecutor`
+(`run(cypher, params, { signal })`, for example over the Query API at
+`/db/neo4j/query/v2`), `provisionNeo4jSearch(executor)` for its constraints, and
 `backfillNeo4j(records, search, { prefix, from, budget })` to repair it.
 
 What to know before running one:
@@ -645,8 +650,9 @@ What to know before running one:
 - **A write the search node has not taken is not findable** until the follower
   hands it on (seconds), or, for a write the follower could not observe, until a
   sweep or a backfill repairs it. A record the node still holds after the store
-  dropped it is not answered as a row (rows come from the store); a URIs-only
-  answer can still name it until the delete is followed.
+  dropped it is not answered as a row (rows come from the store): the row is
+  skipped and the page filled from what follows. A URIs-only answer can still
+  name it until the delete is followed.
 - **A batch is one round trip.** An omnibar's read of one search locator per
   root (each checked by the door) is one `_msearch` or one Cypher statement per
   round, and each locator keeps its own `limit` and `cursor`.
@@ -663,7 +669,52 @@ What to know before running one:
 - **A ranked search reads every match in scope.** URI order stops at
   `limit + 1`; `relevance` and `recent` score or sort every match first. A dense
   word costs what its matches cost, whatever the `limit`.
+- **`page` and `deadlineMs` are required.** `page` is how many hits a search
+  asks the engine for per round (the measures here ran 256; Elasticsearch takes
+  at most 10,000). `deadlineMs` bounds a read; see below.
 - Measured numbers for both: [`README.md`](README.md#measured).
+
+### A stalled engine
+
+An engine can stop answering while its node stays up: a paused container, a long
+garbage collection, a full disk. Measured with Neo4j paused, a read with no
+deadline waited until the caller gave up (10 s), and while it waited every
+locator of the read, for every app, was held with it.
+
+`deadlineMs` bounds that wait. It covers the whole read: every round asked of
+the engine and the store read for rows. Past it:
+
+- the read is refused with `SearchDeadlineError`. Its message names what the
+  read was waiting on, the engine (`Neo4j`, `Elasticsearch (index notes)`) or
+  `the store`, and its fields carry the same (`waitingOn`, `deadlineMs`,
+  `locators`). It carries no `code`: it is the node failing, not the caller's
+  mistake, so a transport answers it as a 5xx, never as the 400 of a refused
+  locator;
+- the request in flight is handed an aborted `AbortSignal`
+  (`Neo4jExecutor.run(cypher, params, { signal })`,
+  `ElasticsearchSearchExecutor.msearch(index, bodies, { signal })`). An executor
+  that passes it to `fetch` stops the request there; one that ignores it is not
+  waited for, its late answer is dropped, and no further round is asked;
+- the whole read is refused, every locator of it, not only the ones the engine
+  held. b3nd-core's `read` answers one `Output` per locator and has no
+  per-locator failure: anything that fails throws, and the rig fails the batch
+  (`ProtocolRead` and `Rig.read`). Until the grammar says what a failed
+  locator's answer is, the deadline is what keeps one stalled engine from
+  holding a read without end.
+
+Choose `deadlineMs` from what the caller waits. An omnibar that sends a read per
+keystroke and drops answers older than the last keystroke wants a deadline under
+its own patience, well above the engine's p95 (the omnibar measures put every
+engine under 50 ms p95 at 50 locators on the small fixture, and Neo4j at up to 1
+s p50 on the large one; see [`README.md`](README.md#omnibar)).
+
+To keep one engine's stall from refusing another engine's locators, put each
+engine on a node of its own and send each its own `read`: a read that holds only
+Elasticsearch's locators is not refused when Neo4j stalls. A rig that routes one
+`read` to several nodes fails the batch if any of them throws.
+
+FTS5, postings and scan have no deadline: they answer in the process, from the
+database beside it, and a stalled SQLite stalls the process, not a request.
 
 ## Where the index lives
 
@@ -712,7 +763,9 @@ its own refusals to an empty answer.
   `postings` for `indexing`) naming its scope.
 - Errors from `receive` under `ftsSearch`: the index did not follow a write.
   Repair with `backfillFts`.
-- `… the index is out of step` from a search: the same, seen from the read side.
+- `SearchDeadlineError` from a search: the engine or the store did not answer
+  within `deadlineMs`. `waitingOn` says which. Many in a row, with the node up,
+  is a stalled engine (see [A stalled engine](#a-stalled-engine)).
 - `… has layout …, this code reads layout 2`: a new version met an old index.
   Rebuild it.
 - Rows read and written per search and per write, at the node that serves them
@@ -723,6 +776,10 @@ its own refusals to an empty answer.
   node will never take shows here as an age that only grows.
 
 ## Not covered yet
+
+- A failure that stays one locator's. b3nd-core's `read` has no per-locator
+  failure, so an engine that throws or passes its deadline refuses every locator
+  of the read it was asked in (see [A stalled engine](#a-stalled-engine)).
 
 - Ranked orders beyond `relevance` and `recent`: "nearest in time to a moment"
   for events is not built (see [`README.md`](README.md#another-order-later)).
