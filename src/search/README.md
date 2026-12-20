@@ -63,3 +63,33 @@ Three are being built, all to the same check:
 
 `locator.ts` reads a search locator and composes its pages, so each of the three
 answers searches and nothing else.
+
+## Doors
+
+A search answers inside its locator's literal prefix and nowhere else:
+`literalScope(locator)` is that prefix (the text before the first hole or
+wildcard; the query string never widens it). A door judges a search the way it
+should judge any read, by asking whether that prefix lies under a root it
+admits. A hole in the owner's place (`orgs/o/{account}/notes/{id}`) leaves the
+org as the prefix, which a door that admits only her root refuses. A door that
+reads the owner out of the third segment would have to guess what `{account}`
+is; a door that reads the literal prefix does not.
+
+A paged search's cursor is the URI of the last row it returned, inside the same
+prefix, so a door that checks cursors as URIs under the root admits it.
+
+## Where an index lives
+
+Not under the root it indexes. Every existing listing of that root (a region's
+pages, its count, an export) would list the index too. Postings go under a
+sibling root inside the same walls, `<account>/.search/notes/…` for records
+under `<account>/notes/…`, and a node that writes them refuses a configuration
+that puts them inside a scope it indexes.
+
+## What a protocol's text is
+
+`jsonText` is a default, not a recommendation. Measured on a real app it also
+takes ids and timestamps, so a one-letter search found every note. An app says
+what its records' text is, and returns `""` or `null` for the leaves that are
+not records (a status sibling, a link, an aggregate that repeats its children's
+text and would match every search).

@@ -43,6 +43,7 @@
  * not a sanitizer.
  */
 
+import { compareCodePoints } from "../order.ts";
 import type {
   DeleteResult,
   Output,
@@ -282,7 +283,7 @@ export class FsStore implements EntityStore<FsEntityMeta> {
 
     if (params.sortBy === "uri") {
       const dir = params.sortOrder === "desc" ? -1 : 1;
-      uris = [...uris].sort((a, b) => a.localeCompare(b) * dir);
+      uris = [...uris].sort((a, b) => compareCodePoints(a, b) * dir);
     }
     if (params.limit !== undefined) {
       const page = params.page ?? 1;
@@ -321,7 +322,7 @@ export class FsStore implements EntityStore<FsEntityMeta> {
 
     if (params.sortBy === "uri") {
       const dir = params.sortOrder === "desc" ? -1 : 1;
-      uris = [...uris].sort((a, b) => a.localeCompare(b) * dir);
+      uris = [...uris].sort((a, b) => compareCodePoints(a, b) * dir);
     }
 
     if (format === "uris") return uris;

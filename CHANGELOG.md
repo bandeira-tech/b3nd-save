@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Fixed — a paged listing from the memory store skipped and repeated rows
+
+Stores without an engine to order a listing (memory, and whatever else goes
+through `applyReadParams` or the dispatcher's own cursor filter) answered rows
+in the order they were written, then cut the next page at "after the cursor" by
+`localeCompare`. The two orders disagree, so a page could skip a row and repeat
+another: five records written c, a, d, b, e and paged two at a time came back as
+c, a, c, d, e. A listing now comes back in one order, URIs by code point
+ascending (descending with `sortOrder=desc`), and every cursor is compared in
+that order (`compareCodePoints`, `./order.ts`). It is the order SQLite already
+answers in, so the stores now agree. `sortBy=uri` and `sortBy=leaf` use it too
+in place of `localeCompare`, so `Z` sorts before `a` and `u1` before `u_9`, and
+the order no longer depends on the runtime's locale.
+
 ### Added — `LocatorError`, a coded error for locators the grammar rejects
 
 `parseUrl` threw a plain `Error` for an unknown read parameter, a wildcard

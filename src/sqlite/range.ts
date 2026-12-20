@@ -39,21 +39,8 @@ export function upperBound(prefix: string): string | null {
   return null;
 }
 
-/**
- * Compare two strings by code point, the order UTF-8 bytes sort in. A
- * JavaScript `<` compares UTF-16 units, which puts U+10000 and above
- * before U+E000..U+FFFF.
- */
-export function compareCodePoints(a: string, b: string): number {
-  const x = Array.from(a);
-  const y = Array.from(b);
-  const shared = Math.min(x.length, y.length);
-  for (let i = 0; i < shared; i++) {
-    const d = x[i].codePointAt(0)! - y[i].codePointAt(0)!;
-    if (d !== 0) return d;
-  }
-  return x.length - y.length;
-}
+export { compareCodePoints } from "../order.ts";
+import { compareCodePoints } from "../order.ts";
 
 /**
  * The literal text a `LIKE` body begins with: everything before its first

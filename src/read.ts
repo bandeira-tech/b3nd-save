@@ -22,6 +22,7 @@ import type { Output } from "@bandeira-tech/b3nd-core/types";
 import type { EntityRecord } from "./entity.ts";
 import type { ReadParams } from "./url.ts";
 import { LocatorError } from "./locator-error.ts";
+import { compareCodePoints } from "./order.ts";
 
 /**
  * Validate standard ReadParams and throw on anything we cannot honor.
@@ -33,7 +34,7 @@ import { LocatorError } from "./locator-error.ts";
  *
  * Project-wide baseline:
  * - `sortBy` accepts `"uri"` (push-down everywhere), `"leaf"` (basename
- *   `localeCompare`), or any record field name (dispatch-layer post-sort,
+ *   code-point order), or any record field name (dispatch-layer post-sort,
  *   or backend push-down where advertised)
  * - `format` only accepts `"full"` (default) or `"uris"`
  * - `pattern` is supported as a glob over the URI tail
@@ -71,8 +72,8 @@ export function validateReadParams(
  * unknown projection field names are silently absent.
  *
  * `sortBy` values:
- *   - `"uri"` — `localeCompare` of the full URI
- *   - `"leaf"` — `localeCompare` of the basename
+ *   - `"uri"` — code-point order of the full URI (`./order.ts`)
+ *   - `"leaf"` — code-point order of the basename
  *     (`uri.slice(uri.lastIndexOf("/") + 1)`)
  *   - any other string — treated as a record-field name; non-record
  *     payloads sort last (`undefined`)
@@ -86,13 +87,15 @@ export function applyReadParams<T>(
   const format = params.format ?? "full";
 
   let out = rows;
-  if (params.sortBy !== undefined) {
-    const dir = params.sortOrder === "desc" ? -1 : 1;
-    if (params.sortBy === "uri") {
-      out = [...out].sort(([a], [b]) => a.localeCompare(b) * dir);
-    } else if (params.sortBy === "leaf") {
+  const dir = params.sortOrder === "desc" ? -1 : 1;
+  if (params.sortBy === undefined || params.sortBy === "uri") {
+    // URI order unless another was asked for: the order a cursor is
+    // compared in, so pages neither skip nor repeat a row.
+    out = [...out].sort(([a], [b]) => compareCodePoints(a, b) * dir);
+  } else {
+    if (params.sortBy === "leaf") {
       out = [...out].sort(([a], [b]) =>
-        leafOf(a).localeCompare(leafOf(b)) * dir
+        compareCodePoints(leafOf(a), leafOf(b)) * dir
       );
     } else {
       const field = params.sortBy;
@@ -108,7 +111,9 @@ export function applyReadParams<T>(
     const cursor = params.cursor;
     const desc = params.sortOrder === "desc";
     out = out.filter(([uri]) =>
-      desc ? uri.localeCompare(cursor) < 0 : uri.localeCompare(cursor) > 0
+      desc
+        ? compareCodePoints(uri, cursor) < 0
+        : compareCodePoints(uri, cursor) > 0
     );
   }
 
