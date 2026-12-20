@@ -705,6 +705,15 @@ What to know before running one:
   its own writes and waits out the index's refresh interval (about a second for
   a single write); `false` costs 0.07 ms a record in bulk and answers late.
   Behind a follower, `"wait_for"` makes each round wait instead of each write.
+  `true` refreshes the index after every round, which a follower runs for every
+  few writes. In a replay of the search arena's 5× load (five indexes, a write
+  every 250 ms per app, 120 s, three runs each), `true` made about 1,900
+  refreshes and 250 merges where `false` made 460 and 55; the follower's `_bulk`
+  took 55 to 131 ms on average against 9 to 32 ms, and the omnibar's p95 was 695
+  ms against 404 (median of runs). One run with `true` refused 7 reads in its
+  first second, while the index merged what the fill had refreshed page by page.
+  The arena runs `true`; behind a follower, `false` or `"wait_for"` is the
+  choice that keeps reads fast.
 - **Neo4j's weak case** is a word rare under the asker's prefix and common
   elsewhere: it keeps no word list per owner (measured: 8,771 db hits, 12 ms
   p50). Elasticsearch filters by scope first and answers it in 21 docs. In an

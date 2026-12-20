@@ -653,9 +653,13 @@ all wait for it. `warmNeo4jSearch(executor, space)` asks each statement once for
 no locator. On a cleared plan cache, three times each, the first read (6 roots,
 one word) took 761 to 2,606 ms without it and 18 to 29 ms after it (the warm-up
 itself 1.2 to 1.4 s); a batch of 14 roots and two words, and one of a single
-root, then took 15 to 96 ms either way. An operator calls it when a fill is done
-and after each Neo4j start (see
-[`OPERATING.md`](OPERATING.md#ranked-orders-and-mounting-neo4j)).
+root, then took 15 to 96 ms either way. In the replay, three runs each without
+and with it after the fill, taking turns on a quieter machine (load average 5.4
+to 7.9): the 8 reads of the first second took up to 1.5 to 2.0 s without it, and
+one run refused 7 of them; with it they took up to 175 to 400 ms and none was
+refused. p95 went from 1,278 to 170 ms (median of runs); the warm-up itself took
+0.8 to 2.6 s. An operator calls it when a fill is done and after each Neo4j
+start (see [`OPERATING.md`](OPERATING.md#ranked-orders-and-mounting-neo4j)).
 
 ### Filling a new declaration
 
