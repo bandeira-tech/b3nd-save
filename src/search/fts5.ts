@@ -1,0 +1,837 @@
+/**
+ * @module
+ * Searches answered with SQLite's own full-text index, FTS5, which D1 and
+ * Durable Object SQLite carry. It is a node in front of the node that keeps
+ * the records:
+ *
+ *     provisionFtsSearch(executor, "notes_search");
+ *     const node = ftsSearch(inner, {
+ *       executor,
+ *       textOf: jsonText,
+ *       scope: ["mutable://app/orgs/"],
+ *       table: "notes_search",
+ *     });
+ *     await node.read(["mutable://app/orgs/acme/{account}/notes/{id}?search=dent&limit=20"]);
+ *
+ * `receive` passes everything to the node behind, then indexes what it
+ * accepted under `scope`. The text comes from `textOf`, the protocol's
+ * word on what a record says; nothing here reads a payload any other way.
+ * A record whose text is null, or holds no words, is taken out of the
+ * index, and so is a deleted one (`[uri, null]`). `read` answers search
+ * locators and passes every other locator through.
+ *
+ * FTS5 only finds candidates. Every candidate is checked against
+ * `matchesWords` before it is answered, so the answer is what `text.ts`
+ * says, wherever FTS5 would have read the text differently.
+ *
+ * ## What is kept
+ *
+ * Two tables, named from `table`:
+ *
+ *   - `{table}_docs (id, uri UNIQUE, words)`: one row per indexed record,
+ *     with its words as `text.ts` reads them. The candidates are checked
+ *     against these words, and the walk below goes through `uri` in order.
+ *   - `{table}_fts`: a contentless FTS5 index of the same words, keyed by
+ *     `id`. Contentless, because the words are already kept beside it;
+ *     `contentless_delete=1`, so a rewrite can take out what a record said
+ *     before; `detail=none`, because a search asks for words, never for
+ *     where they stand.
+ *
+ * Beside its words, each record's FTS row holds a scope token for every
+ * "/"-ended prefix of its URI from the scope's prefix down (`scopeToken`),
+ * and a search asks for the token of its own literal prefix as well as for
+ * its words. One index serves every account of a Durable Object; without
+ * the token, a word rare in one account and common in the others had the
+ * engine read every other account's candidates (7,138 rows for 5 matches
+ * on a 16,000-record fixture; 10 with the token). The tokens live in the
+ * one FTS row, so they add no rows written.
+ *
+ * The URI does not live in the FTS table as an `UNINDEXED` column. Nothing
+ * can find a row of an FTS table by such a column without reading all of
+ * them, so every rewrite and every delete read the whole index (10,000 rows
+ * for 10,000 records, measured on Durable Object SQLite). The side table
+ * costs one more row written per record and makes those lookups one row.
+ *
+ * ## One transaction
+ *
+ * `receive` writes the index after the node behind has kept the records,
+ * in a transaction of its own, and throws when the index cannot follow.
+ * The seam to SQLite runs a transaction around synchronous work only, and
+ * the node behind answers `receive` with a promise, so this node cannot
+ * hold one transaction across both. Whoever owns the database can: wrap
+ * `receive` in one transaction that may await, and a failure of the index
+ * takes back the records too. On a Durable Object that is
+ * `ctx.storage.transaction(() => node.receive(outputs))`, which undoes the
+ * `transactionSync` writes made inside it when it throws. (A node behind
+ * that tells observers of a write as it makes it has told them already.)
+ *
+ * ## The engine and `text.ts`
+ *
+ * The words are folded by `text.ts` before FTS5 sees them, so its tokenizer
+ * (`unicode61 remove_diacritics 2`) never decides case, accents or
+ * compatibility forms: on its own it keeps `ﬁle`, `ｆｕｌｌ` and `x²` as they
+ * are, where `text.ts` reads `file`, `full` and `x2`. What is left for the
+ * tokenizer is to keep each folded word in one token:
+ *
+ *   - Every word is written with `WORD_MARK` in front, in the index and in
+ *     the query alike. A word the engine sees no letter in is then still
+ *     one token, not none: a query of no tokens finds nothing, which would
+ *     lose records where it should find them.
+ *   - `UNSEEN` are letters to `text.ts` that SQLite's Unicode tables take
+ *     for marks; each is written as a character the engine keeps in a word.
+ *     Checked over every code point, these are the only ones on SQLite 3.46
+ *     and on Durable Object SQLite.
+ *   - Should a newer `text.ts` see a letter the engine splits a word at,
+ *     a query holding it is a phrase, which `detail=none` refuses with an
+ *     error. A refusal, not a wrong answer.
+ *
+ * Whatever the engine does inside a token (fold a letter, drop one) it does
+ * to the record and the query alike, letter by letter, so a word that
+ * starts with a search word is still found; at worst something more is.
+ *
+ * ## Finding the page
+ *
+ * FTS5 is quick to say which few records hold a word, and slow to say it
+ * of many in URI order: it hands candidates back in id order, so a page of
+ * twenty in URI order means reading every candidate first. So there are
+ * two ways to find a page:
+ *
+ *   - ask the engine for its candidates, each with its URI and words,
+ *     then sort them here: about three rows per candidate, wherever in
+ *     the index it is;
+ *   - walk the range in URI order and check each record's words: one row
+ *     per record walked, and it stops at `limit + 1` matches.
+ *
+ * Which is cheaper depends on how many records hold the words, which is
+ * not known before asking: a rare word costs a handful of rows from the
+ * engine and the whole range walking; a word most records hold, with
+ * `limit=20`, the other way round. So both are asked for a little, then
+ * twice as much, until one is done, and the cost stays within a small
+ * factor of the cheaper. (Asking the engine about each record walked
+ * reads no fewer rows and costs far more time: each question decodes
+ * the word's whole list again.)
+ */
+
+import type {
+  Output,
+  ProtocolInterfaceNode,
+  ReceiveResult,
+} from "@bandeira-tech/b3nd-core/types";
+import { IDENTIFIER_PATTERN, isValidIdentifier } from "../identifiers.ts";
+import type { SqliteExecutor } from "../sqlite/mod.ts";
+import { upperBound } from "../template/template.ts";
+import {
+  answerPage,
+  compareUris,
+  isSearch,
+  parseSearchLocator,
+  type SearchLocator,
+} from "./locator.ts";
+import { matchesWords, SearchError, type TextOf, words } from "./text.ts";
+
+/** Written in front of every word, in the index and in each query. */
+export const WORD_MARK = "w";
+
+/**
+ * Letters to `text.ts` that SQLite's Unicode tables take for marks: the
+ * New Tai Lue vowel signs and two Vedic signs, which Unicode made letters
+ * after those tables were cut. The engine would split a word at each of
+ * them. Each is written as a character of the Private Use Area instead,
+ * which the tokenizer always keeps inside a word and which `text.ts` never
+ * keeps in one, so no word of a record can already hold it. (They are not
+ * given as `tokenchars`: that puts them in the SQL text, which not every
+ * driver passes on whole.)
+ */
+const UNSEEN = new Map(
+  [
+    0x19b0,
+    0x19b1,
+    0x19b2,
+    0x19b3,
+    0x19b4,
+    0x19b5,
+    0x19b6,
+    0x19b7,
+    0x19b8,
+    0x19b9,
+    0x19ba,
+    0x19bb,
+    0x19bc,
+    0x19bd,
+    0x19be,
+    0x19bf,
+    0x19c0,
+    0x19c8,
+    0x19c9,
+    0x1cf2,
+    0x1cf3,
+  ].map((point, i) => [
+    String.fromCodePoint(point),
+    String.fromCodePoint(0xe000 + i),
+  ]),
+);
+
+/** The tokenizer of the index. */
+export const TOKENIZER = "unicode61 remove_diacritics 2";
+
+/**
+ * The first walk and the first ask of the engine take this many rows at
+ * least; each round after takes twice as many as the one before.
+ */
+const FIRST_ROUND = 16;
+
+/** Records walked per candidate asked of the engine, in each round. */
+const WALK_RATIO = 3;
+
+/**
+ * True when the database compares text by code point, which the walk in
+ * URI order needs. The same question `SqliteStore` asks.
+ */
+const CODE_POINT_ORDER_SQL =
+  `SELECT (char(255) < char(256) AND char(65535) < char(65536)) AS n`;
+
+interface Tables {
+  docs: string;
+  fts: string;
+  layout: string;
+}
+
+function tables(table: string): Tables {
+  if (!isValidIdentifier(table)) {
+    throw new Error(
+      `ftsSearch: table must match ${IDENTIFIER_PATTERN.source}; got '${table}'`,
+    );
+  }
+  return {
+    docs: `${table}_docs`,
+    fts: `${table}_fts`,
+    layout: `${table}_layout`,
+  };
+}
+
+/**
+ * What an index's rows mean. Raised whenever what is written changes in a
+ * way an older index cannot answer for (scope tokens, at 2): an index of
+ * another layout is refused, not searched, because it would answer
+ * "nothing found" for records it holds.
+ */
+export const FTS_LAYOUT = 2;
+
+/** The statements that make the index's two tables, if they are not there. */
+export function ftsSearchSchema(table: string): string[] {
+  const t = tables(table);
+  return [
+    `CREATE TABLE IF NOT EXISTS "${t.docs}" (id INTEGER PRIMARY KEY, uri TEXT NOT NULL UNIQUE, words TEXT NOT NULL)`,
+    `CREATE VIRTUAL TABLE IF NOT EXISTS "${t.fts}" USING fts5(words, content='', contentless_delete=1, detail=none, tokenize='${TOKENIZER}')`,
+  ];
+}
+
+/**
+ * Make the index's tables. Asked for once, by whoever owns the database.
+ * An index made by an older layout is left as it is, unmarked, so it is
+ * refused until its tables are dropped and it is filled again by
+ * `backfillFts`.
+ */
+export function provisionFtsSearch(
+  executor: SqliteExecutor,
+  table: string,
+): void {
+  const t = tables(table);
+  const had = executor.query(
+    `SELECT name FROM sqlite_master WHERE name IN (?, ?)`,
+    [t.docs, t.layout],
+  ).rows.map((row) => (row as { name: string }).name);
+  const older = had.includes(t.docs) && !had.includes(t.layout);
+  for (const sql of ftsSearchSchema(table)) executor.query(sql);
+  if (older) return;
+  executor.query(
+    `CREATE TABLE IF NOT EXISTS "${t.layout}" (version INTEGER NOT NULL)`,
+  );
+  const marked = executor.query(`SELECT version FROM "${t.layout}"`).rows;
+  if (marked.length === 0) {
+    executor.query(`INSERT INTO "${t.layout}" (version) VALUES (?)`, [
+      FTS_LAYOUT,
+    ]);
+  }
+}
+
+/** Refuse an index whose rows mean something else than this code writes. */
+function checkLayout(executor: SqliteExecutor, t: Tables, who: string): void {
+  let version: unknown;
+  try {
+    version = (executor.query(`SELECT version FROM "${t.layout}"`).rows[0] as
+      | { version?: unknown }
+      | undefined)?.version;
+  } catch {
+    version = undefined;
+  }
+  if (Number(version) !== FTS_LAYOUT) {
+    throw new Error(
+      `${who}: the index in "${t.docs}" has layout ${
+        version ?? "none"
+      }, this code reads layout ${FTS_LAYOUT}; drop its tables, provision again and fill it with backfillFts`,
+    );
+  }
+}
+
+/** A word as the index holds it. */
+export function indexed(word: string): string {
+  let out = WORD_MARK;
+  for (const point of word) out += UNSEEN.get(point) ?? point;
+  return out;
+}
+
+/**
+ * The MATCH expression of a search: each word as a quoted prefix, all of
+ * them required. It is bound as a value, never spliced into SQL, and each
+ * word is quoted, so nothing in it is read as FTS5 syntax.
+ */
+export function matchExpression(terms: string[]): string {
+  return terms.map((term) => `"${indexed(term).replaceAll('"', '""')}"*`)
+    .join(" AND ");
+}
+
+/** Written in front of every scope token; no indexed word starts with it. */
+export const SCOPE_MARK = "s";
+
+/**
+ * The token that stands for a "/"-ended prefix of URIs. A hash, so that a
+ * long prefix is one short token of letters and digits; two prefixes that
+ * share one only widen the candidates, which the range check narrows again.
+ */
+export function scopeToken(prefix: string): string {
+  // cyrb53: 53 bits, spread well enough that a clash is rare and harmless.
+  let h1 = 0xdeadbeef;
+  let h2 = 0x41c6ce57;
+  for (let i = 0; i < prefix.length; i++) {
+    const ch = prefix.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^
+    Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^
+    Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return SCOPE_MARK + (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
+}
+
+/** The text up to and with its last "/", or "" when it holds none. */
+function directory(uri: string): string {
+  return uri.slice(0, uri.lastIndexOf("/") + 1);
+}
+
+/**
+ * One entry of `scope`: a URI prefix, or a template whose holes are whole
+ * segments (`mutable://app/orgs/{org}/{account}/notes/`), which names one
+ * prefix per value of its holes.
+ */
+interface Root {
+  entry: string;
+  /** The literal text before the first hole: where a listing starts. */
+  head: string;
+  /** The prefix of this root that `uri` is under, or null. */
+  under(uri: string): string | null;
+}
+
+const HOLE = /^\{[A-Za-z_][A-Za-z0-9_]*\}$/;
+
+function root(entry: string, who: string): Root {
+  if (typeof entry !== "string") {
+    throw new Error(`${who}: a scope entry must be a string`);
+  }
+  if (!entry.includes("{")) {
+    return {
+      entry,
+      head: entry,
+      under: (uri) => uri.startsWith(entry) ? entry : null,
+    };
+  }
+  const segments = entry.split("/");
+  let pattern = "^";
+  segments.forEach((segment, i) => {
+    if (i > 0) pattern += "/";
+    if (HOLE.test(segment)) pattern += "[^/]+";
+    else if (segment.includes("{") || segment.includes("}")) {
+      throw new Error(
+        `${who}: a hole in a scope template must be a whole segment, like {account}: ${entry}`,
+      );
+    } else pattern += segment.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  });
+  const regex = new RegExp(pattern);
+  return {
+    entry,
+    head: entry.slice(0, entry.indexOf("{")),
+    under: (uri) => regex.exec(uri)?.[0] ?? null,
+  };
+}
+
+export interface FtsSearchOptions {
+  /** The database the index lives in; it may be the one the records live in. */
+  executor: SqliteExecutor;
+  /** What a record says, as its protocol reads it. */
+  textOf: TextOf;
+  /**
+   * What the index covers: URI prefixes, or templates whose holes are whole
+   * segments (`mutable://app/orgs/{org}/{account}/notes/`). Records under
+   * them are indexed. A search is answered only when its literal prefix is
+   * under one of them, and refused otherwise, since what is outside was
+   * never indexed.
+   */
+  scope: string[];
+  /** Name the index's tables start with (see `ftsSearchSchema`). */
+  table: string;
+}
+
+/** One change to the index: new words for a URI, or none. */
+interface Change {
+  uri: string;
+  words: string[] | null;
+}
+
+/** A record as the index holds it. */
+interface Held {
+  id: number;
+  words: string;
+}
+
+/**
+ * The index's two tables, and the one way anything is written to them, so
+ * that `receive` and `backfillFts` index a record alike.
+ */
+function openIndex(options: FtsSearchOptions, who: string) {
+  const { executor, textOf, scope } = options;
+  if (!executor) throw new Error(`${who}: executor is required`);
+  if (typeof textOf !== "function") {
+    throw new Error(`${who}: textOf is required`);
+  }
+  if (!Array.isArray(scope) || scope.length === 0) {
+    throw new Error(`${who}: scope must name at least one URI prefix`);
+  }
+  const t = tables(options.table);
+  const roots = scope.map((entry) => root(entry, who));
+  checkLayout(executor, t, who);
+
+  /**
+   * The prefix of the scope a URI is under, cut back to a "/": the
+   * shallowest one, when it is under more than one. Null when it is under
+   * none.
+   */
+  function base(uri: string): string | null {
+    let out: string | null = null;
+    for (const r of roots) {
+      const prefix = r.under(uri);
+      if (prefix === null) continue;
+      const dir = directory(prefix);
+      if (out === null || dir.length < out.length) out = dir;
+    }
+    return out;
+  }
+
+  /**
+   * The scope tokens of a record: one for each "/"-ended prefix of its URI
+   * from the scope's own prefix down, so a search can ask for the records
+   * under its literal prefix only.
+   */
+  function scopeTokens(uri: string): string[] {
+    const from = base(uri);
+    if (from === null) return [];
+    const out: string[] = [];
+    let at = from.length > 0 ? from.length : uri.indexOf("/") + 1;
+    while (at > 0) {
+      out.push(scopeToken(uri.slice(0, at)));
+      const next = uri.indexOf("/", at);
+      if (next < 0) break;
+      at = next + 1;
+    }
+    return out;
+  }
+
+  /** What the index should hold for a record, as `receive` reads it. */
+  function changeFor(uri: string, payload: unknown): Change {
+    const text = payload === null ? null : textOf(uri, payload);
+    const said = text === null ? [] : words(text);
+    return { uri, words: said.length === 0 ? null : said };
+  }
+
+  /**
+   * Write changes in one transaction. A change that leaves a record's words
+   * as they were writes nothing. `held` says what the index already holds
+   * for some of the URIs (absent from it: ask; `null`: nothing).
+   */
+  function apply(changes: Change[], held?: Map<string, Held | null>): void {
+    executor.transaction((tx) => {
+      for (const { uri, words: next } of changes) {
+        const found = held?.has(uri)
+          ? held.get(uri) ?? undefined
+          : (tx.query(`SELECT id, words FROM "${t.docs}" WHERE uri = ?`, [uri])
+            .rows as unknown as Held[])[0];
+        const joined = next === null ? null : next.join(" ");
+        if (found === undefined && joined === null) continue;
+        if (found !== undefined && found.words === joined) continue;
+        if (found !== undefined) {
+          tx.query(`DELETE FROM "${t.fts}" WHERE rowid = ?`, [found.id]);
+          if (joined === null) {
+            tx.query(`DELETE FROM "${t.docs}" WHERE id = ?`, [found.id]);
+          } else {
+            tx.query(`UPDATE "${t.docs}" SET words = ? WHERE id = ?`, [
+              joined,
+              found.id,
+            ]);
+          }
+        } else {
+          tx.query(`INSERT INTO "${t.docs}" (uri, words) VALUES (?, ?)`, [
+            uri,
+            joined,
+          ]);
+        }
+        if (next !== null) {
+          // The id is taken from the row just written, so no driver has to
+          // hand back what an INSERT made.
+          tx.query(
+            `INSERT INTO "${t.fts}" (rowid, words) SELECT id, ? FROM "${t.docs}" WHERE uri = ?`,
+            [[...next.map(indexed), ...scopeTokens(uri)].join(" "), uri],
+          );
+        }
+      }
+    });
+  }
+
+  let codePointOrder: boolean | undefined;
+  /**
+   * True when the database compares text by code point, which every walk
+   * of the index in URI order needs. Asked once.
+   */
+  function ordersByCodePoint(): boolean {
+    if (codePointOrder === undefined) {
+      try {
+        const row = executor.query(CODE_POINT_ORDER_SQL, []).rows[0] as
+          | { n?: unknown }
+          | undefined;
+        codePointOrder = Number(row?.n) === 1;
+      } catch {
+        codePointOrder = false;
+      }
+    }
+    return codePointOrder;
+  }
+
+  return {
+    executor,
+    scope,
+    roots,
+    t,
+    covers: (uri: string) => base(uri) !== null,
+    base,
+    changeFor,
+    apply,
+    ordersByCodePoint,
+  };
+}
+
+/** Wrap a node so it also answers `?search=` locators from an FTS5 index. */
+export function ftsSearch(
+  inner: ProtocolInterfaceNode,
+  options: FtsSearchOptions,
+): ProtocolInterfaceNode {
+  const index = openIndex(options, "ftsSearch");
+  const { executor, scope, t, covers, changeFor, apply, ordersByCodePoint } =
+    index;
+
+  /**
+   * The URIs that match, in order, after the cursor: `limit + 1` of them
+   * when there is a limit, so the page knows whether more follow.
+   */
+  function find(asked: SearchLocator): string[] {
+    const want = asked.limit === undefined ? Infinity : asked.limit + 1;
+    // The engine is asked only about records under the search's own
+    // prefix, cut back to a "/": every one of them holds that token, since
+    // the prefix is under the scope (see `answer`).
+    const dir = directory(asked.lower);
+    const match = matchExpression(asked.search.terms) +
+      (dir === "" ? "" : ` AND "${scopeToken(dir)}"`);
+    const after = asked.cursor !== undefined &&
+      compareUris(asked.cursor, asked.lower) >= 0;
+    const start = after ? asked.cursor! : asked.lower;
+    const inRange = (uri: string) =>
+      (after ? compareUris(uri, start) > 0 : compareUris(uri, start) >= 0) &&
+      (asked.upper === null || compareUris(uri, asked.upper) < 0);
+    const keep = (uri: string, stored: string) =>
+      asked.inScope(uri) && matchesWords(stored.split(" "), asked.search);
+
+    // The engine's side: candidates in id order, each with its URI and
+    // words, all of them once the engine runs out.
+    const candidates: string[] = [];
+    let lastId = 0;
+    // The walk's side: the range in URI order, every record's words read.
+    const found: string[] = [];
+    let from = start;
+    let strict = after;
+
+    let round = Math.max(FIRST_ROUND, Number.isFinite(want) ? want : 0);
+    for (;;) {
+      const offered = executor.query(
+        `SELECT "${t.fts}".rowid AS id, d.uri AS uri, d.words AS words FROM "${t.fts}" JOIN "${t.docs}" d ON d.id = "${t.fts}".rowid WHERE "${t.fts}" MATCH ? AND "${t.fts}".rowid > ? ORDER BY "${t.fts}".rowid LIMIT ?`,
+        [match, lastId, round],
+      ).rows as { id: number; uri: string; words: string }[];
+      for (const { uri, words: stored } of offered) {
+        if (inRange(uri) && keep(uri, stored)) candidates.push(uri);
+      }
+      if (offered.length < round) {
+        candidates.sort(compareUris);
+        return Number.isFinite(want) ? candidates.slice(0, want) : candidates;
+      }
+      lastId = Number(offered[offered.length - 1].id);
+
+      // A record walked costs one row. A candidate costs about three: its
+      // row in the engine, its row here, and the engine reads again every
+      // candidate it handed back before, on its way past them. So the walk
+      // takes three times as many, and both sides spend alike.
+      const args: unknown[] = [from];
+      let range = `uri ${strict ? ">" : ">="} ?`;
+      if (asked.upper !== null) {
+        range += ` AND uri < ?`;
+        args.push(asked.upper);
+      }
+      args.push(WALK_RATIO * round);
+      const walked = executor.query(
+        `SELECT uri, words FROM "${t.docs}" WHERE ${range} ORDER BY uri LIMIT ?`,
+        args,
+      ).rows as { uri: string; words: string }[];
+      for (const { uri, words: stored } of walked) {
+        if (keep(uri, stored)) {
+          found.push(uri);
+          if (found.length >= want) return found;
+        }
+      }
+      if (walked.length < WALK_RATIO * round) return found;
+      from = walked[walked.length - 1].uri;
+      strict = true;
+      round *= 2;
+    }
+  }
+
+  async function answer(locator: string): Promise<unknown> {
+    const asked = parseSearchLocator(locator);
+    if (index.base(asked.lower) === null) {
+      throw new SearchError(
+        `This index covers ${
+          scope.join(", ")
+        }; ${locator} names records outside it`,
+      );
+    }
+    if (!ordersByCodePoint()) {
+      throw new SearchError(
+        "This database does not compare text by code point, so it cannot walk URIs in the order a search answers in",
+      );
+    }
+    const uris = find(asked);
+    const limit = asked.limit ?? uris.length;
+    const page = uris.slice(0, limit);
+    const more = uris.length > limit;
+    if (asked.rows === "uris") return answerPage(asked, page, more);
+    const records = page.length === 0 ? [] : await inner.read(page);
+    for (const [uri, payload] of records) {
+      if (payload === undefined || payload === null) {
+        throw new SearchError(
+          `${uri} is in the search index and not in the node behind it; the index is out of step`,
+        );
+      }
+    }
+    return answerPage(asked, records as Output[], more);
+  }
+
+  return {
+    async receive(outputs): Promise<ReceiveResult[]> {
+      const results = await inner.receive(outputs);
+      const changes: Change[] = [];
+      outputs.forEach(([uri, payload], i) => {
+        if (!results[i]?.accepted || !covers(uri)) return;
+        changes.push(changeFor(uri, payload));
+      });
+      // The node behind has kept these records. If the index cannot follow,
+      // say so loudly: a quiet failure would leave searches answering what
+      // the records said before.
+      if (changes.length > 0) apply(changes);
+      return results;
+    },
+
+    async read<T = unknown>(locators: string[]): Promise<Output<T>[]> {
+      const passed = locators.filter((locator) => !isSearch(locator));
+      const answers: unknown[] = [];
+      for (const locator of locators) {
+        if (isSearch(locator)) answers.push(await answer(locator));
+      }
+      const through = passed.length > 0 ? await inner.read<T>(passed) : [];
+      let p = 0;
+      let s = 0;
+      return locators.map((locator): Output<T> =>
+        isSearch(locator) ? [locator, answers[s++] as T] : through[p++]
+      );
+    },
+
+    observe: (locators, signal) => inner.observe(locators, signal),
+
+    async status() {
+      const status = await inner.status();
+      return {
+        ...status,
+        details: {
+          ...(status.details ?? {}),
+          search: `read takes ?search= under ${
+            scope.join(", ")
+          }, answered from an FTS5 index`,
+        },
+      };
+    },
+  };
+}
+
+/** Records listed from the node behind, and indexed, per transaction. */
+const BACKFILL_PAGE = 100;
+
+export interface BackfillRun {
+  /** Go on after this URI: the mark a run before this one returned. */
+  from?: string;
+  /**
+   * Stop at the first page boundary after this many records have been
+   * listed. Without it, the run goes to the end.
+   */
+  budget?: number;
+}
+
+export interface BackfillResult {
+  /** The last URI done, to go on from; null once the whole scope is done. */
+  mark: string | null;
+  /** Records listed from the node behind in this run. */
+  records: number;
+}
+
+/**
+ * Bring the index in step with what the node behind holds under `scope`,
+ * for records written before the index was there, or past it.
+ *
+ *     let mark: string | null = null;
+ *     do {
+ *       ({ mark } = await backfillFts(inner, options, { from: mark ?? undefined, budget: 500 }));
+ *     } while (mark !== null);
+ *
+ * It lists the scope through `inner`, a page at a time in code-point order,
+ * and indexes each record as `receive` does: the same `textOf`, nothing
+ * written for words the index already holds. Beside each page it reads
+ * what the index holds over the same stretch of URIs, so a record the
+ * index has and the node behind no longer has is taken out too. Run again
+ * over a scope in step, it writes nothing.
+ *
+ * A run stops after about `budget` records and returns the last URI it
+ * did; a later run given that mark goes on from there, so a Durable
+ * Object can do it from an alarm, a budget at a time. Records written
+ * through the wrapper meanwhile are indexed by `receive` as usual.
+ */
+export async function backfillFts(
+  inner: ProtocolInterfaceNode,
+  options: FtsSearchOptions,
+  run: BackfillRun = {},
+): Promise<BackfillResult> {
+  const index = openIndex(options, "backfillFts");
+  const { executor, roots, t } = index;
+  const budget = run.budget ?? Infinity;
+  if (budget !== Infinity && (!Number.isInteger(budget) || budget < 1)) {
+    throw new Error(
+      `backfillFts: budget must be a whole number above 0: ${budget}`,
+    );
+  }
+  if (!index.ordersByCodePoint()) {
+    throw new Error(
+      "backfillFts: this database does not compare text by code point, so it cannot walk URIs in order",
+    );
+  }
+  // Each prefix once, none inside another, in order: then every record in
+  // scope is under exactly one of them, and they follow one another. A
+  // template is listed from its literal head, and what is listed is indexed
+  // only where the scope covers it.
+  const heads = [...new Set(roots.map((r) => r.head))];
+  const prefixes = heads
+    .filter((p) => !heads.some((q) => q !== p && p.startsWith(q)))
+    .sort(compareUris);
+  for (const prefix of prefixes) {
+    if (/[*?#{]/.test(prefix)) {
+      throw new Error(
+        `backfillFts: ${prefix} holds a character a listing reads as a wildcard, so it cannot be listed as itself`,
+      );
+    }
+  }
+
+  let mark = run.from ?? null;
+  let records = 0;
+  for (const prefix of prefixes) {
+    let after: string | null = null;
+    if (mark !== null) {
+      if (mark.startsWith(prefix)) after = mark;
+      else if (compareUris(mark, prefix) > 0) continue;
+    }
+    const end = upperBound(prefix);
+    for (;;) {
+      if (records >= budget) return { mark, records };
+      const params = new URLSearchParams({
+        fn: "find",
+        limit: String(Math.min(BACKFILL_PAGE, budget - records)),
+      });
+      if (after !== null) params.set("cursor", after);
+      const listing = `${prefix}**?${params}`;
+      const [[, answer]] = await inner.read([listing]);
+      if (!Array.isArray(answer) || answer.length === 0) {
+        throw new Error(
+          `backfillFts: ${listing} was not answered with a page`,
+        );
+      }
+      const slot = answer[answer.length - 1] as [string, { next?: unknown }];
+      const rows = (answer.slice(0, -1) as Output[]).filter(([uri]) =>
+        uri.startsWith(prefix) &&
+        (after === null || compareUris(uri, after) > 0)
+      );
+      const done = rows.length === 0 || slot?.[1]?.next === null;
+
+      // What the index holds over the stretch this page covers: from where
+      // the page starts to its last row, or to the end of the prefix.
+      const args: unknown[] = [after ?? prefix];
+      let range = `uri ${after === null ? ">=" : ">"} ?`;
+      if (!done) {
+        range += ` AND uri <= ?`;
+        args.push(rows[rows.length - 1][0]);
+      } else if (end !== null) {
+        range += ` AND uri < ?`;
+        args.push(end);
+      }
+      const heldRows = executor.query(
+        `SELECT id, uri, words FROM "${t.docs}" WHERE ${range}`,
+        args,
+      ).rows as unknown as (Held & { uri: string })[];
+      const held = new Map<string, Held | null>();
+      for (const { id, uri, words } of heldRows) held.set(uri, { id, words });
+
+      const changes: Change[] = [];
+      const listed = new Set<string>();
+      for (const [uri, payload] of rows) {
+        listed.add(uri);
+        if (!held.has(uri)) held.set(uri, null);
+        changes.push(
+          index.covers(uri)
+            ? index.changeFor(uri, payload)
+            : { uri, words: null },
+        );
+      }
+      for (const { uri } of heldRows) {
+        if (!listed.has(uri)) changes.push({ uri, words: null });
+      }
+      index.apply(changes, held);
+
+      records += rows.length;
+      if (rows.length > 0) {
+        mark = rows[rows.length - 1][0];
+        after = mark;
+      }
+      if (done) break;
+    }
+  }
+  return { mark: null, records };
+}
