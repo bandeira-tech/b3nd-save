@@ -42,7 +42,10 @@ deno task arena --port=8790            # dashboard: http://127.0.0.1:8790/
 deno task arena --scale=5 --port=8790  # 5× the orgs
 deno task arena --suite=strategies --port=8790  # the routing strategies
 deno task nested && deno task arena --move=nested --port=8790  # nested bytes
+deno task nested-large && deno task arena --move=nested-large --port=8790
+deno task arena --suite=reshard --move=nested-large   # live moves (round 4)
 deno run -A driver/report.ts results/<run>.json   # tables from a run
+deno run -A driver/medians.ts results/round4/reshard-dual-s1-r*.json  # medians
 ```
 
 Knobs (all flags): `--scale` (orgs = 2 × scale), `--duration` (s live, 240),
@@ -51,7 +54,10 @@ per app every 250 ms), `--probe-ms`, `--fail-ms` (15000), `--deadline-ms` (2000,
 a read's wait on Elasticsearch or Neo4j), `--timeout-ms` (10000),
 `--engines=fts5,es,neo4j`, `--es-refresh=true|false|wait_for`, `--b0=on|off`,
 `--failures=on|off`, `--fifth=on|off`, `--hold=on` (keep it up after the run),
-`--suite=engines|strategies`, `--move=released|nested`. A run writes
+`--suite=engines|strategies|reshard`, `--move=released|nested|nested-large`,
+`--move-mode=dual|catchup`, `--around-ms` (30000, the checker's window before
+and after each move), `--move-page` (500 rows per page), `--cleanup=on` (remove the run's own
+`/tmp/arena/<run>` once its results are written). A run writes
 `results/<run>.json`; the run drops its Elasticsearch indexes when it ends.
 
 ## The world
@@ -524,14 +530,16 @@ keystrokes still answered in full. A rig that answered per locator, as
 `fix/search-partial` does for a node, would turn "nothing" into "everything but
 notes", as A shows. Two more things the rig taught:
 
-- `await rig.receive(...)` is an unsettled ack, by design in b3nd-core: it
-  resolves when the rig's pipeline has accepted the write, and the routes to the
-  nodes settle in the background, their outcomes reported as events on the
-  operation handle. A writer that takes that ack as "stored" loses a write to a
-  dead node without knowing (52 targets came out wrong in a first run that did).
-  The arena's rig uses the core API for the settled outcome: it awaits
-  `op.settled`, listens for `route:error` on the handle, and refuses what a
-  route refused, so the writer tries again (`b/rig.ts`).
+- `receive` is fire-and-forget, and that is the contract: `await
+  rig.receive(...)` resolves when the rig's pipeline has accepted the write and
+  promises nothing about settlement; the routes to the nodes settle in the
+  background, reported as events on the operation handle. A sender that needs
+  to know confirms with `read` or `observe`. The arena's first run took the
+  pipeline ack as "stored", which it never claimed to be, and 52 targets came
+  out wrong after a node was killed. The arena's writers now wait for the
+  handle's events and resend what a route refused (`b/rig.ts`): a shortcut of
+  the arena's, not something `receive` owes. Round 4's moves confirm by reading
+  the destination back.
 - A stalled node holds every read that reaches it until the client's 10 s
   timeout, on A as on B; A still shows the other apps when the timeout fires.
 
