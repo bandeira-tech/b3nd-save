@@ -242,10 +242,13 @@ when it throws (`ctx.storage.transactionSync` on a Durable Object); nested calls
 must join the outer transaction.
 
 Out of step either way, a search that asks for rows (`format=records`) and finds
-a URI the store no longer has throws
-`… is in the search index and not in the node behind it; the index is out of step`.
-`backfillFts` over the scope repairs both directions: it indexes what the store
-has and the index lacks, and takes out what the index has and the store lacks.
+a URI the store no longer has skips that row and asks the index again after it,
+so the page still holds `limit` rows when that many follow. Behind a follower
+that is the ordinary case, not a fault: the store took a delete the index has
+not followed yet. A search for URIs reads no rows, so it can still name such a
+URI until the delete is followed. `backfillFts` over the scope repairs both
+directions: it indexes what the store has and the index lacks, and takes out
+what the index has and the store lacks.
 
 ### Durable Objects
 
@@ -395,8 +398,11 @@ const options = {
   executor,
   index: "notes-search",
   textOf: jsonText, // the protocol's TextOf; see PROTOCOLS.md
+  covers: () => true, // the URIs it holds: a declaration's covers, or all
   store: records, // where rows are read from
   refresh: false as const, // the follower already answers late; write fast
+  page: 256, // hits asked of the engine per search per round
+  deadlineMs: 2_000, // the most a read may take; see "A stalled engine"
 };
 const search = elasticsearchSearch(options);
 
@@ -430,10 +436,52 @@ follower.lag(); // { pending, oldestPendingMs, sweeping, inStep, … }
 await follower.stop(); // on shutdown
 ```
 
-`neo4jSearch({ executor, textOf, store })` mounts the same way, with a
-`Neo4jExecutor` (`run(cypher, params)`, for example over the Query API at
-`/db/neo4j/query/v2`), `provisionNeo4jSearch(executor)` for its constraints, and
-`backfill: (run) => backfillNeo4j(records, search, run)`.
+`neo4jSearch({ executor, space, covers, textOf, store, page, deadlineMs })`
+mounts the same way, with a `Neo4jExecutor` (`run(cypher, params, { signal })`,
+for example over the Query API at `/db/neo4j/query/v2`),
+`provisionNeo4jSearch(executor)` for its constraints, and
+`backfill: (run) => backfillNeo4j(records, search, run)`. `space` names the
+index's own part of the graph: every doc, word and folder it writes carries it,
+and it reads nothing else, so one Neo4j holds an index per declaration (name it
+from the declaration's key) and `dropNeo4jSpace(executor, space, batch)` takes
+one out. A graph written before spaces holds docs no search reads: wipe it,
+provision again and fill each index.
+
+`covers` is required on both, and says which URIs the index holds: a write to
+any other URI is accepted and sends nothing to the engine. Before it, a node
+kept for one app sent a delete for every other app's write, and Elasticsearch
+keeps a tombstone for each (an index of 9,340 notes held 28,815 deleted docs
+after its first fill in the arena).
+
+### Filling only what an index covers
+
+A backfill reads what its listing names. Bound to the follower's prefix, an
+index of one app reads every app's records under it. `coversReach(covers)` is
+the listings a declaration's records can be in: each template from its literal
+prefix (`literalScope`, cut back to a "/"), through a glob of the rest (`{var}`
+is `*`, the last segment `**`), so `mutable://app/orgs/{org}/{space}/notes/{id}`
+is read as `mutable://app/orgs/` and `*/*/notes/**`. The SQLite store pushes the
+glob down as a `LIKE`, so the other apps' records are skipped there and never
+read into the process. `backfillReach` walks several reaches as one run with one
+mark, so it takes a follower's runs as they are:
+
+```ts
+const reach = coversReach(declared.declaration.covers);
+const backfill = (run: FollowRun) =>
+  backfillReach(
+    reach,
+    run,
+    (r, step) =>
+      backfillElasticsearchSearch(records, options, { ...r, ...step }),
+  );
+```
+
+`backfillElasticsearchSearch` and `backfillNeo4j` take the glob as `glob`, and
+`backfillFts` reads its `scope` the same way (a template entry through its
+glob). Each still brings the index in step over every stretch it lists, and
+takes out what it holds that the listing left out. What it lists and does not
+cover sends nothing to the engine, unless the index held it before (it was
+indexed under other covers), and then it is taken out.
 
 Every knob is required; none has a default. The follower:
 
@@ -627,11 +675,12 @@ before those fields existed refuses every write until they are added
 `backfillElasticsearchSearch` has rewritten its docs, or until it is made again
 and backfilled.
 
-`neo4jSearch({ executor, textOf, store })` mounts the same way (with `timeOf`, a
-`time` property on each doc), with a `Neo4jExecutor` (`run(cypher, params)`, for
-example over the Query API at `/db/neo4j/query/v2`),
-`provisionNeo4jSearch(executor)` for its constraints, and
-`backfillNeo4j(records, search, { prefix, from, budget })` to repair it.
+`neo4jSearch({ executor, space, covers, textOf, store, page, deadlineMs })`
+mounts the same way (with `timeOf`, a `time` property on each doc), with a
+`Neo4jExecutor` (`run(cypher, params, { signal })`, for example over the Query
+API at `/db/neo4j/query/v2`), `provisionNeo4jSearch(executor)` for its
+constraints, and `backfillNeo4j(records, search, { prefix, from, budget })` to
+repair it.
 
 What to know before running one:
 
@@ -645,8 +694,9 @@ What to know before running one:
 - **A write the search node has not taken is not findable** until the follower
   hands it on (seconds), or, for a write the follower could not observe, until a
   sweep or a backfill repairs it. A record the node still holds after the store
-  dropped it is not answered as a row (rows come from the store); a URIs-only
-  answer can still name it until the delete is followed.
+  dropped it is not answered as a row (rows come from the store): the row is
+  skipped and the page filled from what follows. A URIs-only answer can still
+  name it until the delete is followed.
 - **A batch is one round trip.** An omnibar's read of one search locator per
   root (each checked by the door) is one `_msearch` or one Cypher statement per
   round, and each locator keeps its own `limit` and `cursor`.
@@ -663,7 +713,69 @@ What to know before running one:
 - **A ranked search reads every match in scope.** URI order stops at
   `limit + 1`; `relevance` and `recent` score or sort every match first. A dense
   word costs what its matches cost, whatever the `limit`.
+- **`page` and `deadlineMs` are required.** `page` is how many hits a search
+  asks the engine for per round (the measures here ran 256; Elasticsearch takes
+  at most 10,000). `deadlineMs` bounds a read; see below.
 - Measured numbers for both: [`README.md`](README.md#measured).
+
+### A stalled engine
+
+An engine can stop answering while its node stays up: a paused container, a long
+garbage collection, a full disk. Measured with Neo4j paused, a read with no
+deadline waited until the caller gave up (10 s), and while it waited every
+locator of the read, for every app, was held with it.
+
+`deadlineMs` bounds that wait. It covers the whole read: every round asked of
+the engine and the store read for rows. Each locator is answered in its own
+slot, as soon as its own answer is whole; at the deadline:
+
+- every search already answered keeps its answer;
+- every other search is refused in its slot, with the payload
+  `{ refused: { code: "deadline", message, waitingOn } }`, where `waitingOn` is
+  the engine (`Neo4j`, `Elasticsearch (index notes)`) or `the store`. The read
+  itself answers: one `200` over HTTP, the other slots as they are (see
+  [`PROTOCOLS.md`](PROTOCOLS.md#a-searchs-answer-or-its-refusal));
+- the request in flight is handed an aborted `AbortSignal`
+  (`Neo4jExecutor.run(cypher, params, { signal })`,
+  `ElasticsearchSearchExecutor.msearch(index, bodies, { signal })`). An executor
+  that passes it to `fetch` stops the request there; one that ignores it is not
+  waited for, its late answer is dropped, and no further round is asked.
+
+A failure is refused the same way, in the slots it touched and no others
+(`code: "engine"` or `"store"`, with `waitingOn` and the error's message):
+
+- **Neo4j**: plain and ranked searches are separate statements, so one may fail
+  or stall while the other answers. A search for URIs is answered as soon as the
+  graph has answered it; a store that stalls or fails holds back only the
+  searches for rows.
+- **Elasticsearch**: one `_msearch` per round carries every search, so a failed
+  or stalled `_msearch` refuses every search still going; an error in one of its
+  responses (a shard refusing one query) refuses that search alone. Searches for
+  URIs are answered before the round's store read.
+- **`declaredSearch`**: each index's layer is read apart, so one index's engine
+  failing, or stalling past its node's deadline, leaves the other indexes'
+  answers and the plain reads as they are. A layer that throws (an operator's
+  own node) has its searches refused (`engine`, waiting on `the index layer`),
+  unless what it threw says the caller's locator is wrong (`INVALID_URI`): that
+  throws the read.
+- **FTS5, postings, scan**: a search the engine (`FTS5`) or the node behind
+  fails is refused in its slot. Postings ask the node behind for every search of
+  a read at once, so a failure of that one read refuses each of them; a plain
+  locator beside them is read apart, and its failure throws.
+
+Choose `deadlineMs` from what the caller waits. An omnibar that sends a read per
+keystroke and drops answers older than the last keystroke wants a deadline under
+its own patience, well above the engine's p95 (the omnibar measures put every
+engine under 50 ms p95 at 50 locators on the small fixture, and Neo4j at up to 1
+s p50 on the large one; see [`README.md`](README.md#omnibar)).
+
+A node that cannot be reached at all still throws: its transport failed, and
+there is no slot to answer in. A rig that routes one `read` to several nodes
+fails the batch when any of them throws (`Rig.read` waits on every route with
+`Promise.all`); see [`PROTOCOLS.md`](PROTOCOLS.md#behind-a-rig).
+
+FTS5, postings and scan have no deadline: they answer in the process, from the
+database beside it, and a stalled SQLite stalls the process, not a request.
 
 ## Where the index lives
 
@@ -702,9 +814,12 @@ Owner isolation stays the door's job. What the wrappers refuse on their own
 follows from what they index, not from who asks (see
 [`README.md`](README.md#doors)).
 
-A search that finds nothing answers an empty page. A refused search answers
-`400` with `INVALID_URI`. A door that wants a miss and a wall to read alike maps
-its own refusals to an empty answer.
+A search that finds nothing answers an empty page. A search the caller got wrong
+throws `SearchError`, `400` with `INVALID_URI`, and the whole read with it. A
+search the node cannot answer now (an engine down, an index filling or not
+served) is refused in its own slot
+([`PROTOCOLS.md`](PROTOCOLS.md#a-searchs-answer-or-its-refusal)). A door that
+wants a miss and a wall to read alike maps its own refusals to an empty answer.
 
 ## What to watch
 
@@ -712,7 +827,11 @@ its own refusals to an empty answer.
   `postings` for `indexing`) naming its scope.
 - Errors from `receive` under `ftsSearch`: the index did not follow a write.
   Repair with `backfillFts`.
-- `… the index is out of step` from a search: the same, seen from the read side.
+- Refusals in search slots (`isSearchRefusal`), by `code`: `deadline` and
+  `engine` many in a row with the node up is a stalled or failing engine,
+  `waitingOn` says which (see [A stalled engine](#a-stalled-engine)); `store` is
+  the node behind; `filling` and `unserved` are an index's state, as `status()`
+  shows it.
 - `… has layout …, this code reads layout 2`: a new version met an old index.
   Rebuild it.
 - Rows read and written per search and per write, at the node that serves them
@@ -723,6 +842,10 @@ its own refusals to an empty answer.
   node will never take shows here as an age that only grows.
 
 ## Not covered yet
+
+- A route that cannot be reached, behind a rig. `Rig.read` rejects the whole
+  read when one route's node throws; settling each route apart is a change to
+  b3nd-core (see [`PROTOCOLS.md`](PROTOCOLS.md#behind-a-rig)).
 
 - Ranked orders beyond `relevance` and `recent`: "nearest in time to a moment"
   for events is not built (see [`README.md`](README.md#another-order-later)).

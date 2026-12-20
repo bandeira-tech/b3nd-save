@@ -2,6 +2,125 @@
 
 ## Unreleased
 
+### Changed — search: batches share their work, fills read what they cover
+
+What the search arena measured: FTS5 answered an omnibar's batch locator by
+locator, Neo4j read a word's edges once per locator that went from them, a
+declaration's fill read every record in the store, and Neo4j held every
+declaration in one graph.
+
+- `ftsSearch` answers a batch with shared work. Each search word is looked up
+  once per batch in the index's vocabulary (`{table}_vocab`, FTS5's `fts5vocab`,
+  which `provisionFtsSearch` now makes) and asked by name when it starts at most
+  `EXPANSION` words, so FTS5 no longer merges a prefix's lists in memory once
+  per locator. Each round is one statement for every locator, and the rows of
+  every page are one read of the node behind. An index provisioned before is
+  refused until `provisionFtsSearch` runs again.
+- `neo4jSearch` reads each word's edges once per round for every locator that
+  goes from them, handing each doc to the locators of its folder (`dir`, kept on
+  each doc). A locator whose walk gave way weighs its share of that read against
+  the docs left in its range: it walks the rest when they are fewer, and a long
+  range walks twice as far each round before it turns to the words. Walks order
+  by `space`, then `key`, the order of the index they seek.
+- `neo4jSearch` takes `space` (required): every doc, word and folder carries it,
+  so one Neo4j holds an index per declaration, and `dropNeo4jSpace` takes one
+  out. The constraints are now per space; `provisionNeo4jSearch` drops the old
+  ones. A graph written before holds docs no search reads: wipe it and fill
+  again.
+- `elasticsearchSearch` and `neo4jSearch` take `covers` (required): a write to a
+  URI outside it sends nothing to the engine. Their backfills take a `glob`
+  below the prefix, send nothing for what they list and do not cover unless the
+  index held it, and Neo4j's writes only what changed.
+- `coversReach(covers)` and `scopeReach(scope)` name what a fill lists: each
+  template from its literal prefix, through a glob of its holes. `backfillReach`
+  walks several of them with one mark, as a follower's runs. `backfillFts` reads
+  its scope that way.
+- **Refusals in a shared batch.** A failure is refused only in the slots it
+  belongs to (`engine`, `store`, `deadline`). FTS5: a word whose vocabulary
+  lookup fails refuses the searches that hold it; a shared statement that fails
+  is asked again for each search alone, since SQLite does not say which part
+  failed; a failed read of every page's rows is read again page by page. Neo4j:
+  a round's statement holds every search still going and the shared word reads
+  with them, and Neo4j does not say whose part failed, so on a failure each
+  search goes on alone and is refused only if its own statement fails, inside
+  the same deadline. The deadline covers the shared rounds.
+- `searchConformance` also asks batches (`batches`, 12 by default): several
+  searches in one read, each paged on its own.
+
+### Changed — search: one locator's failure is that locator's
+
+b3nd-core's `read` answers one slot per locator and leaves what a slot holds to
+the client: "anything else … is encoded in the payload per the client's
+convention" (`ProtocolRead`). Search now has that convention.
+
+- **A refusal payload.** A search the node cannot answer now is answered in its
+  own slot with `{ refused: { code, message, waitingOn? } }`, never an array,
+  where an answer always is. Codes: `deadline`, `engine`, `store`, `unserved`,
+  `filling`. `isSearchRefusal`, `searchRefusal`, `SearchRefusal`,
+  `SearchRefusalCode` and `SEARCH_REFUSAL_CODES` are exported. Documented in
+  `PROTOCOLS.md`.
+- **What still throws.** A locator the node could never answer as configured:
+  the caller's grammar (`SearchError`, `INVALID_URI`: no words, an undeclared
+  `x-order`, a malformed `name@version`, `unnamed: "refuse"`, outside an FTS5
+  scope, rows with no store) and the operator's mistakes. A plain locator's
+  failure throws as before. A refusal is a search slot's convention only.
+- **Every node, and `declaredSearch`.** `neo4jSearch` (plain and ranked
+  statements apart; URIs answered before rows are read), `elasticsearchSearch`
+  (an error in one `_msearch` response refuses that search alone; URIs answered
+  before the round's store read), `ftsSearch`, `postingSearch` and `searchable`
+  refuse a failing search in its slot. `declaredSearch` refuses an index filling
+  (`filling`) or not served, never or retired (`unserved`), in its slot, where
+  it threw `SearchError` for the whole read; it reads each layer apart, and a
+  layer that throws has its own searches refused (`engine`) unless what it threw
+  is `INVALID_URI`.
+- **The deadline refuses slots, not the read.** At `deadlineMs`, searches
+  already answered keep their answers and the rest are refused with
+  `code: "deadline"` and `waitingOn`. `SearchDeadlineError`, added on this
+  branch and never released, is gone.
+- `searchable` sends the locators it passes through in a read of their own,
+  beside the searches' first round, where it sent them in the same read.
+- Over b3nd-move HTTP (0.21.0, checked) a refusal is that slot's JSON payload in
+  a `200`.
+- Not covered: behind a b3nd-core `Rig`, a route whose node throws (cannot be
+  reached) still rejects the whole read (`Promise.all`); that is a core change.
+
+### Changed — search: a deadline on engine reads, deleted rows skipped
+
+Measured in the search arena: with Neo4j paused, a read of many locators hung
+until the client's 10 s timeout; and FTS5 and Neo4j refused a whole read when a
+row they found had been deleted from the store and not yet followed.
+
+- **`deadlineMs` is required** on `neo4jSearch` and `elasticsearchSearch`: the
+  most a read may take, its engine rounds and its store read together. Past it
+  the read is refused with `SearchDeadlineError` (exported), whose message and
+  `waitingOn` name what it waited on (`Neo4j`, `Elasticsearch (index …)`, or
+  `the store`). It has no `code`: a node failing, not a refused locator.
+- The request in flight is aborted: `Neo4jExecutor.run` and
+  `ElasticsearchSearchExecutor.msearch` take a third argument,
+  `{ signal?: AbortSignal }`, that fires at the deadline. An executor that
+  ignores it is not waited for, and no further round is asked.
+- **The whole read is refused, not one locator.** b3nd-core's `read` answers one
+  `Output` per locator and has no per-locator failure (`ProtocolRead`: a failure
+  throws; `Rig.read`: "every Output is a success"). So one engine's stall or
+  throw still fails every locator of the read it was asked in, within the
+  deadline now rather than without end. A failure that stays one locator's waits
+  on a per-locator error shape in the grammar.
+- **`page` is required** on `neo4jSearch` and `elasticsearchSearch`; it
+  defaulted to 256. Elasticsearch refuses a `page` above 10,000 rather than
+  lowering it.
+- **A row the index names and the store no longer holds is skipped** by
+  `ftsSearch` and `neo4jSearch`, as `elasticsearchSearch` already did, instead
+  of refusing the read as "out of step". The node asks again after it, so a page
+  holds `limit` rows when that many follow and its cursor is its last row. A
+  search for URIs reads no rows, so it can still name such a URI until the
+  delete is followed.
+- `postingSearch` skipped such a row but did not ask again: a page whose every
+  row was gone ended the paging (`next: null`) with rows still to come. It now
+  fills the page as the others do.
+
+Breaking, for the prototype on this branch: every `neo4jSearch` and
+`elasticsearchSearch` call needs `page` and `deadlineMs`.
+
 ### Added — search: index declarations taken while the node runs
 
 A node that serves many tenants gets index declarations as apps are installed,

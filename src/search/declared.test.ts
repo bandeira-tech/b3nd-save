@@ -50,6 +50,13 @@ import { searchConformance } from "./conformance.ts";
 import { searchable } from "./scan.ts";
 import { fetchExecutor } from "../../tests/helpers/elasticsearch-search-executor.ts";
 import { jsonText, SearchError } from "./text.ts";
+import { isSearchRefusal, type SearchRefusal } from "./refusal.ts";
+
+/** The refusal in a slot, or a failure naming what the slot holds. */
+function refusalIn(payload: unknown): SearchRefusal["refused"] {
+  assert(isSearchRefusal(payload), `not a refusal: ${JSON.stringify(payload)}`);
+  return payload.refused;
+}
 
 const encoder = new TextEncoder();
 const json = (value: unknown) => encoder.encode(JSON.stringify(value));
@@ -235,9 +242,12 @@ function esOptions(
     executor,
     index: esIndexFor(run, d.key),
     textOf: d.textOf,
+    covers: d.covers,
     timeOf: d.timeOf ?? undefined,
     store: records,
     refresh: "wait_for",
+    page: 256,
+    deadlineMs: 30_000,
   };
 }
 
@@ -337,22 +347,35 @@ for (const way of WAYS) {
     const { node, close } = await way.make([appA, appB], "refuse");
     try {
       await node.receive(notes);
-      for (
-        const index of ["app-c.notes@1", "app-a.notes@2", "app-a.notes@01"]
-      ) {
-        await assertRejects(
-          () => uris(node, `${NOTES}{id}?search=dent&x-search.index=${index}`),
-          SearchError,
-          index === "app-a.notes@01" ? "name@version" : "does not serve",
+      // An index it does not serve is refused in the search's own slot:
+      // the node's state, not the caller's grammar.
+      for (const index of ["app-c.notes@1", "app-a.notes@2"]) {
+        const refused = refusalIn(
+          await uris(node, `${NOTES}{id}?search=dent&x-search.index=${index}`),
         );
+        assertEquals(refused.code, "unserved");
+        assert(refused.message.includes("does not serve"), refused.message);
+        // It says what it does serve.
+        assert(refused.message.includes("app-a.notes@1, app-b.notes@1"));
       }
+      // Beside a search it serves, in the same read: that one answers.
+      const [[, refusedSlot], [, served]] = await node.read([
+        `${NOTES}{id}?search=dent&x-search.index=app-c.notes@1`,
+        `${NOTES}{id}?search=dent&x-search.index=app-b.notes@1`,
+      ]);
+      assertEquals(refusalIn(refusedSlot).code, "unserved");
+      assertEquals(served, [`${NOTES}1`]);
+      // A key that is not name@version is the caller's grammar: it throws,
+      // and refuses the whole read.
       const error = await assertRejects(
         () =>
-          uris(node, `${NOTES}{id}?search=dent&x-search.index=app-a.notes@2`),
+          node.read([
+            `${NOTES}{id}?search=dent&x-search.index=app-a.notes@01`,
+            `${NOTES}{id}?search=dent&x-search.index=app-b.notes@1`,
+          ]),
         SearchError,
+        "name@version",
       );
-      // It says what it does serve.
-      assert(error.message.includes("app-a.notes@1, app-b.notes@1"));
       assertEquals((error as SearchError).code, "INVALID_URI");
       // A search that names no index, where the node refuses those.
       await assertRejects(
@@ -547,11 +570,9 @@ for (const way of WAYS) {
       // app-a declares version 2. It gets an index of its own, filling.
       const d2 = await node.declare(appA2);
       assertEquals(d2.key, "app-a.notes@2");
-      const filling = await assertRejects(
-        () => ask("app-a.notes@2"),
-        SearchError,
-        "is filling",
-      );
+      const filling = refusalIn(await ask("app-a.notes@2"));
+      assertEquals(filling.code, "filling");
+      assert(filling.message.includes("is filling"), filling.message);
       assert(filling.message.includes("never part-filled"), filling.message);
       assert(filling.message.includes("it serves app-a.notes@1"));
       // Version 1 answers as before meanwhile.
@@ -569,12 +590,12 @@ for (const way of WAYS) {
       // Version 1 retired: a reader still asking for it is refused, told
       // it is retired, and never answered under version 2.
       await node.retire("app-a.notes@1");
-      const gone = await assertRejects(
-        () => ask("app-a.notes@1"),
-        SearchError,
-        "which is retired; it serves app-a.notes@2",
+      const gone = refusalIn(await ask("app-a.notes@1"));
+      assertEquals(gone.code, "unserved");
+      assert(
+        gone.message.includes("which is retired; it serves app-a.notes@2"),
+        gone.message,
       );
-      assertEquals((gone as SearchError).code, "INVALID_URI");
       // Writes still reach version 2, through the layer that stood on 1.
       await node.receive([
         [`${NOTES}6`, json({ title: "x", body: "", tags: ["travel"] })],
@@ -688,11 +709,16 @@ for (const way of WAYS) {
         assertEquals(status.filling, {
           "app-a.notes@1": { mark: `${NOTES}2`, records: 2 },
         });
-        await assertRejects(
-          () =>
-            uris(node, `${NOTES}{id}?search=dent&x-search.index=app-a.notes@1`),
-          SearchError,
-          `filling (2 records listed, at ${NOTES}2)`,
+        const filling = refusalIn(
+          await uris(
+            node,
+            `${NOTES}{id}?search=dent&x-search.index=app-a.notes@1`,
+          ),
+        );
+        assertEquals(filling.code, "filling");
+        assert(
+          filling.message.includes(`filling (2 records listed, at ${NOTES}2)`),
+          filling.message,
         );
       }
       await fillAll(node, d.key, made.run(d, 2));
@@ -719,10 +745,11 @@ for (const way of WAYS) {
       // The unnamed default retired: a bare search is refused, not sent
       // to another index.
       await node.retire("app-b.notes@1");
-      await assertRejects(
-        () => uris(node, `${NOTES}{id}?search=dent`),
-        SearchError,
-        "which is retired; it serves app-a.notes@1",
+      const gone = refusalIn(await uris(node, `${NOTES}{id}?search=dent`));
+      assertEquals(gone.code, "unserved");
+      assert(
+        gone.message.includes("which is retired; it serves app-a.notes@1"),
+        gone.message,
       );
       status = (await node.status()).details as Record<string, unknown>;
       assertEquals(status.retired, ["app-b.notes@1"]);
@@ -955,17 +982,10 @@ async function conformsAfterLiveFill(
       let fill: Promise<void> | null = null;
       let filling = false;
       const refusedNow = async () => {
-        try {
-          await node.read([
-            `${CORPUS_ROOT}acme/{account}/notes/{id}?search=ana&x-search.index=${CORPUS_KEY}`,
-          ]);
-          return false;
-        } catch (e) {
-          if (e instanceof SearchError && e.message.includes("is filling")) {
-            return true;
-          }
-          throw e;
-        }
+        const [[, answer]] = await node.read([
+          `${CORPUS_ROOT}acme/{account}/notes/{id}?search=ana&x-search.index=${CORPUS_KEY}`,
+        ]);
+        return isSearchRefusal(answer) && answer.refused.code === "filling";
       };
       return {
         async write(outputs) {
@@ -1114,4 +1134,125 @@ Deno.test({
       console.log(`seed ${seed}: ${JSON.stringify(seen)}`);
     }
   },
+});
+
+// ── one read, one index failing ─────────────────────────────────────
+
+/**
+ * A node serving app-a from Elasticsearch, whose `_msearch` does what
+ * `engine` says, and app-b by scanning. Its records are the notes.
+ */
+async function twoEngines(
+  engine: "stall" | "fail",
+  layerB?: (below: ProtocolInterfaceNode) => ProtocolInterfaceNode,
+) {
+  const records = await memoryNode();
+  await records.receive(notes);
+  const signals: (AbortSignal | undefined)[] = [];
+  const executor: ElasticsearchSearchExecutor = {
+    createIndex: () => Promise.resolve("created"),
+    bulk: (_index, ops) => Promise.resolve(ops.map(() => ({ status: 200 }))),
+    msearch(_index, _bodies, options) {
+      signals.push(options?.signal);
+      return engine === "stall"
+        ? new Promise(() => {})
+        : Promise.reject(new Error("connect ECONNREFUSED 127.0.0.1:9200"));
+    },
+  };
+  const node = await declaredSearch(records, {
+    declarations: [appA, appB],
+    decoders: {},
+    ledger: memoryLedger(),
+    unnamed: "refuse",
+    layer: (below, d) =>
+      d.key === "app-a.notes@1"
+        ? inFront(
+          below,
+          elasticsearchSearch({
+            executor,
+            index: "app-a-notes",
+            textOf: d.textOf,
+            covers: d.covers,
+            store: records,
+            refresh: false,
+            page: 256,
+            deadlineMs: 150,
+          }),
+        )
+        : layerB?.(below) ?? scanLayer(below, d),
+  });
+  return { node, signals };
+}
+
+const BOTH = [
+  `${NOTES}{id}?search=dent&x-search.index=app-a.notes@1`,
+  `${NOTES}{id}?search=dent&x-search.index=app-b.notes@1`,
+  `${NOTES}1`,
+  `${NOTES}{id}?search=tue&x-search.index=app-a.notes@1&limit=2`,
+];
+
+Deno.test("declaredSearch: one index's engine stalls; the other index and the plain read answer, and its searches are refused at the deadline", async () => {
+  const { node, signals } = await twoEngines("stall");
+  const began = performance.now();
+  const answers = await node.read(BOTH);
+  const took = performance.now() - began;
+  assert(took >= 140 && took < 2_000, `answered after ${took} ms`);
+  assertEquals(answers.map(([l]) => l), BOTH);
+  for (const i of [0, 3]) {
+    const refused = refusalIn(answers[i][1]);
+    assertEquals(refused.code, "deadline");
+    assertEquals(refused.waitingOn, "Elasticsearch (index app-a-notes)");
+  }
+  // app-b says "dent" in titles only: note 1.
+  assertEquals(answers[1][1], [`${NOTES}1`]);
+  assert(answers[2][1] instanceof Uint8Array);
+  // One _msearch for app-a's two searches, aborted at the deadline.
+  assertEquals(signals.length, 1);
+  assert(signals[0]?.aborted);
+});
+
+Deno.test("declaredSearch: one index's engine fails; its searches are refused with code engine, the rest answer", async () => {
+  const { node } = await twoEngines("fail");
+  const answers = await node.read(BOTH);
+  for (const i of [0, 3]) {
+    const refused = refusalIn(answers[i][1]);
+    assertEquals(refused.code, "engine");
+    assert(refused.message.includes("ECONNREFUSED"), refused.message);
+  }
+  assertEquals(answers[1][1], [`${NOTES}1`]);
+  assert(answers[2][1] instanceof Uint8Array);
+});
+
+Deno.test("declaredSearch: a layer that throws refuses its own searches; one that finds a locator wrong throws the read", async () => {
+  // A layer of the operator's own that throws where it should refuse.
+  const throwing = (error: Error) =>
+  (
+    below: ProtocolInterfaceNode,
+  ): ProtocolInterfaceNode => ({
+    receive: (outputs) => below.receive(outputs),
+    read: <T = unknown>(locators: string[]) =>
+      locators.some(isSearch) ? Promise.reject(error) : below.read<T>(locators),
+    observe: (locators, signal) => below.observe(locators, signal),
+    status: () => below.status(),
+  });
+  const failing = await twoEngines(
+    "fail",
+    throwing(new Error("the layer is down")),
+  );
+  const answers = await failing.node.read(BOTH);
+  const refused = refusalIn(answers[1][1]);
+  assertEquals(refused.code, "engine");
+  assertEquals(refused.waitingOn, "the index layer");
+  assert(refused.message.includes("the layer is down"), refused.message);
+  assert(answers[2][1] instanceof Uint8Array);
+
+  const strict = await twoEngines(
+    "fail",
+    throwing(new SearchError("this layer finds the locator wrong")),
+  );
+  await assertRejects(
+    () => strict.node.read(BOTH),
+    SearchError,
+    "finds the locator wrong",
+  );
 });

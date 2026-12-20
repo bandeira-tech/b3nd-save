@@ -31,7 +31,7 @@
  *     B3ND_ES_URL=http://127.0.0.1:9200 B3ND_NEO4J_URL=http://127.0.0.1:7477 \
  *       deno run -A tests/search-omnibar-measure.ts [runs] \
  *       [--only=scan,fts5,fts5-prefixes,postings,elasticsearch,neo4j] [--batches=1,5,20,50] \
- *       [--json=<file>] [--org=typical]
+ *       [--json=<file>] [--org=typical] [--roles=name,topic,date,rare] [--reuse]
  *
  * A strategy whose URL is not set is skipped. The Elasticsearch index is
  * `omni-search-measure`, made and deleted here; the Neo4j database the URL
@@ -91,6 +91,7 @@ const ALL = [
 const ONLY = (flag("only") ?? ALL.join(",")).split(",");
 const BATCHES = (flag("batches") ?? "1,5,20,50").split(",").map(Number);
 const JSON_OUT = flag("json");
+const REUSE = Deno.args.includes("--reuse");
 const ES_URL = Deno.env.get("B3ND_ES_URL");
 const NEO4J_URL = Deno.env.get("B3ND_NEO4J_URL");
 const ES_INDEX = "omni-search-measure";
@@ -252,6 +253,7 @@ interface Sequence {
   role: string;
   keys: string[];
 }
+const ROLES = flag("roles")?.split(",");
 const SEQUENCES: Sequence[] = [
   { role: "name", keys: typing(nameOf).slice(0, 5) },
   {
@@ -260,7 +262,7 @@ const SEQUENCES: Sequence[] = [
   },
   { role: "date", keys: typing("2026-03") },
   { role: "rare here, dense elsewhere", keys: typing(ELSEWHERE) },
-];
+].filter((s) => ROLES === undefined || ROLES.some((r) => s.role.startsWith(r)));
 
 /** The grants of an omnibar, in the order a batch takes them. */
 interface Shape {
@@ -553,8 +555,8 @@ if (ONLY.includes("elasticsearch")) {
     const executor: ElasticsearchSearchExecutor = {
       createIndex: es.createIndex,
       bulk: es.bulk,
-      async msearch(index, bodies) {
-        const out = await es.msearch(index, bodies);
+      async msearch(index, bodies, options) {
+        const out = await es.msearch(index, bodies, options);
         rounds++;
         for (const r of out) if (r.profile) iterated += iteratedBy(r.profile);
         return out;
@@ -566,8 +568,11 @@ if (ONLY.includes("elasticsearch")) {
       executor,
       index: ES_INDEX,
       textOf,
+      covers: () => true,
       store: client,
       refresh: false,
+      page: 256,
+      deadlineMs: 60_000,
     });
     for (let i = 0; i < corpus.length; i += 500) {
       const results = await node.receive(bytes(corpus.slice(i, i + 500)));
@@ -632,18 +637,28 @@ if (ONLY.includes("neo4j")) {
     let rounds = 0;
     let dbHits = 0;
     const executor: Neo4jExecutor = {
-      async run(cypher, params) {
+      async run(cypher, params, options) {
         rounds++;
-        if (!profiling) return http.run(cypher, params);
+        if (!profiling) return http.run(cypher, params, options);
         const run = await http.profile(cypher, params);
         dbHits += run.dbHits;
         return run.rows;
       },
     };
     await provisionNeo4jSearch(http);
-    await http.wipe();
-    const node = neo4jSearch({ executor, textOf, store: client });
-    for (let i = 0; i < corpus.length; i += 500) {
+    // `--reuse`: the graph holds this fixture already (a run before this
+    // one wrote it, with this layout); measure without writing it again.
+    if (!REUSE) await http.wipe();
+    const node = neo4jSearch({
+      executor,
+      space: "omnibar",
+      covers: () => true,
+      textOf,
+      store: client,
+      page: 256,
+      deadlineMs: 60_000,
+    });
+    for (let i = 0; !REUSE && i < corpus.length; i += 500) {
       const results = await node.receive(bytes(corpus.slice(i, i + 500)));
       if (!results.every((r) => r.accepted)) throw new Error("not written");
     }

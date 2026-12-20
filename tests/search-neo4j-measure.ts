@@ -188,8 +188,8 @@ let profiling = false;
 let dbHits = 0;
 let rounds = 0;
 const executor: Neo4jExecutor = {
-  async run(cypher, params) {
-    if (!profiling) return http.run(cypher, params);
+  async run(cypher, params, options) {
+    if (!profiling) return http.run(cypher, params, options);
     const run = await http.profile(cypher, params);
     dbHits += run.dbHits;
     rounds++;
@@ -200,7 +200,16 @@ const executor: Neo4jExecutor = {
 const memory = new MemoryStore();
 await memory.provisionEntity(memory.entitySupport(BYTES_ENTITY));
 const store = new SaveClient(mapToBytes, BYTES_ENTITY, memory);
-const search = neo4jSearch({ executor, textOf: jsonText, timeOf, store });
+const search = neo4jSearch({
+  executor,
+  space: "measure",
+  covers: () => true,
+  textOf: jsonText,
+  timeOf,
+  store,
+  page: 256,
+  deadlineMs: 60_000,
+});
 
 const encoder = new TextEncoder();
 const bytes = (o: Output[]): Output<Uint8Array>[] =>

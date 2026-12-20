@@ -35,10 +35,12 @@ import type {
   Output,
   ProtocolInterfaceNode,
 } from "@bandeira-tech/b3nd-core/types";
+import { describeError, searchRefusal } from "./refusal.ts";
 import type { OrderedKeys } from "../template/seek.ts";
 import { upperBound } from "../template/template.ts";
 import {
   answerPage,
+  askedAfter,
   compareUris,
   isSearch,
   parseSearchLocator,
@@ -520,7 +522,8 @@ export function postingSearch(
     if (pending.length > 0) yield* verify();
   }
 
-  const search = async (s: SearchLocator, segs: string[]) => {
+  /** The page of URIs a search names, and whether more follow it. */
+  const find = async (s: SearchLocator, segs: string[]) => {
     const keys = options.keys(node);
     const want = s.limit === undefined ? Infinity : s.limit + 1;
     const found: string[] = [];
@@ -536,11 +539,30 @@ export function postingSearch(
     }
     const more = s.limit !== undefined && found.length > s.limit;
     const shown = s.limit === undefined ? found : found.slice(0, s.limit);
+    return { shown, more };
+  };
+
+  const search = async (s: SearchLocator, segs: string[]) => {
+    let { shown, more } = await find(s, segs);
     if (s.rows === "uris") return answerPage(s, shown, more);
-    const records = shown.length > 0 ? await node.read(shown) : [];
-    const rows = records.filter(([, payload]) =>
-      payload !== undefined && payload !== null
-    );
+    // A row the postings name and the node no longer holds (a delete made
+    // past `indexing`, or one a follower has not handed on) is skipped, and
+    // the postings are asked again after it for as many rows as were
+    // skipped, so the page holds `limit` rows whenever that many follow
+    // and its cursor is its last row.
+    const rows: Output[] = [];
+    let at = s;
+    for (;;) {
+      const records = shown.length > 0 ? await node.read(shown) : [];
+      let skipped = 0;
+      for (const row of records) {
+        if (row[1] === undefined || row[1] === null) skipped++;
+        else rows.push(row);
+      }
+      if (skipped === 0 || !more) break;
+      at = askedAfter(at, { uri: shown[shown.length - 1], key: null }, skipped);
+      ({ shown, more } = await find(at, segs));
+    }
     return answerPage(s, rows, more);
   };
 
@@ -548,15 +570,29 @@ export function postingSearch(
     receive: (outputs) => inner.receive(outputs),
 
     async read<T = unknown>(locators: string[]): Promise<Output<T>[]> {
-      const answers: (Promise<unknown> | null)[] = locators.map((locator) => {
+      // A wrong search refuses the whole read, before anything is asked.
+      const asks = locators.map((locator) => {
         if (!isSearch(locator)) return null;
         const s = parseSearchLocator(locator);
         const segs = covered(c, s);
         if (segs === null) return null;
         // Postings are read in URI order and keep no key to rank by.
         refuseOrder(s, [], "postingSearch");
-        return search(s, segs);
+        return { s, segs };
       });
+      // Each search in its own slot: postings and rows both come from the
+      // node behind, and a search it fails is refused there.
+      const answers: (Promise<unknown> | null)[] = asks.map((ask) =>
+        ask === null
+          ? null
+          : search(ask.s, ask.segs).catch((e) =>
+            searchRefusal(
+              "store",
+              `postingSearch: the node behind failed: ${describeError(e)}`,
+              "the node behind",
+            )
+          )
+      );
       const passed = locators.filter((_, i) => answers[i] === null);
       const through = passed.length > 0 ? inner.read<T>(passed) : [];
       const [rest, ...found] = await Promise.all([through, ...answers]);

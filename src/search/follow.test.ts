@@ -875,6 +875,7 @@ Deno.test({
         executor,
         index,
         textOf,
+        covers: () => true,
         store,
         // A search right after a catch-up must see what was handed on, so
         // each `_bulk` refreshes before it answers. `"wait_for"` would also
@@ -884,6 +885,8 @@ Deno.test({
         // between its pages), so `"wait_for"` made this test take minutes,
         // which looked like a hang. `true` takes a few ms per `_bulk`.
         refresh: true,
+        page: 256,
+        deadlineMs: 30_000,
       };
       const search = elasticsearchSearch(options);
       return {
@@ -924,7 +927,15 @@ Deno.test({
     const neo4jRig: MakeRig = async (textOf) => {
       await executor.wipe();
       const store = await memoryStore();
-      const search = neo4jSearch({ executor, textOf, store });
+      const search = neo4jSearch({
+        executor,
+        space: "follow",
+        covers: () => true,
+        textOf,
+        store,
+        page: 256,
+        deadlineMs: 30_000,
+      });
       return {
         store,
         search,
