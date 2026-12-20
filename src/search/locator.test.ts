@@ -3,6 +3,7 @@ import {
   answerPage,
   compareUris,
   isSearch,
+  literalScope,
   parseSearchLocator,
 } from "./locator.ts";
 import { SearchError } from "./text.ts";
@@ -102,4 +103,38 @@ Deno.test("compareUris - code-point order", () => {
   // U+FFFF sorts below U+10000 by code point, above it in UTF-16.
   assertEquals(compareUris("￿", "\u{10000}") < 0, true);
   assertEquals("￿" < "\u{10000}", false);
+});
+
+Deno.test("literalScope - what a door judges a locator by", () => {
+  assertEquals(
+    literalScope("mutable://a/orgs/o/u1/notes/7"),
+    "mutable://a/orgs/o/u1/notes/7",
+  );
+  assertEquals(
+    literalScope("mutable://a/orgs/o/u1/notes/{id}?search=x&limit=2"),
+    "mutable://a/orgs/o/u1/notes/",
+  );
+  // A hole in the owner's place leaves the org as the scope, which a door
+  // that admits only her root refuses.
+  assertEquals(
+    literalScope("mutable://a/orgs/o/{account}/notes/{id}?search=x"),
+    "mutable://a/orgs/o/",
+  );
+  assertEquals(
+    literalScope("mutable://a/orgs/o/u{n}/notes/{id}"),
+    "mutable://a/orgs/o/u",
+  );
+  assertEquals(
+    literalScope("mutable://a/orgs/o/u1/**?fn=find&search=x"),
+    "mutable://a/orgs/o/u1/",
+  );
+  assertEquals(
+    literalScope("mutable://a/orgs/o/u*/notes?fn=ls"),
+    "mutable://a/orgs/o/",
+  );
+  // A cursor in the query does not move the scope.
+  assertEquals(
+    literalScope("mutable://a/o/u1/{id}?cursor=mutable://a/o/u2/9"),
+    "mutable://a/o/u1/",
+  );
 });
