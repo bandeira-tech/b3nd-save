@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Changed — search: the last defaults and unbounded waits
+
+- **`page` is required** on `searchable` (records asked of the node behind per
+  read) and `postingSearch` (keys asked per question), as it already was on
+  `elasticsearchSearch` and `neo4jSearch`. Both defaulted to 256; a missing or
+  meaningless `page` (not a whole number from 1) now throws when the node is
+  made.
+
 ### Changed — search: batches share their work, fills read what they cover
 
 What the search arena measured: FTS5 answered an omnibar's batch locator by

@@ -495,7 +495,7 @@ for (let i = 0; i < corpus.length; i += 500) {
 if (ONLY.includes("scan")) {
   await measure({
     strategy: "scan (ordered SQLite store)",
-    node: searchable(client, { textOf, ordered: true }),
+    node: searchable(client, { textOf, ordered: true, page: 256 }),
     meter: main.meter,
   });
 }
@@ -541,7 +541,7 @@ if (ONLY.includes("postings")) {
   }
   await measure({
     strategy: "postings, heads 1,2,3 + words",
-    node: postingSearch(inner, { ...layout, keys: nodeKeys }),
+    node: postingSearch(inner, { ...layout, keys: nodeKeys, page: 256 }),
     meter: p.meter,
   });
 }

@@ -265,7 +265,7 @@ Deno.test("my search node holds to the search contract", async () => {
       await store.provisionEntity(store.entitySupport(BYTES_ENTITY));
       const node = searchable(
         new SaveClient(mapToBytes, BYTES_ENTITY, store),
-        { textOf },
+        { textOf, page: 256 },
       );
       return {
         write: async (outputs) => {

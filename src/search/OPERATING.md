@@ -49,7 +49,7 @@ const records = new SaveClient(mapToBytes, BYTES_ENTITY, store);
 const node = searchable(records, {
   textOf: jsonText, // the protocol's TextOf; see PROTOCOLS.md
   ordered: true, // the memory store lists in code-point order
-  page: 256, // records asked of the store per read (the default)
+  page: 256, // records asked of the store per read: required, no default
 });
 
 const [[, uris]] = await node.read([
@@ -317,7 +317,7 @@ const layout: PostingLayout = {
   words: true, // a list per whole word
 };
 const writer = indexing(records, { ...layout, textOf: jsonText });
-const reader = postingSearch(records, { ...layout, keys: nodeKeys });
+const reader = postingSearch(records, { ...layout, keys: nodeKeys, page: 256 });
 
 await writer.receive([
   ["mutable://app/accounts/ana/notes/1", new TextEncoder().encode('"dentist"')],
@@ -329,6 +329,8 @@ const [[, uris]] = await reader.read([
 
 - Writes go through `indexing`, reads through `postingSearch`. A search
   `postingSearch` does not cover passes to the node behind, which refuses it.
+- `page` is required: the most keys `postingSearch` asks the node behind for in
+  one question (the measures here ran 256). It has no default.
 - With `heads: []` and `words: true`, a six-word note writes about 7 outputs.
   Adding heads `[1, 2, 3]` makes short prefixes cheap and a save about 22
   outputs. Each output is a store row.

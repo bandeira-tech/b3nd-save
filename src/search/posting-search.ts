@@ -7,6 +7,7 @@
  *       root: "mutable://app/orgs/{org}/~search/notes",
  *       heads: [1, 2, 3],
  *       keys: nodeKeys,
+ *       page: 256,
  *     });
  *     await node.read([
  *       "mutable://app/orgs/acme/{account}/notes/{id}?search=dent%20tue&limit=20",
@@ -66,8 +67,11 @@ export interface PostingSearchOptions extends PostingLayout {
    * store's own seek. Keys answered out of order are refused.
    */
   keys: (node: ProtocolInterfaceNode) => OrderedKeys;
-  /** Most keys asked for in one question. Default 256. */
-  page?: number;
+  /**
+   * Most keys asked for in one question. Required, a whole number from 1:
+   * the measures here ran 256.
+   */
+  page: number;
   /**
    * Keys asked for when a list is first read and after a jump. Default
    * 4, which read about as few keys as 1 and took fewer round trips in
@@ -383,7 +387,14 @@ export function postingSearch(
 ): ProtocolInterfaceNode {
   const c = compileLayout(options);
   const node = coalesce(inner);
-  const page = Math.max(1, options.page ?? 256);
+  const page = options.page;
+  if (!Number.isInteger(page) || page < 1) {
+    throw new Error(
+      `postingSearch: page is required, the most keys asked for in one question, a whole number from 1; got ${
+        String(page)
+      }`,
+    );
+  }
   const first = Math.min(page, Math.max(1, options.firstPage ?? 4));
   const heads = options.heads;
 

@@ -121,7 +121,7 @@ function subject(
   keys: (node: ProtocolInterfaceNode) => OrderedKeys,
 ) {
   const writer = indexing(inner, { ...layout, textOf });
-  const reader = postingSearch(inner, { ...layout, keys });
+  const reader = postingSearch(inner, { ...layout, keys, page: 256 });
   return {
     writer,
     reader,
@@ -376,10 +376,15 @@ Deno.test("postings - blinded: found by the key holder, unreadable by the node",
       ...layout,
       blind: keyed("guess"),
       keys: nodeKeys,
+      page: 256,
     });
     const [[, none]] = await other.read([SEARCH + "dent"]);
     assertEquals(none, []);
-    const clear = postingSearch(t.node, { ...BY_ACCOUNT, keys: nodeKeys });
+    const clear = postingSearch(t.node, {
+      ...BY_ACCOUNT,
+      keys: nodeKeys,
+      page: 256,
+    });
     const [[, nothing]] = await clear.read([SEARCH + "dent"]);
     assertEquals(nothing, []);
     // A leaf of the other kind is refused, not read as no words.
@@ -572,12 +577,31 @@ Deno.test("postings - a scope with no scheme, routed by its first segment", asyn
   }
 });
 
+Deno.test("postings - postingSearch takes page, with no default", async () => {
+  const inner = await memoryNode();
+  for (const page of [undefined, 0, -1, 1.5, NaN, Infinity, "256"]) {
+    assertThrows(
+      () =>
+        postingSearch(
+          inner,
+          { ...BY_ACCOUNT, keys: nodeKeys, page } as unknown as Parameters<
+            typeof postingSearch
+          >[1],
+        ),
+      Error,
+      "postingSearch: page is required",
+      String(page),
+    );
+  }
+  postingSearch(inner, { ...BY_ACCOUNT, keys: nodeKeys, page: 1 });
+});
+
 Deno.test("postings - backfillPostings indexes what was written past it, and takes out the deleted", async () => {
   const store = await memoryNode();
   const textOf = jsonText;
   const layout = BY_ACCOUNT;
   const writer = indexing(store, { ...layout, textOf });
-  const reader = postingSearch(store, { ...layout, keys: nodeKeys });
+  const reader = postingSearch(store, { ...layout, keys: nodeKeys, page: 256 });
   const notes = "mutable://app/orgs/acme/u1/notes/";
   const find = async (words: string) => {
     const [[, uris]] = await reader.read([

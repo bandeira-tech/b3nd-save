@@ -823,7 +823,7 @@ const postingsRig: MakeRig = async (textOf) => {
   const options = { ...BY_ORG, textOf };
   return {
     store,
-    search: postingSearch(store, { ...BY_ORG, keys: nodeKeys }),
+    search: postingSearch(store, { ...BY_ORG, keys: nodeKeys, page: 256 }),
     lanes: ["acme", "beta", "c"].map((org) => {
       const prefix = `mutable://app/orgs/${org}/`;
       return {
