@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+### Added — search: index declarations taken while the node runs
+
+A node that serves many tenants gets index declarations as apps are installed,
+so `declaredSearch` now takes them while it runs, not only at mount.
+
+- `declare(d)` adds one. Its index is built by `layer`, put on top of the stack
+  and **filling**: writes reach it at once, and a search naming it is refused
+  (`SearchError`, `400`) with how far the fill stands, never answered from a
+  part-filled index. There is no answer-with-state mode: an unpaged answer has
+  no slot to carry it, and a flag a reader can miss is a quiet partial answer.
+- `fill(key, run)` runs one step of the fill, `run(from)` being the strategy's
+  backfill bound by the operator. The step that answers `mark: null` serves the
+  index. While a step runs, writes to URIs the declaration covers wait for it,
+  and it waits for writes already going: without that, a step could index a
+  record's old text over a write's new text (the conformance check under
+  concurrent writes catches it).
+- `retire(key)` takes an index out of the stack at once; a reader still naming
+  it is refused and told it is retired. It resolves once nothing that began
+  before is still using the index.
+- `indexes()`, and `status()` (`details.filling`, `details.retired` beside
+  `details.indexes`), show each index's state, hash, mark and records.
+- **A version is never rewritten.** `declarationHash(d)` is the SHA-256 of the
+  declaration's canonical JSON. The node records it in a `ledger` (required:
+  `{ recorded(key), record(key, hash) }`) the first time it serves a key, and
+  refuses that key with another hash from then on, at mount or at `declare`.
+
+Breaking, for the prototype on this branch: `declaredSearch` is async, takes
+`ledger`, and accepts `declarations: []`.
+
 ### Added — search: ranked orders, an extension a node declares
 
 A search may ask for `x-order=relevance` or `x-order=recent`. The answer holds

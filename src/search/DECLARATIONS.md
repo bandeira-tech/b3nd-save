@@ -2,7 +2,9 @@
 
 Status: proposal on `feat/search-declare`. Prototype in
 [`declaration.ts`](declaration.ts) (the interpreter) and
-[`declared.ts`](declared.ts) (the node that serves declarations).
+[`declared.ts`](declared.ts) (the node that serves declarations). A node takes
+declarations at mount and while it runs (`feat/search-declare-live`; see
+[Declarations while running](#declarations-while-running)).
 
 ## The ask
 
@@ -116,8 +118,9 @@ follows the `x-<ns>.<key>` extension grammar of [`src/url.ts`](../url.ts):
 mutable://app/accounts/ana/notes/{id}?search=dent&limit=20&x-search.index=app-a.notes@1
 ```
 
-`declaredSearch(records, { declarations, decoders, layer, unnamed })` serves
-several declarations:
+`await declaredSearch(records, { declarations, decoders, layer, unnamed, ledger })`
+serves several declarations, the ones given at mount and the ones it takes while
+running:
 
 - **Served.** The param is stripped and the search goes to that declaration's
   own index. The cursor slot of the answer names the index again, so the next
@@ -126,6 +129,11 @@ several declarations:
   over b3nd-move), and the error names what the node does serve:
   `This node does not serve the index app-a.notes@2; it serves app-a.notes@1, app-b.notes@1`.
   A malformed `name@version` is refused the same way.
+- **Filling.** An index declared while running is refused until its fill
+  completes, and the refusal says how far the fill stands:
+  `This node does not serve the index app-a.notes@2 yet: it is filling (120 records listed, at mutable://app/accounts/ana/notes/3), and is answered once its fill completes, never part-filled; it serves app-a.notes@1`.
+- **Retired.**
+  `This node does not serve the index app-a.notes@1, which is retired; it serves app-a.notes@2. …`
 - **On a locator that is not a search.** The param is refused.
 - **On a node that serves no declarations.** Every plain strategy (`searchable`,
   `ftsSearch`, `elasticsearchSearch`, `neo4jSearch`, `postingSearch`) refuses a
@@ -256,32 +264,180 @@ not being there.
 A change to `covers`, `except`, `decode`, `text` or `time` is a new version,
 written at a new URI. The old version is left in place.
 
-1. The operator mounts both: `declarations: [v1, v2]`. v2 gets an index of its
-   own (a table named from `app-a.notes@2`), so v1 keeps answering exactly as
-   before.
-2. The operator fills v2 from what the store holds:
-   `backfillFts(records,
-   { …, textOf: v2.textOf, table: … })`, a budget at a
-   time. New writes reach both indexes meanwhile.
+1. The operator declares v2 on the running node: `await node.declare(v2)`. v2
+   gets an index of its own (a table named from `app-a.notes@2`), filling, so v1
+   keeps answering exactly as before. New writes reach both indexes from then
+   on.
+2. The operator fills v2 from what the store holds, a run at a time:
+   `await node.fill("app-a.notes@2", (from) => backfillFts(records, { …, textOf: v2.textOf, table: … }, { from, budget: 500 }))`,
+   until a run answers `mark: null`. Then v2 is served.
 3. Readers move to `x-search.index=app-a.notes@2` at their own pace. Old and new
    are served side by side, and each answers under its own contract.
-4. The operator retires v1 by unmounting it and dropping its table. A reader
-   still asking for `@1` is then refused, and the refusal names `@2`. That
-   reader is never quietly answered under v2.
+4. The operator retires v1: `await node.retire("app-a.notes@1")`, then drops its
+   table. A reader still asking for `@1` is then refused, and the refusal says
+   it is retired and names `@2`. That reader is never quietly answered under v2.
 
-Readers and writers never meet a mixed index: a version's index is either being
-filled (a known window, the same as `backfillFts` today) or complete.
-`declared.test.ts` runs this against FTS5.
+Readers and writers never meet a mixed index: a version's index is either
+filling (and refused) or complete. `declared.test.ts` runs this against scan,
+FTS5 and, when `B3ND_ES_URL` is set, Elasticsearch.
+
+## Declarations while running
+
+A node that serves many tenants gets declarations when a person installs an app,
+at run time and per org. Remounting a shared node per install does not work. So
+`declaredSearch` answers a node with four more methods:
+
+| method           | what it does                                                                                                                                                                                                                      |
+| ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `declare(d)`     | Checks `d` (`interpret`), refuses it if its key is declared here already or if the ledger holds another hash for it, builds its layer with `layer`, puts it on top, filling. Answers the `Interpreted`, for binding the backfill. |
+| `fill(key, run)` | Runs one step of the fill: `run(from)` is the strategy's backfill, bound by the operator, from where the last step stopped. The mark it answers is kept; `null` serves the index.                                                 |
+| `retire(key)`    | Takes the index out of the stack at once, filling or served. Resolves when nothing that began before is still reading or writing through it, so the operator may drop it then.                                                    |
+| `indexes()`      | Every index the node knows, `{ key, state, hash, mark, records }`.                                                                                                                                                                |
+
+`status()` shows the same to a reader: `details.indexes` (served),
+`details.filling` (`{ key: { mark, records } }`) and `details.retired`.
+
+### An index is filling, then serving, then retired
+
+```
+declare ──► filling ──fill…fill(mark: null)──► serving ──retire──► retired
+               └───────────────retire──────────────────────────────►┘
+```
+
+- **Filling.** Writes reach the index from the moment `declare` resolves. What
+  the store held before is brought in by `fill`, a step at a time; a follower
+  can drive the steps too (below). Searches naming it are refused.
+- **Serving.** The step whose run answers `mark: null` checks the content hash
+  against the ledger, records it the first time the key is served, and serves
+  the index.
+- **Retired.** The index is out of the stack: the layer above it now stands on
+  the layer below it, so writes skip it and searches naming it are refused. A
+  retired key may be declared again (under the hash it was served with, if it
+  ever was) and fills again from the head.
+
+Declarations given at mount are served at once: the operator vouches their
+indexes are filled. Their hashes are checked and recorded too.
+
+### Adding them: an explicit method, not records the node follows
+
+There were two ways in: a method on the node, or declaration records the node
+follows under a prefix the operator names. The prototype takes the method:
+
+- **It is the primitive.** Following a prefix is `followStore` with a target
+  whose `receive` calls `declare` for each declaration record it is handed. That
+  is composition, which belongs in the operator's code or an SDK, not in this
+  package (no auto-wiring, no sugar). The other way round does not work: a node
+  that only follows records cannot be told "declare this now" by an install flow
+  that must wait for the answer.
+- **An install has a caller who needs the answer.** `declare` is refused when
+  the version was rewritten, when a decoder is missing, or when the key is
+  declared already. An install flow can show that refusal to the person
+  installing. A record followed from the store has already been written by the
+  time the node reads it, and the node has no one to answer.
+- **Retiring has no natural record.** A version is never rewritten and the old
+  one is left in place, so a declaration record does not go away when the app
+  stops using it. Retiring by deleting it would make a missing record mean "stop
+  serving", and a store that lost a record would retire an index.
+- **Followed records see only what observe sees.** A store here is observed only
+  through the `SaveClient` its writers write through; a declaration written by
+  another process is found only by a sweep.
+
+Declarations stay data either way: the app writes the record, and the operator's
+install flow reads it, `parseDeclaration`s it and calls `declare`.
+`declared.test.ts` ("a ledger kept as records") does exactly that.
+
+### While filling: refused, not answered with the state
+
+A search naming a filling index is refused, always. There is no knob, because
+only one behaviour is offered:
+
+- **An unpaged answer has nowhere to carry a state.** A template search without
+  `limit` answers a plain list of URIs, with no cursor slot. Flagging the state
+  would change the answer's shape, and a search changes which rows come back,
+  never their shape (`conformance.ts`).
+- **A flag a reader can miss is a quiet partial answer.** The driver of this
+  work is "never quietly partial". A refusal cannot be mistaken for an answer.
+- **The reader has a way on.** The refusal names the indexes served, so a reader
+  can ask under the previous version meanwhile, and says how far the fill
+  stands; `status()` shows the same.
+
+### A fill step holds back the writes it covers
+
+While a fill step runs, a write to a URI the declaration covers waits for it,
+and the step waits for writes already going before it reads the store. Writes to
+other URIs do not wait. Without this, a step could read a record, a write could
+change it and index the new text, and the step would then index the old text
+over it: a stale index that no later step repairs. The conformance check under
+concurrent writes (`declared.test.ts`) finds exactly that when the hold is taken
+out. A write waits at most one step, so the operator sizes `budget` to the pause
+it accepts (on FTS5, a run of 500 took at most 36 ms; see
+[`OPERATING.md`](OPERATING.md#filling-an-index-for-records-already-held)).
+
+### A version is never rewritten: the content hash
+
+`declarationHash(d)` is `sha256:` and the hex SHA-256 of the declaration's
+canonical JSON (keys sorted), after `parseDeclaration`. The order of keys and
+the spacing of the record do not count; any change to what it says does.
+
+The node records the hash in the `ledger` the first time it serves a key (at
+mount, or when its fill completes), and from then on refuses a declaration with
+that key and another hash, at mount or at `declare`:
+
+```
+app-a.notes@1 was first served as sha256:9f…; this declaration hashes sha256:41…. A version is never rewritten: declare app-a.notes@2
+```
+
+`ledger` is required: `{ recorded(key), record(key, hash) }`. Without it, a
+restarted node, or a second node, would take a rewritten version as new. Over
+the data layer it is one record per key under a prefix the operator owns; a
+ledger shared by several nodes should refuse to overwrite a key. A version
+declared and retired before it was ever served records nothing.
+
+### After a restart
+
+A node keeps its states in memory. On the way up the operator mounts the
+declarations it knows were filled, and declares again the ones that were
+filling. Those fill again from the head, not from the last mark: a write made
+while the node was down may lie before the mark, and a fill from the head finds
+it (the same reasoning as a follower's sweep, in [`follow.ts`](follow.ts)). A
+fill over an index that is nearly in step writes little.
+
+### Filling with a follower
+
+A follower can drive the fill instead, since its sweep is a fill. Its `backfill`
+runs the strategy's backfill inside `node.fill(key, …)` while the index is
+filling, ignores the `from` the node hands it (the follower keeps its own mark),
+and gives the backfill's `{ mark, records }` back to the follower. Once the node
+answers `serving`, it calls the strategy's backfill directly. Start the follower
+at the head (`mark: null`), so the first run answering `mark: null` ends a whole
+sweep. The follower is then the only writer of the index, so the layer must not
+index on its own `receive`. Changes the follower saw during the sweep are
+drained after it, so the index serves with the follower's usual lag (`lag()`).
+This wiring is not exported and not tested.
+
+### Per tenant: not built
+
+A declaration's `covers` are templates over every tenant
+(`mutable://app/orgs/{org}/…`), so one index per version serves all of them, and
+the door keeps each reader to its own literal scope. A second org installing the
+same app version finds the key declared already and needs nothing more.
+
+Serving a declaration only for the root that installed it would mean one index
+per (key, root): a `root` beside the key in `declare`, `covers` narrowed to URIs
+under that root, a search routed by its `literalScope` to the root that holds
+it, and a table named from both. It is not built: routing would need a second
+key everywhere a key goes (the refusal, the cursor slot, `status()`), and the
+door already gives the isolation that matters. Build it if one org must be able
+to hold an index another org's records never enter.
 
 ## What is not built
 
 - **No exported adapter for nodes beside the store.** Elasticsearch is tested
   live through a test-local one; Neo4j is not tested as a layer.
-- **Declarations are taken at mount (a limit of this prototype, not of the
-  contract).** A node that serves many tenants takes declarations as apps are
-  installed, at run time. The shape that fits: a declaration added while running
-  gets an index in a filling state until its backfill completes, and while
-  filling a search naming it is refused, or answered with the filling state
-  visible, never quietly partial. Not built.
+- **Per-tenant indexes.** One index per declaration version serves every tenant;
+  see [Per tenant: not built](#per-tenant-not-built).
+- **A follower driving the fill** is described above and not tested as a layer.
+- **States live in memory.** After a restart the operator mounts what was served
+  and declares again what was filling; the node does not keep its states itself.
 - **Postings.** `indexing` takes a `TextOf` and would take `declared.textOf`,
   but it is not shown as a layer.
