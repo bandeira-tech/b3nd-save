@@ -325,3 +325,11 @@ if (d.reshard?.length) {
     );
   }
 }
+
+if (d.neo4jWarm && Object.keys(d.neo4jWarm).length) {
+  console.log(
+    `\nNeo4j warm-ups (\`warmNeo4jSearch\`, ms per index, after each fill and after Neo4j came back): ${
+      JSON.stringify(d.neo4jWarm)
+    }`,
+  );
+}

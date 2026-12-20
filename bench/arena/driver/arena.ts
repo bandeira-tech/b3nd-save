@@ -1382,6 +1382,19 @@ async function neo4jStall(archs: Arch[], lagKey: string) {
     podman("pause"),
     async () => {
       await podman("unpause")();
+      // Neo4j is back: have it compile the search statements before the
+      // next readers (warmNeo4jSearch, in the node's process).
+      const port = bPorts.get(lagKey as Arch) ?? sNodes.get(lagKey)?.port;
+      const w0 = performance.now();
+      let warmMs: Record<string, number> | string = {};
+      try {
+        warmMs = await (await fetch(`http://127.0.0.1:${port}/arena/warm`, {
+          method: "POST",
+        })).json();
+      } catch (e) {
+        warmMs = String(e);
+      }
+      const warmWallMs = Math.round(performance.now() - w0);
       const t = performance.now();
       for (;;) {
         const l = (await lags())[lagKey] as {
@@ -1395,6 +1408,8 @@ async function neo4jStall(archs: Arch[], lagKey: string) {
       clearInterval(watch);
       return {
         pendingPeak: peak,
+        warmAfterUnpauseMs: warmWallMs,
+        warmMs,
         drainAfterUnpauseMs: Math.round(performance.now() - t),
       };
     },
@@ -2613,6 +2628,22 @@ for (let quiet = 0; quiet < 3 && performance.now() < settleUntil;) {
 }
 await sleep(1500); // Elasticsearch's refresh interval
 if (moves.length > 0) await finalMoveChecks();
+/** Each Neo4j node's warm-ups: after its fills and after Neo4j came back. */
+const neo4jWarm: Record<string, unknown> = {};
+for (
+  const [name, port] of [
+    ...[...bPorts].filter(([a]) => a === "B-Neo4j"),
+    ...[...sNodes].filter(([, n]) => n.spec.engine === "neo4j").map((
+      [name, n],
+    ): [string, number] => [name, n.port]),
+  ]
+) {
+  try {
+    neo4jWarm[name] = (await lagOf(port)).warmed;
+  } catch (e) {
+    neo4jWarm[name] = String(e);
+  }
+}
 phase = "correctness";
 say("checking every architecture against the truth");
 const diff = await correctness();
@@ -2736,6 +2767,7 @@ const results = {
   fifth,
   correctness: diff,
   reshard: moves,
+  neo4jWarm,
   load: {
     uptime: { ...uptimeAt, end: await uptime() },
     load1: {

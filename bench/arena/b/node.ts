@@ -58,6 +58,7 @@ import {
   provisionFtsSearch,
   provisionNeo4jSearch,
   SearchError,
+  warmNeo4jSearch,
 } from "../../../src/search/mod.ts";
 import { fetchExecutor } from "../../../tests/helpers/elasticsearch-search-executor.ts";
 import { neo4jHttp } from "../../../tests/helpers/neo4j-http.ts";
@@ -257,6 +258,17 @@ let prepare: (d: Interpreted) => Promise<void> = async () => {};
 let keep: (d: Interpreted) => Promise<void> = async () => {};
 const followers = new Map<string, Follower>();
 let engineStatus: () => Promise<unknown> = async () => null;
+/**
+ * Neo4j only: have it compile each index's search statements before
+ * readers come (`warmNeo4jSearch`). Asked after each fill, and by the
+ * driver after Neo4j comes back. Until a filled index is warmed the node
+ * is not ready.
+ */
+let warm: (keys?: string[]) => Promise<Record<string, number>> =
+  async () => ({});
+const unwarmed = new Set<string>();
+/** ms each warm-up took, by index, in order. */
+const warmed: Record<string, number[]> = {};
 
 if (ENGINE === "fts5") {
   const opts = (d: Interpreted): FtsSearchOptions => ({
@@ -264,6 +276,7 @@ if (ENGINE === "fts5") {
     textOf: d.textOf,
     scope: scopeOf(d.declaration),
     table: `ix_${indexName(d.key)}`,
+    deadlineMs: DEADLINE_MS,
   });
   layer = (below, d) => front(below, d, ftsSearch(below, opts(d)), false);
   prepare = async (d) => {
@@ -357,18 +370,39 @@ if (ENGINE === "fts5") {
       }),
     );
   };
+  warm = async (keys = [...nodes.keys()]) => {
+    const took: Record<string, number> = {};
+    for (const key of keys) {
+      const t = performance.now();
+      await warmNeo4jSearch(http, indexName(key));
+      took[key] = Math.round(performance.now() - t);
+      (warmed[key] ??= []).push(took[key]);
+    }
+    return took;
+  };
   keep = async (d) => {
     const graph = nodes.get(d.key)!;
+    const fill = filled(
+      d.key,
+      (from, budget) =>
+        backfillNeo4j(records, graph, { prefix: ORGS_ROOT, from, budget }),
+    );
+    unwarmed.add(d.key);
     followers.set(
       d.key,
-      follow(
-        graph,
-        filled(
-          d.key,
-          (from, budget) =>
-            backfillNeo4j(records, graph, { prefix: ORGS_ROOT, from, budget }),
-        ),
-      ),
+      follow(graph, async (run) => {
+        const result = await fill(run);
+        // The fill is over once the index serves: warm it, once.
+        const state = node!.indexes().find((i) => i.key === d.key)?.state;
+        if (state === "serving" && unwarmed.has(d.key)) {
+          try {
+            await warm([d.key]);
+          } finally {
+            unwarmed.delete(d.key);
+          }
+        }
+        return result;
+      }),
     );
   };
 }
@@ -489,7 +523,8 @@ function lag() {
   return out;
 }
 const ready = () =>
-  node === null || node.indexes().every((i) => i.state === "serving");
+  node === null ||
+  (node.indexes().every((i) => i.state === "serving") && unwarmed.size === 0);
 
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), {
@@ -510,10 +545,14 @@ Deno.serve(
         declared: Object.fromEntries(declaredAt),
         indexes: node?.indexes() ?? [],
         lag: lag(),
+        warmed,
         engineStatus: url.searchParams.has("engine")
           ? await engineStatus()
           : undefined,
       });
+    }
+    if (url.pathname === "/arena/warm" && req.method === "POST") {
+      return json(await warm());
     }
     if (url.pathname === "/arena/grants" && req.method === "POST") {
       grants = JSON.parse(await Deno.readTextFile(GRANTS));
