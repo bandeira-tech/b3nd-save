@@ -11,8 +11,8 @@ Finding records by what they say should be one read, carried in the address:
 mutable://app/orgs/acme/{account}/notes/{id}?search=dent%20tue&limit=20
 ```
 
-The part before `?` names the records, as a template with holes left in it or
-as a glob listing (`…/**?fn=find`). `search` keeps the ones whose text matches.
+The part before `?` names the records, as a template with holes left in it or as
+a glob listing (`…/**?fn=find`). `search` keeps the ones whose text matches.
 `limit` and `cursor` page through them in ascending code-point order of URI,
 each page ending in the cursor slot every listing here already ends in when it
 is paged: `[<this locator with cursor=…>, { next }]`.
@@ -48,9 +48,9 @@ the param and answering the whole listing. A search is answered only by a node
 that was put there to answer it, in front of the node that keeps the records.
 Three are being built, all to the same check:
 
-- **scan**: walk what the locator names inside the node that holds it, keep
-  what matches. Nothing new is written. Only matches cross the wire, but every
-  record in scope is still read where it is kept.
+- **scan**: walk what the locator names inside the node that holds it, keep what
+  matches. Nothing new is written. Only matches cross the wire, but every record
+  in scope is still read where it is kept.
 - **postings**: an index kept as outputs: for each word of a record, an output
   under an index root whose URI is the word and then the record's URI. A search
   seeks through the posting lists of its words together, over ordered keys,
@@ -61,5 +61,5 @@ Three are being built, all to the same check:
 - **engine**: the full-text index a backend already has (SQLite FTS5 on D1 and
   Durable Objects), used to find candidates, checked against `text.ts`.
 
-`locator.ts` reads a search locator and composes its pages, so each of the
-three answers searches and nothing else.
+`locator.ts` reads a search locator and composes its pages, so each of the three
+answers searches and nothing else.
