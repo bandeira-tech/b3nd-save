@@ -306,6 +306,42 @@ Two changes came out of this measure, each checked by `searchConformance`.
   50 locators, `s` went from 63.2 / 65.7 ms to 8.0 / 9.1, and `G` from 35.4 /
   36.3 to 8.0 / 9.0. The database holding the index grew from 3.19 to 4.13 MB.
 
+#### Every member as large as the tenant
+
+The same measure with `--org=typical` gives each of the 41 members what the
+tenant holds: 328,302 records, 205,302 of them searchable. It ran after both
+changes above, with 15 runs per sequence after 3 to warm. Scan and postings were
+not run at this size. p50 / p95 ms:
+
+| way of answering            | locators | `G`             | `Gesum`       | `s`             | `stos Ga`       | `2026`          | `quorvex`           |
+| --------------------------- | -------- | --------------- | ------------- | --------------- | --------------- | --------------- | ------------------- |
+| FTS5                        | 1        | 8.5 / 8.7       | 0.3 / 0.4     | 15.0 / 15.3     | 3.6 / 4.0       | 12.3 / 12.8     | 2.5 / 2.7           |
+| FTS5                        | 5        | 42.8 / 44.5     | 4.8 / 7.5     | 93.7 / 96.7\*   | 36.8 / 48.3     | 89.0 / 108.6\*  | 44.7 / 52.9\*       |
+| FTS5                        | 50       | 428.1 / 435.0\* | 23.9 / 24.8   | 861.1 / 984.7\* | 212.7 / 256.5\* | 666.6 / 763.5\* | 162.6 / 170.5\*     |
+| FTS5, `prefixes: [1, 2, 3]` | 1        | 0.2 / 0.2       | 0.3 / 0.3     | 0.2 / 0.2       | 0.3 / 0.4       | 12.2 / 13.1     | 2.5 / 2.6           |
+| FTS5, `prefixes: [1, 2, 3]` | 5        | 1.1 / 1.1       | 4.6 / 4.8     | 1.3 / 1.3       | 5.6 / 5.7       | 87.9 / 104.0\*  | 44.9 / 50.9\*       |
+| FTS5, `prefixes: [1, 2, 3]` | 50       | 8.4 / 10.7      | 24.1 / 28.8   | 9.3 / 12.4      | 20.4 / 23.9     | 667.5 / 683.8\* | 163.6 / 199.9\*     |
+| Elasticsearch               | 1        | 0.9 / 1.5       | 0.9 / 1.4     | 0.8 / 0.9       | 0.8 / 1.0       | 0.7 / 0.9       | 0.7 / 0.8           |
+| Elasticsearch               | 5        | 1.4 / 1.6       | 1.3 / 1.4     | 1.4 / 1.6       | 1.3 / 1.5       | 1.3 / 1.7       | 0.9 / 1.1           |
+| Elasticsearch               | 50       | 10.9 / 11.8     | 6.5 / 7.6     | 15.5 / 30.3     | 6.7 / 9.5       | 6.7 / 8.8       | 4.4 / 10.2          |
+| Neo4j                       | 1        | 5.8 / 7.4       | 5.1 / 7.6     | 9.1 / 9.4       | 6.9 / 8.1       | 1.1 / 1.3       | 38.7 / 43.5         |
+| Neo4j                       | 5        | 4.9 / 6.9       | 8.3 / 11.0    | 8.5 / 10.7      | 11.5 / 16.1     | 365.6 / 427.8\* | 149.4 / 172.0\*     |
+| Neo4j                       | 50       | 9.9 / 14.5      | 60.8 / 76.7\* | 13.1 / 14.5     | 80.2 / 94.7\*   | 380.1 / 465.8\* | 1,000.2 / 1,019.2\* |
+
+- **Elasticsearch** grew least: its highest p50 was `s` at 50 locators, 15.5 /
+  30.3 ms, and the rare-here word iterated 420 docs at 50 locators, as on the
+  smaller fixture. One keystroke had a p95 of 160.8 ms (`stos G` at 20 locators,
+  p50 4.6), on the shared cluster.
+- **FTS5** with prefix lists kept one- to three-letter words cheap. A word of
+  four letters or more is still merged once per locator, and here such words are
+  held by tens of thousands of records or more: `2026` took 667.5 ms p50 at 50
+  locators, and `quorvex` 163.6.
+- **Neo4j**'s weak case grew with the batch. A locator whose folder does not
+  hold a word that is dense elsewhere (another member's events, for `quorvex`)
+  walks 256 docs, then reads every edge of the word, and each such locator reads
+  them again: 2,184,204 db hits and 1,000.2 ms p50 for `quorvex` at 50 locators,
+  and 822,478 db hits for `2026`.
+
 ## Doors
 
 A search answers inside its locator's literal prefix and nowhere else:
