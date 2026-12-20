@@ -80,27 +80,40 @@ Each of these answers searches and nothing else, all held to the same check
 
 ## Measured
 
-On a fixture shaped like a production node: 16,302 records in one SQLite Durable
-Object (run locally), many members, one of them holding 2,000 notes and 3,000
-other records. Today, without search, every query reads both regions whole:
-8,305 rows and about 3.8 MB of URIs and payloads, whatever was asked. On the
-wire that was 31.4 MB: a listing's rows travel as one JSON slot, so each
-payload's bytes went out as `{"0":123,…}` (b3nd-move
-`fix/listing-bytes-over-http` carries them as bytes for a client that asks).
-Rows read per search over that member's two regions, `limit=20`:
+On a fixture of 16,302 records in one SQLite Durable Object, run locally: one
+tenant's 5,000 records among 40 others' plus shared aggregates. Without search,
+a client finds a record by reading both of the tenant's regions whole and
+filtering: 8,305 rows and about 3.8 MB of URIs and payloads, whatever was asked.
 
-| search                                   | scan  | engine | postings |
-| ---------------------------------------- | ----- | ------ | -------- |
-| no match                                 | 5,301 | 0      | 2        |
-| rare (4 matches)                         | 5,301 | 12     | 21       |
-| dense for her (800 matches)              | 3,363 | 124    | 75       |
-| rare for her, dense for other members    | 5,301 | 0      | 1        |
-| index rows written per new record        | 0     | 3      | ≈ 60     |
-| database size (11.2 MB without an index) | —     | 16.4   | 349.5    |
+Rows read per search, over the same scope (the tenant's two regions):
 
-Every answer in every column was exact. Wire bytes with `limit=20` were about 12
-KB or less in all three. For a node on SQLite with FTS5, the engine is the one
-to use; scan is the floor any node can offer.
+| search                      | scan  | FTS5, one broad scope | FTS5, scope tokens | postings |
+| --------------------------- | ----- | --------------------- | ------------------ | -------- |
+| absent (no record has it)   | 5,301 | 0                     | 0                  | 2        |
+| rare (4 matches)            | 5,301 | 752                   | 12                 | 21       |
+| dense, `limit=20`           | 3,363 | 6,961                 | 124                | 75       |
+| medium, `limit=20`          | 2,148 | 5,205                 | 354                | 83       |
+| rows written per new record | 3     | 6                     | 6                  | 69       |
+| storage against no index    | ×1    | ×1.47                 | ×1.47              | ×31      |
+
+A new record costs 3 rows without search (the record and its indexes in the
+store); scan adds none, FTS5 adds 3, and postings write 69 in all. The broad
+scope column is FTS5 with one scope entry for the whole node and no scope
+tokens: the engine hands back every tenant's candidates, which is the cost of
+sharing one index among tenants. Scope tokens live in the same FTS row, so they
+add no rows written; the storage figure was measured without them.
+
+Every answer in every column was exact. With `limit=20` a page was about 12 KB
+or less on the wire in every column. Filling an FTS5 index from the fixture with
+`backfillFts` at a budget of 500 took 33 runs of at most 36 ms each. For a node
+on SQLite with FTS5, the engine with scope tokens is the one to use; scan is the
+floor any node can offer.
+
+The same fixture showed why b3nd-move needed nested frames. A listing's rows
+travelled over HTTP as one JSON slot, so each payload's bytes went out as
+`{"0":123,…}`: the 3.8 MB the full read returns became 31.4 MB on the wire.
+b3nd-move `fix/listing-bytes-over-http` carries them as bytes to a client that
+asks for nested frames.
 
 ## Doors
 
@@ -113,16 +126,37 @@ org as the prefix, which a door that admits only her root refuses. A door that
 reads the owner out of the third segment would have to guess what `{account}`
 is; a door that reads the literal prefix does not.
 
+`literalScope` narrows what a search reads; it does not decide who may read it.
+Who may read what stays the door's job. What each wrapper refuses on its own:
+
+- `ftsSearch` refuses a search whose literal prefix is not under one of its
+  `scope` entries. With a scope of `mutable://app/orgs/{org}/{account}/notes/`,
+  a search with a hole in the account place has the prefix
+  `mutable://app/orgs/o/`, which no entry covers, so it is refused. With a scope
+  of `mutable://app/`, the same search is answered, across every account. The
+  refusal follows from what was indexed, not from who is asking.
+- `searchable` refuses nothing about where a search reaches. It reads through
+  the node behind, which answers what that node answers.
+- `postingSearch` passes a search its layout does not cover to the node behind,
+  where a store refuses it as an unknown param.
+
 A paged search's cursor is the URI of the last row it returned, inside the same
 prefix, so a door that checks cursors as URIs under the root admits it.
+
+A search that finds nothing answers an empty page. A search refused (outside an
+index's scope, no words, too many words) throws `SearchError`, which carries
+`code: "INVALID_URI"` and goes back over b3nd-move as a `400`. The two read
+differently on purpose: a caller learns its locator was wrong. A node that wants
+a miss and a wall to read the same, so that a refusal says nothing about what
+lies behind it, maps that refusal to an empty answer at its own door.
 
 ## Where an index lives
 
 Not under any root a client lists. Every listing of such a root (a region's
 pages, its count, an export) would list the index too. That is wider than the
-scope being indexed: an app whose screen lists `apps/agenda/` must not keep the
-index of `apps/agenda/bookings/` under `apps/agenda/.search/`. Postings go under
-a root of their own inside the same walls (`<org>/.search/agenda/bookings`,
+scope being indexed: an app whose screen lists `apps/app-a/` must not keep the
+index of `apps/app-a/events/` under `apps/app-a/.search/`. Postings go under a
+root of their own inside the same walls (`<org>/.search/app-a/events`,
 `<account>/.search/notes`), and a node that writes them refuses a configuration
 that puts them inside a scope it indexes; staying out of the other listed
 regions is the protocol's to choose.
@@ -134,3 +168,10 @@ takes ids and timestamps, so a one-letter search found every note. An app says
 what its records' text is, and returns `""` or `null` for the leaves that are
 not records (a status sibling, a link, an aggregate that repeats its children's
 text and would match every search).
+
+## More
+
+- [`OPERATING.md`](OPERATING.md): choosing a way to answer, mounting it, filling
+  and keeping an FTS5 index, doors, Durable Objects, what to watch.
+- [`PROTOCOLS.md`](PROTOCOLS.md): saying what a protocol's text is, and testing
+  it.

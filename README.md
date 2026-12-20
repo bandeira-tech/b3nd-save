@@ -142,6 +142,7 @@ import {
 } from "@bandeira-tech/b3nd-save/clients";
 import { BYTES_ENTITY, TYPE_TAGS } from "@bandeira-tech/b3nd-save/entity";
 import type { EntityStore } from "@bandeira-tech/b3nd-save/entity-store";
+import { ftsSearch, searchable } from "@bandeira-tech/b3nd-save/search";
 
 // Root barrel — convenient, namespaced
 import { clients, postgres } from "@bandeira-tech/b3nd-save";
@@ -414,6 +415,46 @@ helper.
 Throws on unknown `format` values, on `cursor` + `page` combined, on URIs with
 wildcards but no explicit `?fn=`, and on any `fn=<x>` the store doesn't
 implement (programmer errors).
+
+### Searching — `search=<words>`
+
+`search` is not one of the params above, and a store refuses it: `parseUrl`
+throws `LocatorError("Unknown read param: search")`, which carries
+`code: "INVALID_URI"` and goes back over b3nd-move as a `400`. A store that
+ignored the param would answer the whole region as if every record matched. A
+search is answered by a node put in front of the store for that purpose
+(`@bandeira-tech/b3nd-save/search`), and it passes every other locator through
+to the store.
+
+A record matches when every word of the search is the start of some word of the
+record's text. Words are runs of letters and digits, compared without case,
+accents or compatibility forms, so `jose` finds `José`. A search with no words
+is refused rather than answered with everything, and so is one of more than
+eight words. What a record's text is comes from its protocol (a `TextOf`), never
+from the store.
+
+A search goes on a template or on a glob listing:
+
+- a template, holes and all (`…/notes/{id}?search=…`), answers URIs; add
+  `format=records` for `[uri, payload]` rows;
+- a glob listing (`…/notes/*?fn=ls&search=…`, `…/**?fn=find&search=…`) answers
+  rows, as a listing does; add `format=uris` for URIs.
+
+`limit` and `cursor` page it, in code-point order of URI, and a paged answer
+ends in the usual cursor slot; `page`, `sortBy`, `sortOrder` and `fields` are
+refused. The answer never reaches outside the locator's literal prefix (the text
+before its first hole or wildcard).
+
+```
+mutable://app/orgs/o/u1/notes/{id}?search=dent%20tue&limit=20        # URIs
+mutable://app/orgs/o/u1/notes/*?fn=ls&search=jose&format=uris        # URIs from a listing
+mutable://app/orgs/o/u1/notes/{id}?search=jose&format=records        # rows
+```
+
+What a match is, the three ways of answering it, and what they cost:
+[`src/search/README.md`](src/search/README.md). Running one:
+[`src/search/OPERATING.md`](src/search/OPERATING.md). Saying what a protocol's
+text is: [`src/search/PROTOCOLS.md`](src/search/PROTOCOLS.md).
 
 ### Locked semantics
 

@@ -2,6 +2,56 @@
 
 ## Unreleased
 
+### Added — search: `?search=` on templates and globs (`./search`)
+
+Finding records by what they say is now one read, carried in the address:
+`mutable://app/orgs/o/u1/notes/{id}?search=dent%20tue&limit=20`, or the same on
+a glob listing (`…/notes/*?fn=ls&search=…`). Only the matches cross the wire, a
+page at a time, in code-point order of URI, each page ending in the usual cursor
+slot. A template answers URIs (`format=records` for rows); a listing answers
+rows (`format=uris` for URIs).
+
+A record matches when every word of the search starts some word of its text,
+compared without case, accents or compatibility forms (`text.ts`). A search with
+no words, or more than eight, is refused. What a record's text is comes from its
+protocol, as a `TextOf`; `jsonText` (the strings and numbers of a JSON payload)
+is the default.
+
+`search` is not a read param of `./url`, so a store still refuses it
+(`Unknown read param: search`, `INVALID_URI`) instead of answering a whole
+region. It is answered by a node put in front of the store, one of three:
+
+- `searchable`: scans the region the locator names, inside the node that holds
+  it. Writes nothing. Behind a store that lists in code-point order
+  (`ordered: true`) it starts at the cursor and stops at `limit + 1` matches.
+- `ftsSearch`: an SQLite FTS5 index beside the store, in the same database (any
+  SQLite with FTS5; Durable Objects). Three index rows per new record. A scope
+  token per `/`-ended prefix keeps a search to its own prefix, so a node shared
+  by many accounts reads only the asker's candidates. `provisionFtsSearch` makes
+  its tables; `backfillFts` fills it from what the store holds, a budget at a
+  time. An index written by another layout (`FTS_LAYOUT`) is refused, not
+  searched.
+- `indexing` + `postingSearch`: postings kept as plain outputs under a root of
+  their own, read by seeking. Any store that lists in order; a client can write
+  them under blinded words. Cheapest to read, dearest to write.
+
+Every one is held to `searchConformance`, a seeded check that writes a random
+corpus, rewrites and deletes part of it, and asks random searches over random
+templates, globs and pages against the definition in `text.ts`. A door judges a
+search by `literalScope(locator)`, the text before its first hole or wildcard,
+so a hole in the owner's place cannot widen what it reaches.
+
+Fixed on the way, in the template module the search reads through:
+
+- `nodeKeys` missed a key equal to the prefix it was asked under; it now asks
+  for that key in the same read.
+- A template without a scheme (`orgs/o/u1/notes/{id}`) was refused; it is now
+  routed by its first segment, as the glob grammar routes it (`spellsOutRoute`).
+
+See `src/search/README.md` (what and why, with measurements),
+`src/search/OPERATING.md` (running one) and `src/search/PROTOCOLS.md` (a
+protocol's text).
+
 ### Fixed — a paged listing from the memory store skipped and repeated rows
 
 Stores without an engine to order a listing (memory, and whatever else goes

@@ -472,27 +472,27 @@ Deno.test("fts5 - a scope template covers its holes' values, and a search under 
     (await node.read<string[]>([locator]))[0][1];
   try {
     await node.receive([
-      ["mutable://app/orgs/o/u1/notes/1", { title: "cliente" }],
-      ["mutable://app/orgs/o/u2/notes/1", { title: "cliente" }],
-      ["mutable://app/orgs/o/u1/bookings/1", { title: "cliente" }],
+      ["mutable://app/orgs/o/u1/notes/1", { title: "lantern" }],
+      ["mutable://app/orgs/o/u2/notes/1", { title: "lantern" }],
+      ["mutable://app/orgs/o/u1/events/1", { title: "lantern" }],
     ]);
     assertEquals(
-      await ask("mutable://app/orgs/o/u1/notes/{id}?search=cli"),
+      await ask("mutable://app/orgs/o/u1/notes/{id}?search=lan"),
       ["mutable://app/orgs/o/u1/notes/1"],
     );
     assertEquals(
       await ask(
-        "mutable://app/orgs/o/u2/notes/**?fn=find&format=uris&search=cli",
+        "mutable://app/orgs/o/u2/notes/**?fn=find&format=uris&search=lan",
       ),
       ["mutable://app/orgs/o/u2/notes/1"],
     );
     // A hole where the account goes names records of every account.
     await assertRejects(
-      () => ask("mutable://app/orgs/o/{account}/notes/{id}?search=cli"),
+      () => ask("mutable://app/orgs/o/{account}/notes/{id}?search=lan"),
       SearchError,
     );
     await assertRejects(
-      () => ask("mutable://app/orgs/o/u1/bookings/{id}?search=cli"),
+      () => ask("mutable://app/orgs/o/u1/events/{id}?search=lan"),
       SearchError,
     );
     const held = () =>
@@ -506,8 +506,8 @@ Deno.test("fts5 - a scope template covers its holes' values, and a search under 
 
     // Backfill lists from the template's head and keeps to what it covers.
     await inner.receive([
-      ["mutable://app/orgs/p/u9/notes/7", { title: "cliente" }],
-      ["mutable://app/orgs/p/u9/bookings/7", { title: "cliente" }],
+      ["mutable://app/orgs/p/u9/notes/7", { title: "lantern" }],
+      ["mutable://app/orgs/p/u9/events/7", { title: "lantern" }],
     ]);
     await backfillAll(inner, options, 2);
     assertEquals(held(), [
@@ -562,7 +562,7 @@ Deno.test("fts5 - the engine is asked only about records under the search's own 
     for (let i = 0; i < 400; i++) {
       // Common in every other account, in two of hers.
       const mine = i % 20 === 0;
-      const title = mine ? (i % 40 === 0 ? "cliente" : "other") : "cliente";
+      const title = mine ? (i % 40 === 0 ? "lantern" : "other") : "lantern";
       records.push([
         `mutable://app/orgs/o/${mine ? "her" : `u${i % 7}`}/notes/${i}`,
         { title },
@@ -570,7 +570,7 @@ Deno.test("fts5 - the engine is asked only about records under the search's own 
     }
     await node.receive(records);
     const [[, got]] = await node.read<string[]>([
-      "mutable://app/orgs/o/her/notes/{id}?search=cliente",
+      "mutable://app/orgs/o/her/notes/{id}?search=lantern",
     ]);
     assertEquals(got.length, 10);
     assertEquals(offered.length > 0, true);
