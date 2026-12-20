@@ -51,6 +51,20 @@ given, so a row is never a stale copy. It has no auth: only the rig should reach
 it. A write it missed is found again after a backfill
 (`{ prefix, from, budget }`, resumable by the mark it returns).
 
+- `followStore`: keeps any of these indexes in step by following the store
+  instead of indexing on the write path, so writes return as soon as the store
+  keeps them and searches answer seconds later. It subscribes to the store's
+  `observe` under a prefix, sweeps the prefix with the strategy's backfill from
+  its saved mark round to that mark, then hands each change it saw to the search
+  node, a `[uri, null]` for a URI that no longer reads. Every knob is the
+  caller's: prefix, target, backfill, mark and `saveMark`, batch, retry. `lag()`
+  reports changes seen and not yet indexed, the age of the oldest, and how far a
+  sweep has got; a change it never observed is not counted. A store here is
+  observed only through the `SaveClient` its writers write through.
+  `alreadyKept(store, prefix)` lets `ftsSearch` and `indexing` take a follower's
+  changes without writing records back to the store. `backfillPostings` fills
+  and repairs postings for one index, so postings have a backfill too.
+
 Every one is held to `searchConformance`, a seeded check that writes a random
 corpus, rewrites and deletes part of it, and asks random searches over random
 templates, globs and pages against the definition in `text.ts`. A door judges a

@@ -18,7 +18,7 @@ over one tenant's two regions (see [`README.md`](README.md#measured)):
 | rows read, absent / rare / dense (`limit=20`) | 5,301 / 5,301 / 3,363 | 0 / 12 / 124 (scope tokens) | 2 / 21 / 75                              |
 | rows written per new record                   | +0                    | +3                          | 69 in all                                |
 | storage against no index                      | ×1                    | ×1.47                       | ×31                                      |
-| fill for records already held                 | nothing to fill       | `backfillFts`               | no backfill exists                       |
+| fill for records already held                 | nothing to fill       | `backfillFts`               | `backfillPostings`, one index at a time  |
 | a client can index what it alone reads        | no                    | no                          | yes, under blinded words                 |
 
 - Use FTS5 when the records live in SQLite with FTS5 (a Durable Object, D1 is
@@ -313,7 +313,9 @@ const [[, uris]] = await reader.read([
   `receive`. Whether that batch is all or nothing is the store's. If the record
   is refused, its leaf is put back as it was; if the record is kept and part of
   its index is refused, the record's result says
-  `stored, but not all of its index was: …`. There is no backfill for postings.
+  `stored, but not all of its index was: …`. `backfillPostings` fills and
+  repairs one index from what the store holds, and takes out the leaves of
+  records the store no longer holds.
 - Postings are never taken back when a record is rewritten. Every candidate is
   checked against the record's leaf, so answers stay exact, but stale postings
   stay too. `indexRecord` reports them as `stale`; nothing compacts them yet.
@@ -321,10 +323,19 @@ const [[, uris]] = await reader.read([
 ## Search nodes beside the store
 
 `elasticsearchSearch` and `neo4jSearch` are not wrappers in front of a store;
-each is a node of its own that keeps a projection of the store's records. A rig
-gives every write to both, and gives `?search=` reads to the search node. Rows
+each is a node of its own that keeps a projection of the store's records. Rows
 come from the store: a search node answers which URIs match, then reads those
 records from the store it was given, so a row is never a stale copy.
+
+There are two ways to keep the projection in step with the store. Following the
+store is the one to use: writes stay as fast as the store, and searches answer
+seconds later. Indexing on the write path makes every write wait for the index,
+and is there for an app that must find its own write the moment it returns.
+
+### Following the store (recommended)
+
+Writers write to the store and nothing else. A follower observes the store under
+a prefix, reads what changed, and hands it to the search node:
 
 ```ts
 import type { Output } from "@bandeira-tech/b3nd-core/types";
@@ -335,6 +346,7 @@ import {
   backfillElasticsearchSearch,
   elasticsearchSearch,
   type ElasticsearchSearchExecutor,
+  followStore,
   isSearch,
   jsonText,
   provisionElasticsearchSearch,
@@ -343,9 +355,14 @@ import {
 // Yours to write: three calls against the Elasticsearch REST API
 // (createIndex, bulk, msearch). tests/helpers/ has one over fetch.
 declare const executor: ElasticsearchSearchExecutor;
+// Yours too: where the follower keeps its mark (a row, a key, a file).
+declare function loadMark(): Promise<string | null>;
+declare function keepMark(mark: string | null): Promise<void>;
 
 const store = new MemoryStore();
 await store.provisionEntity(store.entitySupport(BYTES_ENTITY));
+// The one client every writer writes through: its observe is what the
+// follower follows (see "What observe guarantees" below).
 const records = new SaveClient(mapToBytes, BYTES_ENTITY, store);
 
 await provisionElasticsearchSearch(executor, "notes-search");
@@ -354,16 +371,24 @@ const options = {
   index: "notes-search",
   textOf: jsonText, // the protocol's TextOf; see PROTOCOLS.md
   store: records, // where rows are read from
-  refresh: "wait_for" as const, // or false: faster writes, later answers
+  refresh: false as const, // the follower already answers late; write fast
 };
 const search = elasticsearchSearch(options);
 
-// The store first: a record the store refused is never indexed.
-async function receive(outputs: Parameters<typeof records.receive>[0]) {
-  const kept = await records.receive(outputs);
-  await search.receive(outputs.filter((_, i) => kept[i].accepted));
-  return kept;
-}
+const follower = followStore({
+  store: records,
+  prefix: "mutable://app/",
+  target: search,
+  backfill: (run) => backfillElasticsearchSearch(records, options, run),
+  mark: await loadMark(), // null the first time
+  saveMark: keepMark,
+  batch: 200, // URIs per round, and records per backfill run
+  retry: 1000, // ms to wait after a round fails
+});
+
+// Writes: the store only. They return when the store has kept them.
+const receive = (outputs: Parameters<typeof records.receive>[0]) =>
+  records.receive(outputs);
 
 // One read may mix searches and plain locators: split, ask, put back in order.
 async function read(locators: string[]): Promise<Output[]> {
@@ -376,6 +401,170 @@ async function read(locators: string[]): Promise<Output[]> {
   return locators.map((l) => isSearch(l) ? found[s++] : kept[p++]);
 }
 
+follower.lag(); // { pending, oldestPendingMs, sweeping, inStep, … }
+await follower.stop(); // on shutdown
+```
+
+`neo4jSearch({ executor, textOf, store })` mounts the same way, with a
+`Neo4jExecutor` (`run(cypher, params)`, for example over the Query API at
+`/db/neo4j/query/v2`), `provisionNeo4jSearch(executor)` for its constraints, and
+`backfill: (run) => backfillNeo4j(records, search, run)`.
+
+Every knob is required; none has a default. The follower:
+
+1. **subscribes** to `<prefix>**` on `store` before it reads anything, so every
+   write from then on is seen;
+2. **sweeps** the prefix with `backfill`, `batch` records a run, saving the
+   backfill's mark after each run. A write made before the subscription is in
+   the store, where the sweep reads it; a write made after is in the pending
+   set. Nothing falls between the two;
+3. **drains** the pending set, oldest first: it reads each URI from the store as
+   it is now and hands the search node `[uri, payload]`, or `[uri, null]` when
+   the URI no longer reads. During a sweep it drains one batch after each
+   backfill run, so live writes do not wait for the sweep to end.
+
+A change is handed on once: two writes of a URI before it is drained are one
+change, and a change that a later backfill run covers (that run read the store
+after the write) leaves the pending set without being handed on again. A change
+the search node refuses stays pending and is tried again after `retry`; it shows
+in `lag()` until it is taken.
+
+#### The mark, and what a restart costs
+
+No store here keeps a log of its changes. A write made while no follower was
+subscribed leaves nothing behind but the store's current state, and it can be
+anywhere under the prefix, before the mark as well as after it. So the mark says
+where a sweep stands, not how far the changes were followed, and **every start
+sweeps the whole prefix**: from the saved mark to the end, then from the head
+round to the mark. Resuming from the mark and stopping at the end would miss a
+record deleted, while the follower was down, at a URI before the mark; the tests
+check this case. What the mark buys is progress across restarts: a follower
+stopped again and again in the middle of a long sweep still covers all of it
+over its restarts, instead of the head over and over. `saveMark(null)` means
+"start at the head", and is saved when a sweep completes.
+
+A sweep costs what the strategy's backfill costs over the prefix: on the fixture
+in [`README.md`](README.md#measured), 33 runs of 500 for FTS5. If the
+subscription ends (a dropped connection), the follower subscribes again and
+sweeps again, since what it missed meanwhile is unknown.
+
+#### What observe guarantees
+
+Every store in this package (memory, SQLite, Postgres, Mongo, fs, IPFS, S3,
+Elasticsearch, localStorage, IndexedDB) is observed through the `SaveClient` in
+front of it, and nothing else; no store has a change feed of its own.
+`SaveClient.observe` emits after the store's write or delete resolves, for
+writes made through that same `SaveClient` object:
+
+- **not lossy within the process**: each iterator buffers every event, without
+  bound, until it is read;
+- **not coalesced**: one URI per yield, one yield per write or delete, repeats
+  kept (the follower folds them by URI);
+- **no replay**: nothing written before the iterator's first `next()`;
+- **blind to every other writer**: another `SaveClient` over the same database,
+  another process, another rig, or SQL run on the database emits nothing.
+
+So the follower must run in the process that writes, over the client the writers
+write through. Writes it cannot observe are found only by a sweep, which runs
+when it starts. The search nodes do not observe (`elasticsearchSearch` yields
+nothing, `neo4jSearch` rejects); `ftsSearch`, `indexing`, `searchable` and
+`postingSearch` pass `observe` to the node behind them.
+
+#### Lag you can see
+
+`follower.lag()` reports what the follower knows:
+
+| field                   | what it counts                                                                   |
+| ----------------------- | -------------------------------------------------------------------------------- |
+| `pending`               | distinct URIs seen changing and not yet accepted by the search node              |
+| `oldestPendingMs`       | how long the oldest of them has waited since the follower saw it                 |
+| `sweeping`, `sweepMark` | a sweep is running, and the last URI it has done                                 |
+| `sweepRecords`          | records the running sweep has listed                                             |
+| `sweepMs`               | how long the running sweep has run                                               |
+| `inStep`                | observing, no sweep, nothing pending                                             |
+| `indexed`               | changes handed on and accepted since it started                                  |
+| `lastError`             | the last failure (store, search node, backfill, observe), until a round succeeds |
+| `observing`             | its subscription is open                                                         |
+
+What it does not count, because it cannot: a change it never observed. A write
+through another client, or made while no follower ran, is invisible until a
+sweep reaches it. While `sweeping` is true, any URI the sweep has not reached
+may be out of step by an amount nothing measures; `inStep` stays false until the
+sweep ends. `oldestPendingMs` starts when the follower sees the change, which
+for `SaveClient` is when the store's write resolved.
+
+`caughtUp()` resolves the next time the follower is in step with every change
+its subscription has delivered; tests use it to wait before reading.
+
+#### A person's own fresh write
+
+Because the index lags, a person who saves a note and searches at once may not
+find it for a second or two. An app can cover that on the client: keep its own
+writes that the search has not shown yet, and merge them into the results it
+displays (a write that matches the search is added, a delete is taken out) until
+the search answers them itself. This is the app's choice, built in the app; the
+follower does not do it, and nothing in b3nd needs to. What makes it workable is
+the lag readout: an app that can see `oldestPendingMs` knows how long to keep
+its own writes before it trusts the search alone.
+
+#### Following with FTS5 or postings
+
+`ftsSearch` and `indexing` write each record to the node behind them before they
+index it. Behind a follower that write must not happen: the store already holds
+the record, and a copy written back could overwrite a newer write. Mount them
+over `alreadyKept(records, prefix)`, which answers every output under the prefix
+as kept without writing it, and writes the rest (postings, leaves) to the store:
+
+```ts
+// FTS5: one follower over the scope.
+followStore({
+  store: records,
+  prefix: "mutable://app/",
+  target: ftsSearch(alreadyKept(records, "mutable://app/"), ftsOptions),
+  backfill: ({ from, budget }) =>
+    backfillFts(records, ftsOptions, { from, budget }),
+  mark,
+  saveMark,
+  batch: 200,
+  retry: 1000,
+});
+
+// Postings: one follower per index (the scope with its holes filled).
+followStore({
+  store: records,
+  prefix: "mutable://app/orgs/acme/",
+  target: indexing(alreadyKept(records, "mutable://app/orgs/acme/"), {
+    ...layout,
+    textOf,
+  }),
+  backfill: (run) => backfillPostings(records, { ...layout, textOf }, run),
+  mark,
+  saveMark,
+  batch: 200,
+  retry: 1000,
+});
+```
+
+Searches are answered as before: `ftsSearch(records, ftsOptions)` and
+`postingSearch(records, …)` in front of the store. `alreadyKept` is for a
+follower's target only: a writer that wrote through it would lose every record
+under its prefix. `backfillPostings` refuses a prefix wider than one index,
+since the leaves of an index whose every record was deleted cannot be found from
+the records' listing; so postings take one follower per index.
+
+### Indexing on the write path (synchronous)
+
+The rig gives every write to the store, then to the search node, and returns
+when both have it:
+
+```ts
+// The store first: a record the store refused is never indexed.
+async function receive(outputs: Parameters<typeof records.receive>[0]) {
+  const kept = await records.receive(outputs);
+  await search.receive(outputs.filter((_, i) => kept[i].accepted));
+  return kept;
+}
+
 // Records written before the node was there, or writes it missed.
 let mark: string | null = null;
 do {
@@ -385,20 +574,20 @@ do {
     budget: 1000,
   }));
 } while (mark !== null);
-
-const note = new TextEncoder().encode(
-  JSON.stringify({ t: "dentist on friday" }),
-);
-await receive([["mutable://app/orgs/o/u1/notes/1", note]]);
-const [[, uris]] = await read([
-  "mutable://app/orgs/o/u1/notes/{id}?search=dent&limit=20",
-]);
 ```
 
-`neo4jSearch({ executor, textOf, store })` mounts the same way, with a
-`Neo4jExecutor` (`run(cypher, params)`, for example over the Query API at
-`/db/neo4j/query/v2`), `provisionNeo4jSearch(executor)` for its constraints, and
-`backfillNeo4j(records, search, { prefix, from, budget })` to repair it.
+What it gives: a write is found by the next search after `receive` returns (with
+`refresh: "wait_for"` on Elasticsearch). What it costs:
+
+- **Every write waits for the index.** With `refresh: "wait_for"` a single write
+  waits out the refresh interval, about a second; in bulk, 2.1 ms a record
+  against 0.07 ms with `refresh: false` (see [`README.md`](README.md#measured)).
+  Neo4j cost 0.8 to 1.0 ms a record, 500 at a time.
+- **An index outage reaches the writer.** A slow or down search node slows or
+  fails writes the store already kept; `receive` above returns what the store
+  kept, so the caller does not learn of the miss, and the record is not found
+  until a backfill repairs it. Run the backfill after an outage, or on a
+  schedule.
 
 What to know before running one:
 
@@ -409,19 +598,18 @@ What to know before running one:
   `-p 9200:9200` listens on every interface, and anyone on the same network can
   read and write it. Owner isolation is the door's, in front of the rig; the
   search node never sees a key.
-- **A write the search node missed is not findable** until a backfill repairs
-  it. The store keeps the record and the node does not; `receive` above returns
-  what the store kept, so the caller does not learn of the miss. Run the
-  backfill after an outage of the node, or on a schedule. A record the node
-  still holds after the store dropped it is not answered as a row (rows come
-  from the store) and is taken out by the next backfill; a URIs-only answer can
-  still name it until then.
+- **A write the search node has not taken is not findable** until the follower
+  hands it on (seconds), or, for a write the follower could not observe, until a
+  sweep or a backfill repairs it. A record the node still holds after the store
+  dropped it is not answered as a row (rows come from the store); a URIs-only
+  answer can still name it until the delete is followed.
 - **A batch is one round trip.** An omnibar's read of one search locator per
   root (each checked by the door) is one `_msearch` or one Cypher statement per
   round, and each locator keeps its own `limit` and `cursor`.
 - **`refresh` (Elasticsearch) is a choice, not a default.** `"wait_for"` reads
   its own writes and waits out the index's refresh interval (about a second for
   a single write); `false` costs 0.07 ms a record in bulk and answers late.
+  Behind a follower, `"wait_for"` makes each round wait instead of each write.
 - **Neo4j's weak case** is a word rare under the asker's prefix and common
   elsewhere: it keeps no word list per owner (measured: 8,771 db hits, 12 ms
   p50). Elasticsearch filters by scope first and answers it in 21 docs.
@@ -480,6 +668,9 @@ its own refusals to an empty answer.
 - Rows read and written per search and per write, at the node that serves them
   (wrap the node; see the note on `SqliteExecutor`).
 - The backfill mark: `null` once, then kept.
+- A follower's `lag()`: `pending` and `oldestPendingMs` growing, `lastError`
+  set, or `observing` false. A refused change stays pending, so one the search
+  node will never take shows here as an age that only grows.
 
 ## Not covered yet
 
@@ -490,7 +681,12 @@ its own refusals to an empty answer.
   checked it.
 - A finished backfill cannot skip the listing: a rerun reads the whole scope. A
   resumable or skippable mark is not there.
-- Postings: no backfill, and no writer that compacts stale postings into blocks.
+- Postings: no writer that compacts stale postings into blocks, and no backfill
+  over more than one index at a time.
+- Following a store: every start sweeps the whole prefix, since no store here
+  keeps a log of its changes; a store with one could let a mark skip the sweep.
+  `observe` reaches only writes made through the follower's own `SaveClient`, so
+  a follower in another process, or behind another rig, sees nothing live.
 - `nodeKeys` and the `OrderedKeys` type live in `src/template/seek.ts`, which is
   not on an exported path, so `postingSearch` can only be mounted inside this
   package, or with a `keys` function written by hand.
