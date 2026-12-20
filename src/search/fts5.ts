@@ -52,6 +52,19 @@
  * for 10,000 records, measured on Durable Object SQLite). The side table
  * costs one more row written per record and makes those lookups one row.
  *
+ * ## One transaction
+ *
+ * `receive` writes the index after the node behind has kept the records,
+ * in a transaction of its own, and throws when the index cannot follow.
+ * The seam to SQLite runs a transaction around synchronous work only, and
+ * the node behind answers `receive` with a promise, so this node cannot
+ * hold one transaction across both. Whoever owns the database can: wrap
+ * `receive` in one transaction that may await, and a failure of the index
+ * takes back the records too. On a Durable Object that is
+ * `ctx.storage.transaction(() => node.receive(outputs))`, which undoes the
+ * `transactionSync` writes made inside it when it throws. (A node behind
+ * that tells observers of a write as it makes it has told them already.)
+ *
  * ## The engine and `text.ts`
  *
  * The words are folded by `text.ts` before FTS5 sees them, so its tokenizer

@@ -582,3 +582,90 @@ Deno.test("fts5 - the engine is asked only about records under the search's own 
     db.close();
   }
 });
+
+Deno.test("fts5 - one transaction around receive takes back the records when the index cannot follow", async () => {
+  const db = new Database(":memory:");
+  // An executor whose transactions nest, and an owner who opens one that
+  // may await around the whole receive, as a Durable Object can.
+  let n = 0;
+  const executor: SqliteExecutor = {
+    query: (sql, args) => ({
+      rows: db.prepare(sql).all(...((args ?? []) as BindValue[])) as Record<
+        string,
+        unknown
+      >[],
+    }),
+    transaction(fn) {
+      const name = `sp${n++}`;
+      db.exec(`SAVEPOINT ${name}`);
+      try {
+        const out = fn(executor);
+        db.exec(`RELEASE ${name}`);
+        return out;
+      } catch (e) {
+        db.exec(`ROLLBACK TO ${name}`);
+        db.exec(`RELEASE ${name}`);
+        throw e;
+      }
+    },
+  };
+  const atomically = async <T>(fn: () => PromiseLike<T>): Promise<T> => {
+    db.exec("SAVEPOINT receive");
+    try {
+      const out = await fn();
+      db.exec("RELEASE receive");
+      return out;
+    } catch (e) {
+      db.exec("ROLLBACK TO receive");
+      db.exec("RELEASE receive");
+      throw e;
+    }
+  };
+  try {
+    const store = new SqliteStore("t", executor);
+    await store.provisionEntity(store.entitySupport(BYTES_ENTITY));
+    provisionFtsSearch(executor, "t_search");
+    // The index fails on one record, after the node behind has kept it.
+    const textOf: TextOf = (uri, payload) => {
+      if (uri.endsWith("/broken")) throw new Error("no text for this one");
+      return jsonText(uri, payload);
+    };
+    const inner = new SaveClient(mapJson, BYTES_ENTITY, store);
+    const node = ftsSearch(inner, {
+      executor,
+      textOf,
+      scope: ["mutable://app/"],
+      table: "t_search",
+    });
+    const kept = async (uri: string) => (await inner.read([uri]))[0][1];
+
+    await assertRejects(() =>
+      node.receive([
+        ["mutable://app/n/1", { title: "ana" }],
+        ["mutable://app/n/broken", { title: "ana" }],
+      ])
+    );
+    assertEquals(await kept("mutable://app/n/1"), { title: "ana" });
+
+    await assertRejects(() =>
+      atomically(() =>
+        node.receive([
+          ["mutable://app/n/2", { title: "ana" }],
+          ["mutable://app/n/broken", { title: "ana" }],
+        ])
+      )
+    );
+    assertEquals(await kept("mutable://app/n/2"), undefined);
+
+    await atomically(() =>
+      node.receive([["mutable://app/n/3", { title: "ana" }]])
+    );
+    assertEquals(await kept("mutable://app/n/3"), { title: "ana" });
+    assertEquals(
+      (await node.read<string[]>(["mutable://app/n/{id}?search=ana"]))[0][1],
+      ["mutable://app/n/3"],
+    );
+  } finally {
+    db.close();
+  }
+});
