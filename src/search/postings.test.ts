@@ -370,8 +370,18 @@ Deno.test("postings - an index under the records it indexes is refused", () => {
       "outside",
     );
   }
-  assertThrows(() => compileLayout({ ...BY_ACCOUNT, heads: [2, 3] }));
+  assertThrows(() => compileLayout({ ...BY_ACCOUNT, heads: [0, 3] }));
   assertThrows(() => compileLayout({ ...BY_ACCOUNT, heads: [1, 1] }));
+  assertThrows(() =>
+    compileLayout({ ...BY_ACCOUNT, scope: "mutable://{app}/notes/" })
+  );
+  assertThrows(() =>
+    compileLayout({
+      ...BY_ACCOUNT,
+      scope: "{org}/{account}/notes/",
+      root: "{org}/{account}/.search/notes",
+    })
+  );
   assertThrows(() =>
     compileLayout({ ...BY_ACCOUNT, scope: "mutable://app/orgs/x{org}/" })
   );
@@ -487,5 +497,38 @@ Deno.test("postings - reads are bounded by what is found, inside the locator's w
     assertEquals(m.keys + m.points, 0);
   } finally {
     t.close();
+  }
+});
+
+Deno.test("postings - a scope with no scheme, routed by its first segment", async () => {
+  const layout: PostingLayout = {
+    scope: "orgs/{org}/{account}/notes/",
+    root: "orgs/{org}/{account}/.search/notes",
+    heads: [1, 2, 3],
+    words: true,
+  };
+  for (const make of [memoryNode, async () => (await sqliteNode()).node]) {
+    const s = subject(await make(), layout, jsonText, nodeKeys);
+    await s.write([
+      ["orgs/acme/u1/notes/1", { title: "Ana dentist" }],
+      ["orgs/acme/u2/notes/1", { title: "dental" }],
+      ["orgs/beta/u1/notes/1", { title: "dentist" }],
+      ["orgs/acme/u1/other/1", { title: "dentist" }],
+    ]);
+    const [[, one], [, many], [, glob]] = await s.read([
+      "orgs/acme/u1/notes/{id}?search=dent",
+      "orgs/{org}/{account}/notes/{id}?search=dent&limit=2",
+      "orgs/acme/u1/notes/**?fn=find&format=uris&search=ana",
+    ]);
+    assertEquals(one, ["orgs/acme/u1/notes/1"]);
+    assertEquals(many, [
+      "orgs/acme/u1/notes/1",
+      "orgs/acme/u2/notes/1",
+      [
+        "orgs/{org}/{account}/notes/{id}?search=dent&limit=2&cursor=orgs%2Facme%2Fu2%2Fnotes%2F1",
+        { next: "orgs/acme/u2/notes/1" },
+      ],
+    ]);
+    assertEquals(glob, ["orgs/acme/u1/notes/1"]);
   }
 });

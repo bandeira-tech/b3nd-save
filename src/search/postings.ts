@@ -26,11 +26,12 @@
  * A head is a word's first k code points, for each k in `heads`
  * (`[1, 2, 3]` say). A search term whose length is one of them is read
  * from one list, already ordered by record URI, because the tail follows
- * the head. A longer term is read from the list of its longest head and
- * checked against the leaf, or, with `words`, from the lists of the
- * whole words it starts when they are few (16 at most). So a term is
- * never read as a union of more than a few lists, and a term that starts
- * no word costs one key.
+ * the head. Any other term is read, with `words`, from the lists of the
+ * whole words it starts when they are few (16 at most), and one that
+ * starts no word costs one key. Failing that, from the list of its
+ * longest head, and failing that from the leaves themselves, each
+ * candidate checked against its leaf. So every layout is exact; what the
+ * heads and words buy is how little a search reads.
  *
  * Postings are never taken back by the writer. When a record is
  * rewritten, the heads it no longer has keep their postings, so every
@@ -58,6 +59,7 @@ import type {
   ProtocolInterfaceNode,
   ReceiveResult,
 } from "@bandeira-tech/b3nd-core/types";
+import { spellsOutRoute } from "../template/template.ts";
 import { MAX_WORD, SearchError, type TextOf, words } from "./text.ts";
 
 /** Where postings go and how heads are cut. Shared by writer and reader. */
@@ -77,6 +79,8 @@ export interface PostingLayout {
   root: string;
   /**
    * Head lengths in code points, ascending: a posting per word per k.
+   * May be empty. A term shorter than every head, and starting more words
+   * than are read at once, is checked against every leaf in range.
    * An index is written for one set (and one `words`); another needs
    * another root.
    */
@@ -138,19 +142,20 @@ export function compileLayout(layout: PostingLayout): CompiledLayout {
   if (!scope.endsWith("/")) {
     throw new SearchError(`A posting scope ends in "/": ${scope}`);
   }
-  const parts = scope.slice(0, -1).split("/");
-  if (parts.length < 3 || !parts[0].endsWith(":") || parts[1] !== "") {
-    throw new SearchError(
-      `A posting scope spells out its scheme and host: ${scope}`,
-    );
-  }
-  const segments = parts.map((text, i) => {
-    const m = HOLE.exec(text);
-    if (m && i < 3) {
+  // What a locator is routed by (scheme and host, or with no scheme the
+  // first segment) is spelled out before the first hole, in the scope and
+  // in the root alike.
+  for (const [what, text] of [["scope", scope], ["root", root + "/"]]) {
+    const hole = text.indexOf("{");
+    if (!spellsOutRoute(hole < 0 ? text : text.slice(0, hole))) {
       throw new SearchError(
-        `A posting scope spells out its scheme and host: ${scope}`,
+        `A posting ${what} spells out what it is routed by (scheme and host, or its first segment) before its first hole: ${text}`,
       );
     }
+  }
+  const parts = scope.slice(0, -1).split("/");
+  const segments = parts.map((text) => {
+    const m = HOLE.exec(text);
     if (!m && /[{}]/.test(text)) {
       throw new SearchError(
         `A hole in a posting scope is a whole segment, {name}: ${scope}`,
@@ -191,16 +196,14 @@ export function compileLayout(layout: PostingLayout): CompiledLayout {
       `A posting root does not end in "/" and holds no "*", "?", "#" or "%": ${root}`,
     );
   }
-  // A term of one letter is read from the list of its whole self, so the
-  // shortest head is one code point.
   if (
-    heads[0] !== 1 ||
     heads.some((k, i) =>
-      !Number.isInteger(k) || k > MAX_WORD || (i > 0 && k <= heads[i - 1])
+      !Number.isInteger(k) || k < 1 || k > MAX_WORD ||
+      (i > 0 && k <= heads[i - 1])
     )
   ) {
     throw new SearchError(
-      `Head lengths are whole numbers from 1 up to ${MAX_WORD}, ascending, starting at 1: ${heads}`,
+      `Head lengths are whole numbers from 1 up to ${MAX_WORD}, ascending: ${heads}`,
     );
   }
 

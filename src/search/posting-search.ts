@@ -372,10 +372,13 @@ export function postingSearch(
   const heads = options.heads;
 
   /** The head a term is read from: its longest head length, and exact? */
-  const headFor = (term: string): { token: string; exact: boolean } => {
+  const headFor = (
+    term: string,
+  ): { token: string | null; exact: boolean } => {
     const length = Array.from(term).length;
-    let k = heads[0];
+    let k = 0;
     for (const h of heads) if (h <= length) k = h;
+    if (k === 0) return { token: null, exact: false };
     return { token: c.token(head(term, k)), exact: k === length };
   };
 
@@ -458,7 +461,10 @@ export function postingSearch(
           continue;
         }
       }
-      const list = listOf(part.root, token);
+      // No head to read it from: every record with a leaf is a candidate.
+      const list = token === null
+        ? leafOf(part.root, "")
+        : listOf(part.root, token);
       if (!seekers.has(list)) seekers.set(list, posting(list));
     }
 
