@@ -20,25 +20,37 @@
  *
  *     <root>/<head>/<tail>   a posting: the record has a word that starts
  *                            with <head>. Empty payload.
+ *     <root>/~/<word>/<tail> a whole-word posting, when `words` is set.
  *     <root>/_/<tail>        the record's leaf: its words as they are now.
  *
  * A head is a word's first k code points, for each k in `heads`
  * (`[1, 2, 3]` say). A search term whose length is one of them is read
  * from one list, already ordered by record URI, because the tail follows
  * the head. A longer term is read from the list of its longest head and
- * checked against the leaf. That is the answer to prefix terms: a term's
- * list is one list, never a union of the lists of every word it starts.
+ * checked against the leaf, or, with `words`, from the lists of the
+ * whole words it starts when they are few (16 at most). So a term is
+ * never read as a union of more than a few lists, and a term that starts
+ * no word costs one key.
  *
- * Postings are never taken back. When a record is rewritten, the heads
- * it no longer has keep their postings, so every candidate is checked
- * against the record's leaf before it is answered, and the leaf is
- * always rewritten with the record. What a compaction would remove is
- * what `indexRecord` reports as `stale`: postings whose head no word of
- * the leaf starts.
+ * Postings are never taken back by the writer. When a record is
+ * rewritten, the heads it no longer has keep their postings, so every
+ * candidate is checked against the record's leaf before it is answered,
+ * and the leaf is always rewritten with the record (and deleted with
+ * it). What a compaction would remove is what `indexRecord` reports as
+ * `stale`.
  *
- * A head is letters and digits (`text.ts` words), so it never holds `/`,
- * `_` alone, or anything a listing locator reads as a mark. A blinded
- * head must be letters and digits too.
+ * A head is letters and digits (`text.ts` words), so it is never `_` or
+ * `~`, never holds `/`, and holds nothing a listing locator reads as a
+ * mark. A blinded head must be letters and digits too.
+ *
+ * Blinded (`blind`), the node sees tokens, not words, and the leaf holds
+ * the token of every start of every word, so any term is still checked
+ * exactly. What it gives up: whole-word lists (a token has no start to
+ * list by), so a term longer than its head is always read from its head
+ * list; the leaf grows with the letters of the record, not its words;
+ * and the node still sees which records share a token, how many hold
+ * each (a one-letter head has few values and its list sizes say which
+ * letter it is), and every record's URI in the clear.
  */
 
 import type {
@@ -65,7 +77,8 @@ export interface PostingLayout {
   root: string;
   /**
    * Head lengths in code points, ascending: a posting per word per k.
-   * An index is written for one set; another set needs another root.
+   * An index is written for one set (and one `words`); another needs
+   * another root.
    */
   heads: number[];
   /**
@@ -74,6 +87,13 @@ export interface PostingLayout {
    * and digits only. The reader must be given the same function.
    */
   blind?: (token: string) => string;
+  /**
+   * Also keep a list per whole word. A term longer than its head is then
+   * read from the lists of the words it starts, when they are few, and
+   * one that starts no word costs one key. Not with `blind`: blinded
+   * words cannot be listed by their start.
+   */
+  words: boolean;
 }
 
 /** A record's words as the index last saw them. */
@@ -110,6 +130,7 @@ export interface CompiledLayout {
 const HOLE = /^\{([A-Za-z_][A-Za-z0-9_]*)\}$/;
 const TOKEN = /^[\p{L}\p{N}]+$/u;
 const LEAF_DIR = "_";
+const WORD_DIR = "~";
 
 /** Check a layout once, up front, and refuse what would misplace keys. */
 export function compileLayout(layout: PostingLayout): CompiledLayout {
@@ -183,6 +204,12 @@ export function compileLayout(layout: PostingLayout): CompiledLayout {
     );
   }
 
+  if (layout.words && layout.blind !== undefined) {
+    throw new SearchError(
+      "A blinded index cannot keep whole-word lists: blinded words cannot be listed by their start",
+    );
+  }
+
   const source =
     segments.map((s) =>
       s.hole === null
@@ -244,6 +271,13 @@ export function head(word: string, k: number): string {
 export const listOf = (root: string, token: string): string =>
   `${root}/${token}/`;
 
+/** The list of the records that have a whole word, under a root. */
+export const wordListOf = (root: string, word: string): string =>
+  `${root}/${WORD_DIR}/${word}/`;
+
+/** Where the whole-word lists start, under a root. */
+export const wordsOf = (root: string): string => `${root}/${WORD_DIR}/`;
+
 /** Where a record's leaf is, under a root. */
 export const leafOf = (root: string, tail: string): string =>
   `${root}/${LEAF_DIR}/${tail}`;
@@ -278,18 +312,23 @@ export function leafFor(c: CompiledLayout, recordWords: string[]): Leaf {
   return { heads: [...heads], prefixes: [...prefixes] };
 }
 
-/** The head tokens a leaf says have postings. */
-function leafHeads(c: CompiledLayout, leaf: Leaf): Set<string> {
+/** The lists a leaf says the record has postings in. */
+function listsOf(c: CompiledLayout, root: string, leaf: Leaf): Set<string> {
   if ("words" in leaf) {
     if (c.layout.blind !== undefined) {
       throw new SearchError("A leaf in the clear in a blinded index");
     }
-    return headTokens(c, leaf.words);
+    const lists = new Set<string>();
+    for (const t of headTokens(c, leaf.words)) lists.add(listOf(root, t));
+    if (c.layout.words) {
+      for (const w of leaf.words) lists.add(wordListOf(root, w));
+    }
+    return lists;
   }
   if (c.layout.blind === undefined) {
     throw new SearchError("A blinded leaf in an index in the clear");
   }
-  return new Set(leaf.heads);
+  return new Set(leaf.heads.map((t) => listOf(root, t)));
 }
 
 /**
@@ -385,11 +424,9 @@ export function indexRecord(
   }
   const tail = uri.slice(part.prefix.length);
   const leaf = leafOf(part.root, tail);
-  const had = before ? leafHeads(c, before) : new Set<string>();
+  const had = before ? listsOf(c, part.root, before) : new Set<string>();
   const stale = (keep: Set<string>) =>
-    [...had].filter((t) => !keep.has(t)).map((t) =>
-      listOf(part.root, t) + tail
-    );
+    [...had].filter((list) => !keep.has(list)).map((list) => list + tail);
 
   // Deleted, or no words: no postings, and no leaf, so whatever postings
   // it had find nothing.
@@ -400,13 +437,14 @@ export function indexRecord(
       stale: stale(new Set()),
     };
   }
-  const tokens = headTokens(c, now);
+  const next = leafFor(c, now);
+  const lists = listsOf(c, part.root, next);
   const outputs: Output[] = [];
-  for (const t of tokens) {
-    if (!had.has(t)) outputs.push([listOf(part.root, t) + tail, EMPTY]);
+  for (const list of lists) {
+    if (!had.has(list)) outputs.push([list + tail, EMPTY]);
   }
-  outputs.push([leaf, encodeLeaf(leafFor(c, now))]);
-  return { outputs, stale: stale(tokens) };
+  outputs.push([leaf, encodeLeaf(next)]);
+  return { outputs, stale: stale(lists) };
 }
 
 const EMPTY = new Uint8Array(0);

@@ -12,8 +12,10 @@
  *       "mutable://app/orgs/acme/{account}/notes/{id}?search=dent%20tue&limit=20",
  *     ]);
  *
- * Each term is read from one posting list, ordered by record URI. The
- * lists of all the terms are walked together (a leapfrog: every list
+ * Each term is read from one posting list, ordered by record URI: the
+ * list of its head, or, for a term longer than its head, the lists of
+ * the few whole words it starts, walked as one. The lists of all the
+ * terms are walked together (a leapfrog: every list
  * seeks to the furthest key any of them is at, until all agree), inside
  * the range the locator names and after its cursor. A key all lists
  * agree on is a candidate. A candidate the locator does not name is
@@ -51,6 +53,8 @@ import {
   leafOf,
   listOf,
   type PostingLayout,
+  wordListOf,
+  wordsOf,
 } from "./postings.ts";
 
 export interface PostingSearchOptions extends PostingLayout {
@@ -63,6 +67,10 @@ export interface PostingSearchOptions extends PostingLayout {
   /** Most keys asked for in one question. Default 256. */
   page?: number;
 }
+
+// The most words a term longer than its head is read through at once;
+// past it, the term's head list is read and checked against leaves.
+const UNION = 16;
 
 // Marks for the holes of a locator, characters no URI holds.
 const ONE = "\u0001";
@@ -144,12 +152,20 @@ export function listedKeys(node: ProtocolInterfaceNode): OrderedKeys {
   };
 }
 
+/** Something a leapfrog can seek through: tails, ascending. */
+interface Seeker {
+  /** The first tail at or after (`open`: after) `tail`, or null. */
+  seek(tail: string, open: boolean): Promise<string | null> | string | null;
+}
+
 /** One posting list, read forward a page at a time. */
-class PostingList {
+class PostingList implements Seeker {
   private keys: string[] = [];
   private start: { from: string; open: boolean } | null = null;
   private done = false;
   private size = 1;
+  private used = 0;
+  private handed: string | null = null;
   readonly below: string | null;
 
   /**
@@ -166,22 +182,29 @@ class PostingList {
     this.below = endTail === null ? upperBound(under) : list + endTail;
   }
 
-  /** The first tail at or after (`open`: after) `tail`, or null. */
   seek(tail: string, open: boolean): Promise<string | null> | string | null {
     const from = this.list + tail;
     if (this.start !== null && this.covers(from, open)) {
       for (const key of this.keys) {
         const d = compareUris(key, from);
-        if (d > 0 || (d === 0 && !open)) return key.slice(this.list.length);
+        if (d > 0 || (d === 0 && !open)) return this.hand(key);
       }
       if (this.done) return null;
     }
-    // Keys read one after another grow the page; a jump starts it small.
-    const last = this.keys[this.keys.length - 1];
-    this.size = this.start !== null && open && last === from
-      ? Math.min(this.page, this.size * 2)
-      : 1;
+    // A page whose keys were all used grows the next; one mostly jumped
+    // over starts it again at one key.
+    if (this.start !== null && this.used >= this.keys.length) {
+      this.size = Math.min(this.page, this.size * 2);
+    } else if (this.used * 2 < this.keys.length) this.size = 1;
     return this.read(from, open);
+  }
+
+  private hand(key: string): string {
+    if (key !== this.handed) {
+      this.handed = key;
+      this.used++;
+    }
+    return key.slice(this.list.length);
   }
 
   private covers(from: string, open: boolean): boolean {
@@ -221,7 +244,24 @@ class PostingList {
     this.keys = got;
     this.start = { from, open };
     this.done = got.length < limit;
-    return got.length > 0 ? got[0].slice(this.list.length) : null;
+    this.used = 0;
+    return got.length > 0 ? this.hand(got[0]) : null;
+  }
+}
+
+/** The tails of several lists as one: a term that starts several words. */
+class UnionList implements Seeker {
+  constructor(private readonly lists: PostingList[]) {}
+
+  async seek(tail: string, open: boolean): Promise<string | null> {
+    const at = await Promise.all(this.lists.map((l) => l.seek(tail, open)));
+    let least: string | null = null;
+    for (const t of at) {
+      if (t !== null && (least === null || compareUris(t, least) < 0)) {
+        least = t;
+      }
+    }
+    return least;
   }
 }
 
@@ -231,7 +271,7 @@ class PostingList {
  * once; when they all stand on one tail, that tail is in all of them.
  */
 async function* leapfrog(
-  lists: PostingList[],
+  lists: Seeker[],
   startTail: string,
   startOpen: boolean,
 ): AsyncGenerator<string> {
@@ -363,12 +403,38 @@ export function postingSearch(
   const page = Math.max(1, options.page ?? 256);
   const heads = options.heads;
 
-  /** The token of the list a term is read from, and whether it is exact. */
-  const listFor = (term: string): string => {
+  /** The head a term is read from: its longest head length, and exact? */
+  const headFor = (term: string): { token: string; exact: boolean } => {
     const length = Array.from(term).length;
     let k = heads[0];
     for (const h of heads) if (h <= length) k = h;
-    return c.token(head(term, k));
+    return { token: c.token(head(term, k)), exact: k === length };
+  };
+
+  /**
+   * The words a term starts, read from the whole-word lists one key per
+   * word, up to `UNION + 1`.
+   */
+  const wordsStarting = async (
+    keys: OrderedKeys,
+    root: string,
+    term: string,
+  ): Promise<string[]> => {
+    const base = wordsOf(root);
+    const under = base + term;
+    const below = upperBound(under);
+    const found: string[] = [];
+    let from = under;
+    while (found.length <= UNION) {
+      const [key] = await keys({ from, open: false, below, limit: 1, under });
+      if (key === undefined) break;
+      const word = key.slice(base.length, key.indexOf("/", base.length));
+      found.push(word);
+      const past = upperBound(wordListOf(root, word));
+      if (past === null) break;
+      from = past;
+    }
+    return found;
   };
 
   async function* matchesIn(
@@ -404,27 +470,56 @@ export function postingSearch(
     const narrow = s.lower.startsWith(prefix)
       ? s.lower.slice(prefix.length)
       : "";
-    const tokens = [...new Set(s.search.terms.map(listFor))];
-    const lists = tokens.map((t) => {
-      const list = listOf(part.root, t);
-      return new PostingList(keys, list, list + narrow, endTail, page);
-    });
+    const posting = (list: string) =>
+      new PostingList(keys, list, list + narrow, endTail, page);
+    const seekers = new Map<string, Seeker>();
+    for (const term of s.search.terms) {
+      const { token, exact } = headFor(term);
+      // A term longer than its head, read from the lists of the words it
+      // starts when they are few. Only where the locator names the whole
+      // partition: the word lists are listed across all of it.
+      if (!exact && c.layout.words && narrow === "") {
+        const starts = await wordsStarting(keys, part.root, term);
+        if (starts.length === 0) return;
+        if (starts.length <= UNION) {
+          const lists = starts.map((w) => posting(wordListOf(part.root, w)));
+          seekers.set(
+            `~${starts.join(" ")}`,
+            lists.length === 1 ? lists[0] : new UnionList(lists),
+          );
+          continue;
+        }
+      }
+      const list = listOf(part.root, token);
+      if (!seekers.has(list)) seekers.set(list, posting(list));
+    }
+
+    // Leaves are read a batch at a time: as many as are still needed, and
+    // more when candidates fail (stale postings, longer terms).
+    let batch = Math.min(need(), page);
     let pending: string[] = [];
     const verify = async function* () {
       const leaves = await node.read(pending.map((t) => leafOf(part.root, t)));
       const tails = pending;
       pending = [];
+      let found = 0;
       for (let i = 0; i < tails.length; i++) {
         const leaf = decodeLeaf(leaves[i][0], leaves[i][1]);
         if (leaf !== null && leafMatches(c, leaf, s.search.terms)) {
+          found++;
           yield prefix + tails[i];
         }
       }
+      // As many candidates as the share that passed says are needed.
+      batch = Math.min(
+        page,
+        Math.ceil(need() * tails.length / Math.max(found, 1)),
+      );
     };
-    for await (const tail of leapfrog(lists, startTail, open)) {
+    for await (const tail of leapfrog([...seekers.values()], startTail, open)) {
       if (!s.inScope(prefix + tail)) continue;
       pending.push(tail);
-      if (pending.length >= Math.min(need(), page)) {
+      if (pending.length >= batch) {
         yield* verify();
         if (need() <= 0) return;
       }

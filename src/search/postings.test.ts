@@ -138,6 +138,7 @@ const BY_ORG: PostingLayout = {
   scope: "mutable://app/orgs/{org}/",
   root: "mutable://app/search/{org}/notes",
   heads: [1, 2, 3],
+  words: true,
 };
 
 // One index per account, inside the account, beside its notes.
@@ -145,6 +146,7 @@ const BY_ACCOUNT: PostingLayout = {
   scope: "mutable://app/orgs/{org}/{account}/notes/",
   root: "mutable://app/orgs/{org}/{account}/.search/notes",
   heads: [1, 2, 4],
+  words: false,
 };
 
 Deno.test("postings - conformance on a memory node", async () => {
@@ -175,11 +177,17 @@ Deno.test("postings - conformance on SQLite, read by seeking", async () => {
 });
 
 Deno.test("postings - conformance with one head length, and with many", async () => {
-  for (const heads of [[1], [1, 2, 3, 5, 8, 13]]) {
+  for (
+    const [heads, words] of [[[1], true], [[1], false], [
+      [1, 2, 3, 5, 8, 13],
+      false,
+    ]] as const
+  ) {
     const { node, close } = await sqliteNode();
     try {
       await searchConformance(async (textOf) => {
-        const s = subject(node, { ...BY_ORG, heads }, textOf, nodeKeys);
+        const layout = { ...BY_ORG, heads: [...heads], words };
+        const s = subject(node, layout, textOf, nodeKeys);
         return { write: s.write, read: s.read };
       }, { seed: 7, globs: true });
     } finally {
@@ -464,6 +472,19 @@ Deno.test("postings - reads are bounded by what is found, inside the locator's w
     const long = await cost("commons");
     assertEquals(long.answer, []);
     assert(long.points <= 2000);
+
+    // With whole-word lists, a term that starts no word costs one key.
+    const words = subject(
+      metered(t.node, m),
+      { ...BY_ACCOUNT, words: true },
+      jsonText,
+      nodeKeys,
+    );
+    await words.write([[`${NOTES}9999`, { title: "common" }]]);
+    Object.assign(m, meter());
+    const [[, typo]] = await words.read([SEARCH + "commonz"]);
+    assertEquals(typo, []);
+    assertEquals(m.keys + m.points, 0);
   } finally {
     t.close();
   }
