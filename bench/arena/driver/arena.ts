@@ -60,6 +60,8 @@ const K = {
   failures: flag("failures", "on") === "on",
   fifth: flag("fifth", "on") === "on",
   hold: flag("hold", "off") === "on",
+  /** B0 shares the machine; off measures the others without its load. */
+  b0: flag("b0", "on") === "on",
   esUrl: flag("es-url", "http://127.0.0.1:9200"),
   neo4jUrl: flag("neo4j-url", "http://127.0.0.1:7478"),
   /** Elasticsearch `refresh` behind the follower: false, true or wait_for. */
@@ -81,7 +83,7 @@ const ENGINE_ARCH: Record<string, Arch> = {
   neo4j: "B-Neo4j",
 };
 const archs = ARCHS.filter((a) =>
-  a.startsWith("A") || a === "B0" ||
+  a.startsWith("A") || (a === "B0" && K.b0) ||
   K.engines.some((e) => ENGINE_ARCH[e] === a)
 );
 
@@ -221,7 +223,7 @@ await Promise.all(
     })
   ),
 );
-for (const engine of ["none", ...K.engines]) {
+for (const engine of [...(K.b0 ? ["none"] : []), ...K.engines]) {
   const p = await bProc(engine);
   setup[p.name] = await launch(p);
 }
