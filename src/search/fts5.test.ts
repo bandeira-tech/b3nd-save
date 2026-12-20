@@ -1,6 +1,6 @@
 /// <reference lib="deno.ns" />
 
-import { assertEquals, assertRejects } from "@std/assert";
+import { assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { type BindValue, Database } from "@db/sqlite";
 import type { Output } from "@bandeira-tech/b3nd-core/types";
 import { SaveClient, type SaveMapper } from "../clients/mod.ts";
@@ -13,6 +13,7 @@ import {
   backfillFts,
   ftsSearch,
   type FtsSearchOptions,
+  ftsSearchSchema,
   matchExpression,
   provisionFtsSearch,
 } from "./fts5.ts";
@@ -63,12 +64,16 @@ const mapJson: SaveMapper<unknown, unknown> = {
   }),
 };
 
-async function setup(textOf: TextOf, scope = ["mutable://app/"]) {
+async function setup(
+  textOf: TextOf,
+  scope = ["mutable://app/"],
+  prefixes: number[] = [],
+) {
   const db = new Database(":memory:");
   const executor = executorOf(db);
   const store = new SqliteStore("t", executor);
   await store.provisionEntity(store.entitySupport(BYTES_ENTITY));
-  provisionFtsSearch(executor, "t_search");
+  provisionFtsSearch(executor, "t_search", { prefixes });
   const inner = new SaveClient(mapJson, BYTES_ENTITY, store);
   const options: FtsSearchOptions = {
     executor,
@@ -129,6 +134,59 @@ Deno.test("fts5 - searchConformance passes", async () => {
     }
   } finally {
     for (const db of dbs) db.close();
+  }
+});
+
+Deno.test("fts5 - searchConformance passes over an index with prefix lists", async () => {
+  const dbs: Database[] = [];
+  try {
+    for (const seed of [1, 2, 3, 4, 5, 6]) {
+      const { found } = await searchConformance(async (textOf) => {
+        const { db, node } = await setup(textOf, undefined, [1, 2, 3]);
+        dbs.push(db);
+        return {
+          write: async (outputs) => {
+            await node.receive(outputs);
+          },
+          read: (locators) => node.read(locators),
+        };
+      }, { seed, globs: true });
+      if (found === 0) throw new Error(`seed ${seed} found nothing at all`);
+    }
+  } finally {
+    for (const db of dbs) db.close();
+  }
+});
+
+Deno.test("fts5 - prefix lists are the caller's choice, counted in letters", () => {
+  // Each word is kept with one mark in front, so a word of k letters is a
+  // prefix of k + 1 characters to the engine.
+  const [, fts] = ftsSearchSchema("t_search", { prefixes: [3, 1, 2, 1] });
+  assertEquals(fts.includes("prefix='2 3 4'"), true);
+  const [, none] = ftsSearchSchema("t_search", { prefixes: [] });
+  assertEquals(none.includes("prefix="), false);
+  for (
+    const bad of [undefined, {}, { prefixes: [0] }, { prefixes: [1.5] }, {
+      prefixes: "1",
+    }]
+  ) {
+    assertThrows(() =>
+      ftsSearchSchema("t_search", bad as unknown as { prefixes: number[] })
+    );
+  }
+  const db = new Database(":memory:");
+  try {
+    assertThrows(() =>
+      provisionFtsSearch(
+        executorOf(db),
+        "t_search",
+        undefined as unknown as { prefixes: number[] },
+      )
+    );
+    // Refused before anything is made.
+    assertEquals(db.prepare("SELECT name FROM sqlite_master").all(), []);
+  } finally {
+    db.close();
   }
 });
 
@@ -535,7 +593,7 @@ Deno.test("fts5 - the engine is asked only about records under the search's own 
     },
     transaction: (fn) => plain.transaction(() => fn(executor)),
   };
-  provisionFtsSearch(executor, "t_search");
+  provisionFtsSearch(executor, "t_search", { prefixes: [] });
   const kept = new Map<string, unknown>();
   const node = ftsSearch({
     receive: (outputs) =>
@@ -624,7 +682,7 @@ Deno.test("fts5 - one transaction around receive takes back the records when the
   try {
     const store = new SqliteStore("t", executor);
     await store.provisionEntity(store.entitySupport(BYTES_ENTITY));
-    provisionFtsSearch(executor, "t_search");
+    provisionFtsSearch(executor, "t_search", { prefixes: [] });
     // The index fails on one record, after the node behind has kept it.
     const textOf: TextOf = (uri, payload) => {
       if (uri.endsWith("/broken")) throw new Error("no text for this one");
@@ -677,7 +735,7 @@ Deno.test("ftsSearch - an index of an older layout is refused, not searched", as
   ]);
   // An index as an older layout left it: tables there, no layout mark.
   db.exec(`DROP TABLE "t_search_layout"`);
-  provisionFtsSearch(executor, "t_search");
+  provisionFtsSearch(executor, "t_search", { prefixes: [] });
   const refused = (e: unknown) => /has layout none/.test((e as Error).message);
   let error: unknown;
   try {
@@ -694,7 +752,7 @@ Deno.test("ftsSearch - an index of an older layout is refused, not searched", as
   // Dropped and provisioned again, it is filled by backfill and answers.
   db.exec(`DROP TABLE "t_search_docs"`);
   db.exec(`DROP TABLE "t_search_fts"`);
-  provisionFtsSearch(executor, "t_search");
+  provisionFtsSearch(executor, "t_search", { prefixes: [] });
   await backfillFts(inner, options);
   const [[, found]] = await ftsSearch(inner, options).read([
     "mutable://app/n/{id}?search=dent",

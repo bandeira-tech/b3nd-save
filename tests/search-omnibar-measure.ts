@@ -5,7 +5,9 @@
  *   - 16,302 records under one org: one tenant's 5,000 searchable records
  *     (2,000 notes, 3,000 events) and 3,000 sibling leaves of its events
  *     that no search reads (text null), among 40 other members' 200 each
- *     (80 notes, 60 events, 60 sibling leaves) and 302 shared records;
+ *     (80 notes, 60 events, 60 sibling leaves) and 302 shared records.
+ *     With `--org=typical`, every one of the 41 members holds what the
+ *     tenant holds (328,302 records);
  *   - an omnibar sends one `read` per keystroke holding one search
  *     locator per grant, each with `limit=5`: the tenant's notes and
  *     events, the shared folder, a glob over the whole org, then other
@@ -28,8 +30,8 @@
  *
  *     B3ND_ES_URL=http://127.0.0.1:9200 B3ND_NEO4J_URL=http://127.0.0.1:7477 \
  *       deno run -A tests/search-omnibar-measure.ts [runs] \
- *       [--only=scan,fts5,postings,elasticsearch,neo4j] [--batches=1,5,20,50] \
- *       [--json=<file>]
+ *       [--only=scan,fts5,fts5-prefixes,postings,elasticsearch,neo4j] [--batches=1,5,20,50] \
+ *       [--json=<file>] [--org=typical]
  *
  * A strategy whose URL is not set is skipped. The Elasticsearch index is
  * `omni-search-measure`, made and deleted here; the Neo4j database the URL
@@ -78,7 +80,14 @@ const flag = (name: string) =>
   Deno.args.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3);
 const RUNS = Number(args[0] ?? 30);
 const WARM = 3;
-const ALL = ["scan", "fts5", "postings", "elasticsearch", "neo4j"];
+const ALL = [
+  "scan",
+  "fts5",
+  "fts5-prefixes",
+  "postings",
+  "elasticsearch",
+  "neo4j",
+];
 const ONLY = (flag("only") ?? ALL.join(",")).split(",");
 const BATCHES = (flag("batches") ?? "1,5,20,50").split(",").map(Number);
 const JSON_OUT = flag("json");
@@ -190,8 +199,12 @@ function addMember(
     }
   }
 }
+const TYPICAL = flag("org") === "typical";
 addMember(TENANT, 2_000, 3_000, 3_000);
-for (let i = 1; i <= OTHERS; i++) addMember(member(i), 80, 60, 60);
+for (let i = 1; i <= OTHERS; i++) {
+  if (TYPICAL) addMember(member(i), 2_000, 3_000, 3_000);
+  else addMember(member(i), 80, 60, 60);
+}
 for (let i = 0; i < 302; i++) {
   corpus.push([`${ORG}shared/docs/d${pad(i, 4)}`, {
     title: sentence(4),
@@ -277,7 +290,17 @@ function truth(locator: string): string[] {
   if (got !== undefined) return got;
   const asked = parseSearchLocator(locator);
   got = [];
-  for (const uri of sortedUris) {
+  // Every URI in scope is at or after `lower` and before `upper`.
+  let lo = 0;
+  let hi = sortedUris.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (compareUris(sortedUris[mid], asked.lower) < 0) lo = mid + 1;
+    else hi = mid;
+  }
+  for (let k = lo; k < sortedUris.length; k++) {
+    const uri = sortedUris[k];
+    if (asked.upper !== null && compareUris(uri, asked.upper) >= 0) break;
     if (!asked.inScope(uri)) continue;
     if (!matchesWords(said.get(uri)!, asked.search)) continue;
     got.push(uri);
@@ -445,7 +468,9 @@ async function measure(s: Subject): Promise<void> {
 }
 
 console.log(
-  `${corpus.length} records under ${ORG}: ${TENANT} holds 2,000 notes, 3,000 events and 3,000 sibling leaves; ${OTHERS} others 80 notes, 60 events, 60 sibling leaves each; 302 shared. Searchable: ${said.size}.`,
+  `${corpus.length} records under ${ORG}: ${TENANT} holds 2,000 notes, 3,000 events and 3,000 sibling leaves; ${OTHERS} others ${
+    TYPICAL ? "as many" : "80 notes, 60 events, 60 sibling leaves"
+  } each; 302 shared. Searchable: ${said.size}.`,
 );
 console.log(
   `Typed: ${
@@ -473,20 +498,30 @@ if (ONLY.includes("scan")) {
   });
 }
 
-if (ONLY.includes("fts5")) {
-  provisionFtsSearch(main.executor, "omni");
+for (
+  const [only, table, prefixes] of [
+    ["fts5", "omni", []],
+    ["fts5-prefixes", "omni_p", [1, 2, 3]],
+  ] as const
+) {
+  if (!ONLY.includes(only)) continue;
+  provisionFtsSearch(main.executor, table, { prefixes: [...prefixes] });
   const node = ftsSearch(client, {
     executor: main.executor,
     textOf,
     scope: [ORG],
-    table: "omni",
+    table,
   });
   // Indexed as `receive` would: the store already holds the records, so
   // the node behind takes them again unchanged.
   for (let i = 0; i < corpus.length; i += 500) {
     await node.receive(bytes(corpus.slice(i, i + 500)));
   }
-  await measure({ strategy: "FTS5, scope tokens", node, meter: main.meter });
+  await measure({
+    strategy: `FTS5, scope tokens, prefixes [${prefixes.join(",")}]`,
+    node,
+    meter: main.meter,
+  });
 }
 
 if (ONLY.includes("postings")) {

@@ -51,6 +51,7 @@ export {
   type BackfillResult,
   type BackfillRun,
   FTS_LAYOUT,
+  type FtsSchemaOptions,
   ftsSearch,
   type FtsSearchOptions,
   ftsSearchSchema,

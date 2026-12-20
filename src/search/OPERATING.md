@@ -102,7 +102,9 @@ const executor: SqliteExecutor = {
 
 const store = new SqliteStore("t", executor);
 await store.provisionEntity(store.entitySupport(BYTES_ENTITY));
-provisionFtsSearch(executor, "t_search"); // once, by whoever owns the db
+// Once, by whoever owns the db. `prefixes`: search-word lengths kept as
+// prefix lists (see "Short searches" below); `[]` keeps none.
+provisionFtsSearch(executor, "t_search", { prefixes: [1, 2, 3] });
 
 const options: FtsSearchOptions = {
   executor,
@@ -128,6 +130,24 @@ search with a hole in the owner's place is refused (see [Doors](#doors)).
 
 The database must compare text by code point, which SQLite does by default; the
 wrapper checks once and refuses searches when it does not.
+
+### Short searches
+
+`prefixes` in `provisionFtsSearch` names the search-word lengths, in letters,
+that FTS5 keeps a prefix list for. It is required; `[]` keeps none. A word of
+another length is answered by merging the list of every indexed word it starts,
+once per search locator, and one or two letters start hundreds of words. On the
+omnibar fixture ([README](README.md#omnibar)), 50 locators of one letter took 35
+to 63 ms p50 with `[]` and 8 ms with `[1, 2, 3]`. The database holding the index
+grew from 3.19 to 4.13 MB. Answers are the same either way.
+
+A longer word that many records hold (`2026` in every dated record) is still
+merged once per locator: 43 ms p50 for 50 locators, with or without prefix
+lists.
+
+`prefixes` is read when the tables are made. An index already there keeps what
+it was made with; to change it, drop its tables, provision again and fill it
+with `backfillFts`.
 
 ### Filling an index for records already held
 
@@ -186,7 +206,7 @@ It would otherwise answer "nothing found" for records it holds.
 To move an index to a new layout:
 
 1. drop `{table}_docs`, `{table}_fts` and `{table}_layout`;
-2. call `provisionFtsSearch(executor, table)`;
+2. call `provisionFtsSearch(executor, table, { prefixes })`;
 3. fill it with `backfillFts`, a budget at a time.
 
 `provisionFtsSearch` never marks an index it did not make: an older index (docs
