@@ -159,7 +159,15 @@ export class Lane {
   readonly acks: number[] = [];
   lastError: string | null = null;
 
-  constructor(readonly target: Target, private readonly retryMs: number) {}
+  constructor(
+    readonly target: Target,
+    private readonly retryMs: number,
+    /** Told of each write when it is pushed and when it is acknowledged. */
+    private readonly watch?: {
+      pushed(op: WriteOp): void;
+      acked(op: WriteOp): void;
+    },
+  ) {}
 
   get queued(): number {
     return this.queue.length;
@@ -167,6 +175,7 @@ export class Lane {
 
   push(op: WriteOp): void {
     this.queue.push({ op, at: performance.now() });
+    this.watch?.pushed(op);
     if (!this.running) this.pump();
   }
 
@@ -180,6 +189,7 @@ export class Lane {
         this.acks.push(performance.now() - t);
         if (this.acks.length > 5000) this.acks.splice(0, 1000);
         this.queue.shift();
+        this.watch?.acked(op);
         this.done++;
         this.lastError = null;
       } catch (e) {

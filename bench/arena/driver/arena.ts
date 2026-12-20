@@ -10,7 +10,15 @@
 import { HttpClient, httpOutputsFrame, MOVE } from "../move.ts";
 import "./measure.ts";
 import { type AppEntry, APPS, LATE_APPS } from "../apps/registry.ts";
-import { buildWorld, type Person, recordUri, type World } from "../world.ts";
+import {
+  APPS_ROOT,
+  buildWorld,
+  ORGS_ROOT,
+  type Person,
+  placeRoot,
+  recordUri,
+  type World,
+} from "../world.ts";
 import { interpret } from "../../../src/search/declaration.ts";
 import { matches, parseSearch, type TextOf } from "../../../src/search/text.ts";
 import { DECODERS } from "../b/decoders.ts";
@@ -39,9 +47,19 @@ import { aTarget, bTarget, Lane, Truth, type WriteOp } from "./writers.ts";
 import {
   nodesOf,
   type NodeSpec,
+  shardOf,
   STRATEGIES,
   type StrategyArch,
 } from "./strategies.ts";
+import {
+  copyPrefix,
+  reconcile,
+  type ReconcileStats,
+  retire,
+  rowsUnder,
+  settledReceive,
+} from "../b/reshard.ts";
+import { isSearchRefusal } from "../../../src/search/refusal.ts";
 import { connection } from "@bandeira-tech/b3nd-core";
 import { mean, pct } from "./measure.ts";
 
@@ -74,8 +92,22 @@ const K = {
   /**
    * `engines`: A1, A2, B0 and one node per engine. `strategies`: A2 and
    * the routing strategies of strategies.ts, each a rig and its nodes.
+   * `reshard`: A2, S-shared and S-shard2, and two live moves (see
+   * "resharding drills" below): notes off the shared node onto a node of
+   * its own, and two shards grown to four.
    */
   suite: flag("suite", "engines"),
+  /** ms the resharding checker runs before and after each move. */
+  aroundMs: Number(flag("around-ms", "30000")),
+  /** Rows per page when a move reads a prefix. */
+  movePage: Number(flag("move-page", "500")),
+  /**
+   * How a move keeps the writes made while it copies: `dual` (the rig
+   * writes to both nodes until the flip) or `catchup` (writes stay on the
+   * old node; after the flip one pass copies what changed there), the
+   * control the arena measures `dual` against.
+   */
+  moveMode: flag("move-mode", "dual"),
   /** Which b3nd-move every B node and client speaks (see move.ts). */
   move: MOVE,
   esUrl: flag("es-url", "http://127.0.0.1:9200"),
@@ -101,14 +133,24 @@ const ENGINE_ARCH: Record<string, Arch> = {
   es: "B-ES",
   neo4j: "B-Neo4j",
 };
-if (K.suite !== "engines" && K.suite !== "strategies") {
-  throw new Error("--suite= is engines or strategies");
+if (!["engines", "strategies", "reshard"].includes(K.suite)) {
+  throw new Error("--suite= is engines, strategies or reshard");
+}
+if (K.moveMode !== "dual" && K.moveMode !== "catchup") {
+  throw new Error("--move-mode= is dual or catchup");
+}
+if (K.suite === "reshard") {
+  // The moves are the drill: no kills, no fifth app in the same run.
+  K.failures = false;
+  K.fifth = false;
 }
 const isStrategy = (a: Arch): a is StrategyArch =>
   (STRATEGIES as readonly Arch[]).includes(a);
 const archs = ARCHS.filter((a) =>
   K.suite === "strategies"
     ? a === "A2" || isStrategy(a)
+    : K.suite === "reshard"
+    ? a === "A2" || a === "S-shared" || a === "S-shard2"
     : a.startsWith("A") || (a === "B0" && K.b0) ||
       K.engines.some((e) => ENGINE_ARCH[e] === a)
 );
@@ -162,9 +204,15 @@ let live: AppEntry[] = [...APPS];
 // ── processes ──────────────────────────────────────────────────────
 
 const procs: Proc[] = [];
+const usesEs = K.suite !== "reshard" &&
+  (K.engines.includes("es") || K.suite === "strategies");
+const usesContainers = usesEs ||
+  (K.suite !== "reshard" && K.engines.includes("neo4j"));
 /** Stop every process and drop this run's Elasticsearch indexes. */
 async function teardown(): Promise<void> {
   for (const p of procs) await kill(p);
+  // A run without Elasticsearch leaves the shared cluster alone.
+  if (!usesEs) return;
   try {
     const es =
       await (await fetch(`${K.esUrl}/_cat/indices/${ES_PREFIX}-*?format=json`))
@@ -351,15 +399,21 @@ async function rigProc(arch: StrategyArch): Promise<Proc> {
     ready: async () => (await lagOf(port)).ready === true,
   };
 }
-/** A strategy's routing rule, as the driver uses it to place a removal. */
-const ownerOf = (arch: StrategyArch, uri: string) => {
+/**
+ * A strategy's routing rule, as the driver uses it to place a removal:
+ * every node whose patterns accept the URI, as the rig sends a write to
+ * every match (during a move's dual-write window that is two nodes).
+ */
+const ownersOf = (arch: StrategyArch, uri: string) => {
+  const out: string[] = [];
   for (const n of sNodes.values()) {
     if (n.arch !== arch) continue;
     if (connection(null, n.spec.patterns).accepts(uri)) {
-      return nodeName(arch, n.spec.id);
+      out.push(nodeName(arch, n.spec.id));
     }
   }
-  throw new Error(`${arch}: no node owns ${uri}`);
+  if (out.length === 0) throw new Error(`${arch}: no node owns ${uri}`);
+  return out;
 };
 
 const setup: Record<string, number> = {};
@@ -410,19 +464,76 @@ const portOfA = (arch: Arch) => (app: string) =>
   aPorts.get(`${arch}|${app}`) ?? null;
 const urlOfB = (arch: Arch) => () => `http://127.0.0.1:${bPorts.get(arch)}`;
 /** Where B's deletes go: the app's worker inside the node's process. */
-const removeFor = (arch: Arch) => (_app: string, uris: string[]) => {
-  const name = isStrategy(arch) ? ownerOf(arch, uris[0]) : arch;
-  const p = procs.find((x) => x.name === name);
-  if (!p) throw new Error(`no node ${name}`);
-  return removeVia(p, uris, 10_000);
+const removeFor = (arch: Arch) => async (_app: string, uris: string[]) => {
+  const names = isStrategy(arch) ? ownersOf(arch, uris[0]) : [arch];
+  for (const name of names) {
+    const p = procs.find((x) => x.name === name);
+    if (!p) throw new Error(`no node ${name}`);
+    await removeVia(p, uris, 10_000);
+  }
 };
 const bTargetOf = (arch: Arch) => bTarget(arch, urlOfB(arch), removeFor(arch));
+/**
+ * Per architecture, each record's writes in flight and when the last one
+ * was acknowledged: a check made while writers run compares only the
+ * records no write was touching (see `settledBefore`).
+ */
+const touches = new Map<
+  Arch,
+  Map<string, { pending: number; acked: number }>
+>();
+const touchKey = (app: string, place: string, id: string) =>
+  `${app}|${place}|${id}`;
+/** Writes acknowledged while a move ran, for the "writes during" count. */
+const ackLog: { arch: Arch; app: string; place: string; t: number }[] = [];
+let logAcks = false;
+function watchFor(arch: Arch) {
+  const m = new Map<string, { pending: number; acked: number }>();
+  touches.set(arch, m);
+  return {
+    pushed(op: WriteOp) {
+      if (op.kind === "fold") return;
+      const k = touchKey(op.entry.model.name, op.place, op.id);
+      const t = m.get(k) ?? { pending: 0, acked: 0 };
+      t.pending++;
+      m.set(k, t);
+    },
+    acked(op: WriteOp) {
+      if (op.kind === "fold") return;
+      const t = m.get(touchKey(op.entry.model.name, op.place, op.id))!;
+      t.pending--;
+      t.acked = now();
+      if (logAcks) {
+        ackLog.push({
+          arch,
+          app: op.entry.model.name,
+          place: op.place,
+          t: now(),
+        });
+      }
+    },
+  };
+}
+/** No write to this record is in flight, and the last was acked before `t`. */
+const settledBefore = (
+  arch: Arch,
+  app: string,
+  place: string,
+  id: string,
+  t: number,
+) => {
+  const x = touches.get(arch)?.get(touchKey(app, place, id));
+  return !x || (x.pending === 0 && x.acked < t);
+};
 const backends = new Map<Arch, Backend>();
 const lanes = new Map<Arch, Lane>();
 for (const arch of archs) {
   if (arch === "A1" || arch === "A2") {
     backends.set(arch, aBackend(arch, portOfA(arch), K.timeoutMs));
-    lanes.set(arch, new Lane(aTarget(arch, portOfA(arch)), 1000));
+    lanes.set(
+      arch,
+      new Lane(aTarget(arch, portOfA(arch)), 1000, watchFor(arch)),
+    );
   } else {
     backends.set(
       arch,
@@ -430,7 +541,7 @@ for (const arch of archs) {
         ? b0InWorker(urlOfB(arch), K.timeoutMs)
         : bBackend(arch, urlOfB(arch), K.timeoutMs),
     );
-    lanes.set(arch, new Lane(bTargetOf(arch), 1000));
+    lanes.set(arch, new Lane(bTargetOf(arch), 1000, watchFor(arch)));
   }
 }
 
@@ -849,9 +960,17 @@ const resourceLog: {
   cpuPct: number | null;
   mb: number | null;
 }[] = [];
+/** The machine's 1-minute load average, sampled with the resources. */
+const loadLog: { t: number; load1: number }[] = [];
+const uptime = async () =>
+  new TextDecoder().decode(
+    (await new Deno.Command("uptime", { stdout: "piped" }).output()).stdout,
+  ).trim();
+const uptimeAt: Record<string, string> = { start: await uptime() };
 async function resourceLoop() {
   let tick = 0;
   while (running || phase !== "done") {
+    loadLog.push({ t: now(), load1: Deno.loadavg()[0] });
     await sample(procs).catch(() => {});
     for (const p of procs) {
       if (p.up) {
@@ -863,10 +982,15 @@ async function resourceLoop() {
         });
       }
     }
-    if (tick++ % 2 === 0) {
+    if (tick++ % 2 === 0 && usesContainers) {
+      // Only the containers this run uses: none for FTS5 alone.
       const names = [
-        K.esContainer,
-        ...(K.engines.includes("neo4j") ? [K.neo4jContainer] : []),
+        ...(K.engines.includes("es") && K.suite !== "reshard"
+          ? [K.esContainer]
+          : []),
+        ...(K.engines.includes("neo4j") && K.suite !== "reshard"
+          ? [K.neo4jContainer]
+          : []),
       ];
       const got = await containerStats(names).catch(
         () => ({} as Record<string, { cpuMs: number; memMb: number }>),
@@ -1479,6 +1603,818 @@ async function addLateApps() {
   }
 }
 
+// ── resharding drills ──────────────────────────────────────────────
+
+/**
+ * A live move of a URI prefix from one node to another under the rig,
+ * with every typist, writer and probe running (`--suite=reshard`):
+ *
+ *  1. start the new node, empty but for the declarations;
+ *  2. dual-write: the new node's patterns join the rig's routes after the
+ *     old node's, so reads still go to the old node (first match) and
+ *     every write goes to both (every match); a removal goes to both;
+ *  3. copy the prefix from the old node in pages (`copyPrefix`);
+ *  4. reconcile until one pass finds both sides equal: a page read
+ *     racing a live write can carry an older version, or bring back a
+ *     record just removed, and the pass sets those from the old node,
+ *     which took every write;
+ *  5. wait until the new node's followers are in step, and check that
+ *     every record of the prefix is findable there, asking it directly;
+ *  6. flip: the old node's patterns lose the prefix, so reads and writes
+ *     go to the new node only;
+ *  7. retire: the old node's copy is removed in its own process.
+ *
+ * Why dual-write and not a catch-up pass after the flip: with the rig
+ * writing to both, a write is acknowledged only once both nodes settled
+ * it, so no write made during the move exists only on the old node. A
+ * catch-up after the flip would have to tell a late copy of an old write
+ * from a newer one on the new node, and b3nd's mutable URIs carry no
+ * version to compare: the copy could overwrite the newer write.
+ */
+
+const SLACK_MS = 300;
+const nodeUrl = (arch: StrategyArch, id: string) =>
+  `http://127.0.0.1:${sNodes.get(nodeName(arch, id))!.port}`;
+const rigClient = (url: string) =>
+  new HttpClient({
+    url,
+    codec: httpOutputsFrame(),
+    timeout: 60_000,
+    headers: { authorization: "Bearer tk-rig" },
+  });
+const reloadRoutes = async (arch: StrategyArch) => {
+  await writeRoutes(arch);
+  await (await fetch(`http://127.0.0.1:${sRigs.get(arch)}/arena/routes`, {
+    method: "POST",
+  })).text();
+};
+const removeOn = (arch: StrategyArch, id: string) => (uris: string[]) =>
+  removeVia(procs.find((p) => p.name === nodeName(arch, id))!, uris, 60_000);
+const appOf = (name: string) => live.find((e) => e.model.name === name)!;
+const isProbe = (id: string) => id.startsWith("n9");
+
+interface Scope {
+  apps: AppEntry[];
+  places: string[];
+}
+const targetsOf = (s: Scope) =>
+  s.apps.flatMap((e) => s.places.map((place) => ({ e, place })));
+
+/** What the live checker saw in each phase of a move. */
+interface Tally {
+  checks: number;
+  targets: number;
+  exact: number;
+  missing: number;
+  extra: number;
+  duplicated: number;
+  failed: number;
+  /** Records left out because a write was touching them. */
+  skipped: number;
+  examples: string[];
+}
+const tally = (): Tally => ({
+  checks: 0,
+  targets: 0,
+  exact: 0,
+  missing: 0,
+  extra: 0,
+  duplicated: 0,
+  failed: 0,
+  skipped: 0,
+  examples: [],
+});
+
+/** One search through the rig, every match, compared with the truth. */
+async function checkOnce(
+  arch: Arch,
+  p: Person,
+  q: string,
+  scope: Scope,
+  into: Tally,
+) {
+  const places = p.places.filter((x) => scope.places.includes(x));
+  if (places.length === 0) return;
+  let search;
+  try {
+    search = parseSearch(q);
+  } catch {
+    return;
+  }
+  const t = now();
+  const a = await backends.get(arch)!.search(p, q, scope.apps, places, "all");
+  into.checks++;
+  if (!a.ok) {
+    into.failed++;
+    if (into.examples.length < 4) {
+      into.examples.push(`failed: ${a.failed[0]?.error}`);
+    }
+    return;
+  }
+  const seen = new Map<string, number>();
+  for (const h of a.hits) {
+    const k = `${h.app}|${h.place}|${h.id}`;
+    seen.set(k, (seen.get(k) ?? 0) + 1);
+  }
+  for (const n of seen.values()) into.duplicated += n - 1;
+  const before = t - SLACK_MS;
+  for (const e of scope.apps) {
+    const textOf = textOfApp(e);
+    const app = e.model.name;
+    for (const place of places) {
+      into.targets++;
+      let wrong = 0;
+      const held = truth.of(app, place);
+      for (const [id, l] of held) {
+        if (!settledBefore(arch, app, place, id, before)) {
+          into.skipped++;
+          continue;
+        }
+        const text = textOf(
+          recordUri(place, app, id),
+          e.model.encode(l.fields),
+        );
+        const want = text !== null && matches(text, search);
+        const got = seen.has(`${app}|${place}|${id}`);
+        if (want && !got) {
+          into.missing++;
+          wrong++;
+          if (into.examples.length < 4) {
+            into.examples.push(`missing ${app} ${place} ${id} for "${q}"`);
+          }
+        }
+      }
+      for (const k of seen.keys()) {
+        const [ha, hp, id] = k.split("|");
+        if (ha !== app || hp !== place || held.has(id) || isProbe(id)) continue;
+        if (!settledBefore(arch, app, place, id, before)) continue;
+        into.extra++;
+        wrong++;
+        if (into.examples.length < 4) {
+          into.examples.push(`extra ${app} ${place} ${id} for "${q}"`);
+        }
+      }
+      if (wrong === 0) into.exact++;
+    }
+  }
+}
+
+/**
+ * Every record under the scope findable on one node, asked directly (not
+ * through the rig): each record is searched by a word of its own text,
+ * picked so that as few searches as possible cover every record.
+ */
+async function findableOn(arch: Arch, url: string, scope: Scope) {
+  const t = performance.now();
+  const c = rigClient(url);
+  const before = now() - SLACK_MS;
+  let records = 0;
+  let missing = 0;
+  let extra = 0;
+  let unchecked = 0;
+  let searches = 0;
+  let refused = 0;
+  const asks: {
+    locator: string;
+    app: string;
+    place: string;
+    word: string;
+    want: Set<string>;
+    got: Set<string>;
+  }[] = [];
+  for (const { e, place } of targetsOf(scope)) {
+    const app = e.model.name;
+    const textOf = textOfApp(e);
+    const words = new Map<string, string[]>();
+    const count = new Map<string, number>();
+    for (const [id, l] of truth.of(app, place)) {
+      if (!settledBefore(arch, app, place, id, before)) continue;
+      const text = textOf(recordUri(place, app, id), e.model.encode(l.fields));
+      const ws = text === null ? [] : [
+        ...new Set(
+          fold(text).split(/[^\p{L}\p{N}]+/u).filter((w) => {
+            if (w.length < 3 || !/^\p{L}+$/u.test(w)) return false;
+            try {
+              return matches(text, parseSearch(w));
+            } catch {
+              return false;
+            }
+          }),
+        ),
+      ];
+      if (ws.length === 0) {
+        unchecked++;
+        continue;
+      }
+      words.set(id, ws);
+      for (const w of ws) count.set(w, (count.get(w) ?? 0) + 1);
+    }
+    const byWord = new Map<string, Set<string>>();
+    for (const [id, ws] of words) {
+      const best = ws.reduce((x, y) => (count.get(y)! > count.get(x)! ? y : x));
+      if (!byWord.has(best)) byWord.set(best, new Set());
+      byWord.get(best)!.add(id);
+      records++;
+    }
+    for (const [word, want] of byWord) {
+      asks.push({
+        locator: `${placeRoot(place)}${app}/{id}?search=${
+          encodeURIComponent(word)
+        }&limit=1000&format=uris&x-search.index=${e.declaration.name}@${e.declaration.version}`,
+        app,
+        place,
+        word,
+        want,
+        got: new Set(),
+      });
+    }
+  }
+  let pending = asks.map((a) => ({ a, locator: a.locator }));
+  while (pending.length > 0) {
+    const more: typeof pending = [];
+    for (let i = 0; i < pending.length; i += 40) {
+      const batch = pending.slice(i, i + 40);
+      const answers = await c.read(batch.map((b) => b.locator));
+      searches += batch.length;
+      answers.forEach(([, answer], k) => {
+        const { a } = batch[k];
+        if (isSearchRefusal(answer)) {
+          refused++;
+          return;
+        }
+        for (const row of answer as unknown[]) {
+          if (typeof row === "string") {
+            a.got.add(row.slice(row.lastIndexOf("/") + 1));
+          } else if (Array.isArray(row) && typeof row[0] === "string") {
+            const next = (row[1] as { next?: unknown } | null)?.next;
+            if (next !== null && next !== undefined) {
+              more.push({ a, locator: row[0] });
+            }
+          }
+        }
+      });
+    }
+    pending = more;
+  }
+  for (const a of asks) {
+    // A record written or removed while the check ran is left out.
+    for (const id of a.want) {
+      if (a.got.has(id)) continue;
+      if (settledBefore(arch, a.app, a.place, id, before)) missing++;
+    }
+    const held = truth.of(a.app, a.place);
+    for (const id of a.got) {
+      if (held.has(id) || isProbe(id)) continue;
+      if (!settledBefore(arch, a.app, a.place, id, before)) continue;
+      extra++;
+    }
+  }
+  return {
+    records,
+    missing,
+    extra,
+    refused,
+    unchecked,
+    searches,
+    ms: Math.round(performance.now() - t),
+  };
+}
+
+/**
+ * What one node's store holds under the scope against the truth: every
+ * record there with the bytes the last acknowledged write gave it, its
+ * leaves, and nothing the truth removed. A record a write is touching is
+ * left out unless `exact`.
+ */
+async function storeAgainstTruth(
+  arch: Arch,
+  url: string,
+  scope: Scope,
+  exact: boolean,
+) {
+  const c = rigClient(url);
+  const before = now() - SLACK_MS;
+  const out = {
+    records: 0,
+    leaves: 0,
+    missing: 0,
+    stale: 0,
+    extra: 0,
+    missingLeaves: 0,
+    orphanLeaves: 0,
+    skipped: 0,
+    examples: [] as string[],
+  };
+  const note = (x: string) => {
+    if (out.examples.length < 6) out.examples.push(x);
+  };
+  for (const { e, place } of targetsOf(scope)) {
+    const app = e.model.name;
+    const rows = await rowsUnder(c, `${placeRoot(place)}${app}/`, 1000);
+    const held = truth.of(app, place);
+    const ok = (id: string) =>
+      exact || settledBefore(arch, app, place, id, before);
+    for (const [id, l] of held) {
+      if (!ok(id)) {
+        out.skipped++;
+        continue;
+      }
+      const uri = recordUri(place, app, id);
+      out.records++;
+      const got = rows.get(uri);
+      if (!got) {
+        out.missing++;
+        note(`missing ${uri}`);
+      } else {
+        const want = e.model.encode(l.fields);
+        if (
+          got.byteLength !== want.byteLength ||
+          got.some((b, i) => b !== want[i])
+        ) {
+          out.stale++;
+          note(`stale ${uri}`);
+        }
+      }
+      for (const suffix of l.siblings) {
+        out.leaves++;
+        if (!rows.has(uri + suffix)) {
+          out.missingLeaves++;
+          note(`missing leaf ${uri}${suffix}`);
+        }
+      }
+    }
+    for (const uri of rows.keys()) {
+      if (uri.endsWith("/_fold")) continue;
+      const base = uri.match(/^(.*\/[a-z]\d{6})(.*)$/);
+      if (!base) continue;
+      const id = base[1].slice(base[1].lastIndexOf("/") + 1);
+      if (isProbe(id) || held.has(id) || !ok(id)) continue;
+      if (base[2] === "") {
+        out.extra++;
+        note(`extra ${uri}`);
+      } else {
+        out.orphanLeaves++;
+        note(`orphan leaf ${uri}`);
+      }
+    }
+  }
+  return out;
+}
+const rowsOn = async (url: string, prefixes: string[]) => {
+  let n = 0;
+  for (const p of prefixes) {
+    n += (await rowsUnder(rigClient(url), p, 1000)).size;
+  }
+  return n;
+};
+
+interface MovePlan {
+  name: string;
+  arch: StrategyArch;
+  /** Nodes to start, empty but for declarations. */
+  start: NodeSpec[];
+  /** Each copy: from one node to another, these prefixes. */
+  legs: { from: string; to: string; prefixes: string[] }[];
+  scope: Scope;
+  /** Patterns per node id while both take writes, then after the flip. */
+  dual: Record<string, string[]>;
+  after: Record<string, string[]>;
+}
+const moves: Record<string, unknown>[] = [];
+
+async function waitInStep(arch: StrategyArch, ids: string[]) {
+  const t = performance.now();
+  for (;;) {
+    const l = await lags();
+    const quiet = ids.every((id) => {
+      const x = l[nodeName(arch, id)] as
+        | { pending?: number; sweeping?: boolean; down?: boolean }
+        | undefined;
+      return x && !x.down && (x.pending ?? 0) === 0 && !x.sweeping;
+    });
+    if (quiet || performance.now() - t > 120_000) return quiet;
+    await sleep(50);
+  }
+}
+
+async function runMove(m: MovePlan) {
+  const tallies = { before: tally(), during: tally(), after: tally() };
+  let phaseOf: keyof typeof tallies = "before";
+  const people = world.people.filter((p) =>
+    !p.who.endsWith("/probe") &&
+    p.places.some((x) => m.scope.places.includes(x))
+  );
+  const checkers = [...typists, ...people.filter((p) => !p.typist)].filter(
+    (p) => p.places.some((x) => m.scope.places.includes(x)),
+  ).slice(0, 16);
+  let checking = true;
+  const checker = (async () => {
+    let i = 0;
+    while (checking) {
+      const p = checkers[i++ % checkers.length];
+      const qs = typistStates.find((t) => t.p === p)?.queries ?? bank(p);
+      try {
+        const q = qs[Math.floor(Math.random() * qs.length)];
+        await checkOnce(m.arch, p, q, m.scope, tallies[phaseOf]);
+      } catch (e) {
+        tallies[phaseOf].failed++;
+        say(`checker: ${e}`);
+      }
+      await sleep(200);
+    }
+  })();
+  const r: Record<string, unknown> = { name: m.name, arch: m.arch };
+  const at: Record<string, number> = {};
+  at.checkFrom = now();
+  await sleep(K.aroundMs);
+  say(`move ${m.name}: starting ${m.start.map((s) => s.id).join(", ")}`);
+  const w = {
+    name: `move: ${m.name}`,
+    short: m.name,
+    archs: [m.arch] as Arch[],
+    from: now(),
+    to: Infinity,
+  };
+  windows.push(w);
+  phaseOf = "during";
+  at.start = now();
+  // 1. the new nodes: empty, the declarations seeded, no routes yet.
+  await Promise.all(m.start.map(async (spec) => {
+    const p = await strategyNodeProc(m.arch, { ...spec, patterns: [] }, DIR);
+    await launch(p, 120_000);
+  }));
+  at.started = now();
+  // 2. dual-write.
+  const setPatterns = (by: Record<string, string[]>) => {
+    for (const [id, patterns] of Object.entries(by)) {
+      sNodes.get(nodeName(m.arch, id))!.spec.patterns = patterns;
+    }
+  };
+  const dual = K.moveMode === "dual";
+  if (dual) {
+    setPatterns(m.dual);
+    await reloadRoutes(m.arch);
+  }
+  at.dual = now();
+  logAcks = true;
+  say(`move ${m.name}: ${dual ? "dual-write on" : "no dual-write"}; copying`);
+  // 3. copy: each leg in its own stream, its prefixes one after another.
+  const copies = await Promise.all(m.legs.map(async (leg) => {
+    const from = rigClient(nodeUrl(m.arch, leg.from));
+    const to = settledReceive(rigClient(nodeUrl(m.arch, leg.to)), leg.to);
+    const s = { outputs: 0, bytes: 0, pages: 0, ms: 0 };
+    const t = performance.now();
+    for (const prefix of leg.prefixes) {
+      const c = await copyPrefix(from, to, prefix, K.movePage);
+      s.outputs += c.outputs;
+      s.bytes += c.bytes;
+      s.pages += c.pages;
+    }
+    s.ms = performance.now() - t;
+    return s;
+  }));
+  at.copied = now();
+  const outputs = copies.reduce((n, c) => n + c.outputs, 0);
+  r.copy = {
+    outputs,
+    bytes: copies.reduce((n, c) => n + c.bytes, 0),
+    pages: copies.reduce((n, c) => n + c.pages, 0),
+    ms: Math.round(at.copied - at.dual),
+    outputsPerS: Math.round(outputs / ((at.copied - at.dual) / 1000)),
+  };
+  say(`move ${m.name}: copied ${JSON.stringify(r.copy)}`);
+  // 4. reconcile until a pass finds both sides equal (dual only: without
+  // the dual-write window the old node is ahead and the pass comes after
+  // the flip, as a catch-up).
+  const passes: ReconcileStats[] = [];
+  for (let pass = 0; pass < (dual ? 10 : 0); pass++) {
+    const got = await Promise.all(m.legs.map(async (leg) => {
+      const from = rigClient(nodeUrl(m.arch, leg.from));
+      const toC = rigClient(nodeUrl(m.arch, leg.to));
+      const toW = settledReceive(toC, leg.to);
+      const s: ReconcileStats = { differed: 0, written: 0, removed: 0, ms: 0 };
+      for (const prefix of leg.prefixes) {
+        const x = await reconcile(
+          from,
+          toC,
+          toW,
+          removeOn(m.arch, leg.to),
+          prefix,
+          1000,
+        );
+        s.differed += x.differed;
+        s.written += x.written;
+        s.removed += x.removed;
+        s.ms += x.ms;
+      }
+      return s;
+    }));
+    const s = got.reduce((x, y) => ({
+      differed: x.differed + y.differed,
+      written: x.written + y.written,
+      removed: x.removed + y.removed,
+      ms: Math.max(x.ms, y.ms),
+    }));
+    passes.push({ ...s, ms: Math.round(s.ms) });
+    if (s.differed === 0) break;
+  }
+  at.reconciled = now();
+  r.reconcile = passes;
+  // 5. the new nodes' indexes in step, and every record findable there.
+  const fresh = [...new Set(m.legs.map((l) => l.to))];
+  r.inStep = await waitInStep(m.arch, fresh);
+  at.inStep = now();
+  const findable = async (passes: number) => {
+    const checks = [];
+    for (let i = 0; i < passes; i++) {
+      const per = await Promise.all(fresh.map(async (id) => {
+        const places = m.legs.filter((l) => l.to === id).flatMap((l) =>
+          m.scope.places.filter((p) =>
+            l.prefixes.some((x) => x.startsWith(placeRoot(p)))
+          )
+        );
+        return await findableOn(m.arch, nodeUrl(m.arch, id), {
+          apps: m.scope.apps,
+          places,
+        });
+      }));
+      const c = per.reduce((x, y) => ({
+        records: x.records + y.records,
+        missing: x.missing + y.missing,
+        extra: x.extra + y.extra,
+        refused: x.refused + y.refused,
+        unchecked: x.unchecked + y.unchecked,
+        searches: x.searches + y.searches,
+        ms: Math.max(x.ms, y.ms),
+      }));
+      checks.push(c);
+      if (c.missing === 0 && c.extra === 0 && c.refused === 0) break;
+    }
+    at.findable = now();
+    r.findable = checks;
+  };
+  // Without dual-write the new node is behind until the catch-up: it is
+  // checked after it.
+  if (dual) await findable(20);
+  // 6. flip.
+  setPatterns(m.after);
+  await reloadRoutes(m.arch);
+  at.flip = now();
+  say(`move ${m.name}: flipped`);
+  if (!dual) {
+    // The catch-up: what changed on the old node while it copied is
+    // copied again. It cannot remove what the old node lacks (a record
+    // written to the new node since the flip looks the same), so it
+    // writes and never removes.
+    await sleep(1000);
+    const caught = { differed: 0, written: 0 };
+    for (const leg of m.legs) {
+      const from = rigClient(nodeUrl(m.arch, leg.from));
+      const toC = rigClient(nodeUrl(m.arch, leg.to));
+      const toW = settledReceive(toC, leg.to);
+      for (const prefix of leg.prefixes) {
+        const x = await reconcile(
+          from,
+          toC,
+          toW,
+          async () => {},
+          prefix,
+          1000,
+        );
+        caught.differed += x.differed;
+        caught.written += x.written;
+      }
+    }
+    r.catchup = caught;
+    at.caughtUp = now();
+    await waitInStep(m.arch, fresh);
+    await findable(3);
+  }
+  // 7. retire the old copy, in the old node's own process; a write sent
+  // under the old routes may still land: a second pass takes it.
+  await sleep(1000);
+  const retired = [];
+  for (let pass = 0; pass < 2; pass++) {
+    let removed = 0;
+    for (const leg of m.legs) {
+      for (const prefix of leg.prefixes) {
+        removed += (await retire(
+          rigClient(nodeUrl(m.arch, leg.from)),
+          removeOn(m.arch, leg.from),
+          prefix,
+          K.movePage,
+        )).removed;
+      }
+    }
+    retired.push(removed);
+  }
+  at.retired = now();
+  r.retired = retired;
+  logAcks = false;
+  w.to = now();
+  phaseOf = "after";
+  // Right after: the new owner against the truth, for every record no
+  // write is touching, and what the old owner still holds.
+  const newOwner = [];
+  for (const id of fresh) {
+    const places = m.legs.filter((l) => l.to === id).flatMap((l) =>
+      m.scope.places.filter((p) =>
+        l.prefixes.some((x) => x.startsWith(placeRoot(p)))
+      )
+    );
+    newOwner.push({
+      id,
+      ...(await storeAgainstTruth(
+        m.arch,
+        nodeUrl(m.arch, id),
+        { apps: m.scope.apps, places },
+        false,
+      )),
+    });
+  }
+  r.storeAfterMove = newOwner;
+  let residual = 0;
+  for (const leg of m.legs) {
+    residual += await rowsOn(nodeUrl(m.arch, leg.from), leg.prefixes);
+  }
+  r.residualOnOld = residual;
+  say(
+    `move ${m.name}: done in ${((now() - at.start) / 1000).toFixed(1)} s; ${
+      JSON.stringify({ newOwner, residual })
+    }`,
+  );
+  at.settled = now();
+  await sleep(K.aroundMs);
+  checking = false;
+  await checker;
+  at.checkTo = now();
+  r.at = Object.fromEntries(
+    Object.entries(at).map(([k, v]) => [k, Math.round(v - liveFrom)]),
+  );
+  r.ms = {
+    total: Math.round(at.retired - at.start),
+    startNodes: Math.round(at.started - at.start),
+    copy: Math.round(at.copied - at.dual),
+    reconcile: Math.round(at.reconciled - at.copied),
+    inStep: Math.round(at.inStep - at.reconciled),
+    findableCheck: Math.round(at.findable - at.inStep),
+    retire: Math.round(at.retired - (at.caughtUp ?? at.flip)),
+    catchup: at.caughtUp === undefined
+      ? null
+      : Math.round(at.caughtUp - at.flip),
+    /** From the first copied page to every record found on the new node. */
+    moveStartToFindable: Math.round(at.findable - at.dual),
+    copyEndToInStep: Math.round(at.inStep - at.copied),
+  };
+  r.writesDuring =
+    ackLog.filter((x) =>
+      x.arch === m.arch && x.t >= at.dual && x.t <= at.retired
+    ).length;
+  r.writesDuringInScope =
+    ackLog.filter((x) =>
+      x.arch === m.arch && x.t >= at.dual && x.t <= at.retired &&
+      m.scope.apps.some((e) => e.model.name === x.app) &&
+      m.scope.places.includes(x.place)
+    ).length;
+  r.checker = tallies;
+  r.mode = K.moveMode;
+  r.legs = m.legs.map((l) => ({
+    from: l.from,
+    to: l.to,
+    prefixes: l.prefixes.length,
+  }));
+  // What the final check after the run needs.
+  r.final = {
+    fresh,
+    scope: m.scope.apps.map((e) => e.model.name),
+    legs: m.legs,
+  };
+  moves.push(r);
+  say(`move ${m.name}: ${JSON.stringify(r.ms)}`);
+}
+
+/** Notes leave the shared node for a node of their own. */
+function splitPlan(): MovePlan {
+  const notes = appOf("notes");
+  const others = live.filter((e) => e !== notes).map((e) => e.model.name);
+  const appRoots = (app: string) => [`${ORGS_ROOT}*/*/${app}/**`];
+  return {
+    name: "notes off the shared node",
+    arch: "S-shared",
+    start: [{
+      id: "notes",
+      engine: "fts5",
+      apps: ["notes"],
+      places: [],
+      patterns: [],
+    }],
+    legs: [{
+      from: "all",
+      to: "notes",
+      prefixes: allPlaces.map((p) => `${placeRoot(p)}notes/`),
+    }],
+    scope: { apps: [notes], places: allPlaces },
+    dual: {
+      all: [`${ORGS_ROOT}**`, `${APPS_ROOT}**`],
+      notes: [...appRoots("notes"), `${APPS_ROOT}notes/**`],
+    },
+    // b3nd patterns have no "except": the shared node now lists the apps
+    // it keeps.
+    after: {
+      all: [...others.flatMap(appRoots), `${APPS_ROOT}**`],
+      notes: [...appRoots("notes"), `${APPS_ROOT}notes/**`],
+    },
+  };
+}
+
+/** Two shards grow to four: half of each shard's places move. */
+function growPlan(): MovePlan {
+  const now2 = (k: number) => allPlaces.filter((p) => shardOf(p, 2) === k);
+  const goes = (k: number) => allPlaces.filter((p) => shardOf(p, 4) === k);
+  // h % 4 is h % 2 or h % 2 + 2: shard1 keeps 0 and gives 2 to shard3,
+  // shard2 keeps 1 and gives 3 to shard4.
+  const keep1 = goes(0);
+  const keep2 = goes(1);
+  const to3 = goes(2);
+  const to4 = goes(3);
+  if (now2(0).length !== keep1.length + to3.length) {
+    throw new Error("grow: shard1's places do not split in two");
+  }
+  const pats = (ps: string[]) => [
+    ...ps.map((p) => `${ORGS_ROOT}${p}/**`),
+    `${APPS_ROOT}**`,
+  ];
+  return {
+    name: "two shards grow to four",
+    arch: "S-shard2",
+    start: [3, 4].map((k) => ({
+      id: `shard${k}`,
+      engine: "fts5" as const,
+      apps: null,
+      places: [],
+      patterns: [],
+    })),
+    legs: [
+      { from: "shard1", to: "shard3", prefixes: to3.map(placeRoot) },
+      { from: "shard2", to: "shard4", prefixes: to4.map(placeRoot) },
+    ],
+    scope: { apps: live, places: [...to3, ...to4] },
+    dual: {
+      shard1: pats([...keep1, ...to3]),
+      shard2: pats([...keep2, ...to4]),
+      shard3: pats(to3),
+      shard4: pats(to4),
+    },
+    after: {
+      shard1: pats(keep1),
+      shard2: pats(keep2),
+      shard3: pats(to3),
+      shard4: pats(to4),
+    },
+  };
+}
+
+async function reshardDrills() {
+  await sleep(Math.max(0, liveFrom + 0.1 * K.duration * 1000 - now()));
+  if (archs.includes("S-shared")) await runMove(splitPlan());
+  if (archs.includes("S-shard2")) await runMove(growPlan());
+}
+
+/** After the run, writers stopped: each moved prefix against the truth. */
+async function finalMoveChecks() {
+  for (const r of moves) {
+    const arch = r.arch as StrategyArch;
+    const f = r.final as {
+      fresh: string[];
+      scope: string[];
+      legs: MovePlan["legs"];
+    };
+    const owner = [];
+    for (const id of f.fresh) {
+      const places = allPlaces.filter((p) =>
+        f.legs.some((l) =>
+          l.to === id && l.prefixes.some((x) => x.startsWith(placeRoot(p)))
+        )
+      );
+      owner.push({
+        id,
+        ...(await storeAgainstTruth(arch, nodeUrl(arch, id), {
+          apps: f.scope.map(appOf),
+          places,
+        }, true)),
+      });
+    }
+    let residual = 0;
+    for (const l of f.legs) {
+      residual += await rowsOn(nodeUrl(arch, l.from), l.prefixes);
+    }
+    r.storeAtEnd = owner;
+    r.residualAtEnd = residual;
+    delete r.final;
+    say(`final check ${r.name}: ${JSON.stringify({ owner, residual })}`);
+  }
+}
+
 // ── correctness ────────────────────────────────────────────────────
 
 interface Diff {
@@ -1609,10 +2545,15 @@ const loops = [
   ...archs.map((a, i) => probeLoop(a, (i * K.probeMs) / archs.length)),
 ];
 const side = [(async () => {
+  if (K.suite === "reshard") await reshardDrills();
   if (K.failures) await failures();
   if (K.fifth) await addLateApps();
 })()];
-await sleep(K.duration * 1000);
+// The moves run under live load to their end, however long they take.
+await Promise.all([
+  sleep(K.duration * 1000),
+  K.suite === "reshard" ? side[0] : null,
+]);
 running = false;
 phase = "settling";
 say("live run over; draining writes");
@@ -1635,6 +2576,7 @@ for (let quiet = 0; quiet < 3 && performance.now() < settleUntil;) {
   await sleep(1000);
 }
 await sleep(1500); // Elasticsearch's refresh interval
+if (moves.length > 0) await finalMoveChecks();
 phase = "correctness";
 say("checking every architecture against the truth");
 const diff = await correctness();
@@ -1757,6 +2699,28 @@ const results = {
 
   fifth,
   correctness: diff,
+  reshard: moves,
+  load: {
+    uptime: { ...uptimeAt, end: await uptime() },
+    load1: {
+      median: pct(loadLog.map((x) => x.load1), 0.5),
+      max: loadLog.length ? Math.max(...loadLog.map((x) => x.load1)) : null,
+    },
+    log: loadLog.map((x) => ({
+      t: Math.round((x.t - liveFrom) / 1000),
+      load1: Math.round(x.load1 * 100) / 100,
+    })),
+  },
+  /** Every settled keystroke's time, architecture, e2e and node ms. */
+  settles: K.suite === "reshard"
+    ? settles.map((x) => ({
+      t: Math.round(x.t - liveFrom),
+      arch: x.arch,
+      e2e: Math.round(x.e2e * 10) / 10,
+      node: x.nodeMax === null ? null : Math.round(x.nodeMax * 10) / 10,
+      ok: x.ok,
+    }))
+    : undefined,
 };
 const outFile = `${K.out}/${RUN}.json`;
 await Deno.writeTextFile(outFile, JSON.stringify(results, null, 1));

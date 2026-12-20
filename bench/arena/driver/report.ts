@@ -198,3 +198,128 @@ for (const [a, v] of Object.entries(d.correctness.diffs) as [string, Any][]) {
   ];
   for (const e of new Set(shown)) console.log(`- ${a}: ${e}`);
 }
+
+if (d.load) {
+  console.log(
+    `\nMachine load (1-minute average, sampled every 3 s): median ${
+      n(d.load.load1.median, 1)
+    }, max ${
+      n(d.load.load1.max, 1)
+    }. \`uptime\` at the start: ${d.load.uptime.start}; at the end: ${d.load.uptime.end}.`,
+  );
+}
+
+if (d.reshard?.length) {
+  const q = (xs: number[], p: number) => {
+    if (xs.length === 0) return null;
+    const s = [...xs].sort((a, b) => a - b);
+    return s[Math.min(s.length - 1, Math.floor(p * s.length))];
+  };
+  for (const m of d.reshard as Any[]) {
+    const at = m.at;
+    console.log(`\n#### Move: ${m.name} (${m.arch}, ${m.mode})\n`);
+    console.log(
+      `Copied ${n(m.copy.outputs)} outputs (${
+        bytes(m.copy.bytes)
+      }) in ${m.copy.pages} pages over ${m.legs.length} leg(s): ${
+        n(m.copy.outputsPerS)
+      } outputs/s. Phases (ms): ${
+        Object.entries(m.ms).map(([k, v]) => `${k} ${ms(v as number)}`).join(
+          ", ",
+        )
+      }. Reconcile passes: ${JSON.stringify(m.reconcile)}. Catch-up: ${
+        JSON.stringify(m.catchup ?? null)
+      }. Findable checks: ${JSON.stringify(m.findable)}. Retired: ${
+        m.retired.join(" + ")
+      }.\n`,
+    );
+    const ranges: [string, number, number][] = [
+      ["before", at.checkFrom, at.start],
+      ["during", at.start, at.retired],
+      ["after", at.settled ?? at.retired, at.checkTo],
+    ];
+    head([
+      "",
+      "phase",
+      "seconds",
+      "keystrokes",
+      "e2e p50 / p95 ms",
+      "node p95 ms",
+      "not complete",
+    ]);
+    for (const arch of [m.arch, "A2"]) {
+      for (const [name, from, to] of ranges) {
+        const xs = (d.settles as Any[]).filter((s) =>
+          s.arch === arch && s.t >= from && s.t < to
+        );
+        const ok = xs.filter((s) => s.ok);
+        row([
+          arch,
+          name,
+          n((to - from) / 1000, 1),
+          n(xs.length),
+          `${ms(q(ok.map((s) => s.e2e), 0.5))} / ${
+            ms(q(ok.map((s) => s.e2e), 0.95))
+          }`,
+          ms(q(ok.map((s) => s.node).filter((x) => x !== null), 0.95)),
+          n(xs.length - ok.length),
+        ]);
+      }
+    }
+    console.log(
+      "\nLive checker (searches through the rig, every match, moved scope only, against the truth; records a write was touching left out):\n",
+    );
+    head([
+      "phase",
+      "checks",
+      "targets",
+      "exact",
+      "rows missing",
+      "rows extra",
+      "duplicated",
+      "reads failed",
+      "left out",
+    ]);
+    for (const [k, v] of Object.entries(m.checker) as [string, Any][]) {
+      row([
+        k,
+        n(v.checks),
+        n(v.targets),
+        n(v.exact),
+        n(v.missing),
+        n(v.extra),
+        n(v.duplicated),
+        n(v.failed),
+        n(v.skipped),
+      ]);
+    }
+    const lost = (xs: Any[]) =>
+      xs.reduce(
+        (a, x) => a + x.missing + x.stale + x.extra + x.missingLeaves,
+        0,
+      );
+    console.log(
+      `\nWrites acknowledged during the move: ${n(m.writesDuring)} (${
+        n(m.writesDuringInScope)
+      } in the moved scope). New owner against the truth right after the move: ${
+        JSON.stringify(
+          m.storeAfterMove.map((x: Any) => ({
+            ...x,
+            examples: x.examples.slice(0, 2),
+          })),
+        )
+      }; at the end of the run, writers stopped: ${
+        JSON.stringify(
+          m.storeAtEnd.map((x: Any) => ({
+            ...x,
+            examples: x.examples.slice(0, 2),
+          })),
+        )
+      }. Lost (missing + stale + resurrected + missing leaves): ${
+        lost(m.storeAfterMove)
+      } right after, ${
+        lost(m.storeAtEnd)
+      } at the end. Left on the old node: ${m.residualOnOld} right after, ${m.residualAtEnd} at the end.`,
+    );
+  }
+}
