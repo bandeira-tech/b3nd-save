@@ -25,8 +25,11 @@ export type Arch =
   | "B-FTS5"
   | "B-ES"
   | "B-Neo4j"
-  | "B-routed"
-  | "B-fanout";
+  | "S-shared"
+  | "S-app"
+  | "S-engine"
+  | "S-shard2"
+  | "S-shard4";
 export const ARCHS: Arch[] = [
   "A1",
   "A2",
@@ -34,8 +37,11 @@ export const ARCHS: Arch[] = [
   "B-FTS5",
   "B-ES",
   "B-Neo4j",
-  "B-routed",
-  "B-fanout",
+  "S-shared",
+  "S-app",
+  "S-engine",
+  "S-shard2",
+  "S-shard4",
 ];
 
 export interface Hit {
@@ -343,61 +349,6 @@ export function b0InWorker(url: () => string, timeoutMs: number): Backend {
           mode,
         });
       });
-    },
-  };
-}
-
-/**
- * B-fanout: the same per-app search nodes as B-routed, without the rig.
- * The client sends one read per app's node, in parallel, so a dead node
- * loses that app's targets only.
- */
-export function bFanoutBackend(
-  urlOf: (app: string) => string | null,
-  timeoutMs: number,
-): Backend {
-  return {
-    arch: "B-fanout",
-    async search(person, q, apps, places, mode) {
-      const t = performance.now();
-      const parts = await Promise.all(apps.map((e) => {
-        const url = urlOf(e.model.name);
-        return bBackend(
-          "B-fanout",
-          () => url ?? "http://127.0.0.1:9",
-          timeoutMs,
-        )
-          .search(person, q, [e], places, mode)
-          .then((a) => ({ e, a }));
-      }));
-      const failed: Answer["failed"] = [];
-      const hits: Hit[] = [];
-      const trace: Trace = { requests: 0, up: 0, down: 0, node: [] };
-      let rows = 0;
-      let raw = 0;
-      for (const { e, a } of parts) {
-        trace.requests += a.trace.requests;
-        trace.up += a.trace.up;
-        trace.down += a.trace.down;
-        trace.node.push(...a.trace.node);
-        rows += a.rows;
-        raw += a.raw;
-        hits.push(...a.hits);
-        for (const f of a.failed) {
-          for (const place of places) {
-            failed.push({ what: `${e.model.name} @ ${place}`, error: f.error });
-          }
-        }
-      }
-      return {
-        ok: failed.length === 0,
-        failed,
-        hits,
-        rows,
-        raw,
-        trace,
-        e2e: performance.now() - t,
-      };
     },
   };
 }

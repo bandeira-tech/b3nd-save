@@ -34,9 +34,15 @@ import {
   b0InWorker,
   type Backend,
   bBackend,
-  bFanoutBackend,
 } from "./omnibar.ts";
 import { aTarget, bTarget, Lane, Truth, type WriteOp } from "./writers.ts";
+import {
+  nodesOf,
+  type NodeSpec,
+  STRATEGIES,
+  type StrategyArch,
+} from "./strategies.ts";
+import { connection } from "@bandeira-tech/b3nd-core";
 import { mean, pct } from "./measure.ts";
 
 // ── knobs ──────────────────────────────────────────────────────────
@@ -63,8 +69,11 @@ const K = {
   hold: flag("hold", "off") === "on",
   /** B0 shares the machine; off measures the others without its load. */
   b0: flag("b0", "on") === "on",
-  /** B-routed and B-fanout: one search node per app, behind a rig or not. */
-  routed: flag("routed", "on") === "on",
+  /**
+   * `engines`: A1, A2, B0 and one node per engine. `strategies`: A2 and
+   * the routing strategies of strategies.ts, each a rig and its nodes.
+   */
+  suite: flag("suite", "engines"),
   /** Which b3nd-move every B node and client speaks (see move.ts). */
   move: MOVE,
   esUrl: flag("es-url", "http://127.0.0.1:9200"),
@@ -90,10 +99,16 @@ const ENGINE_ARCH: Record<string, Arch> = {
   es: "B-ES",
   neo4j: "B-Neo4j",
 };
+if (K.suite !== "engines" && K.suite !== "strategies") {
+  throw new Error("--suite= is engines or strategies");
+}
+const isStrategy = (a: Arch): a is StrategyArch =>
+  (STRATEGIES as readonly Arch[]).includes(a);
 const archs = ARCHS.filter((a) =>
-  a.startsWith("A") || (a === "B0" && K.b0) ||
-  K.engines.some((e) => ENGINE_ARCH[e] === a) ||
-  ((a === "B-routed" || a === "B-fanout") && K.routed)
+  K.suite === "strategies"
+    ? a === "A2" || isStrategy(a)
+    : a.startsWith("A") || (a === "B0" && K.b0) ||
+      K.engines.some((e) => ENGINE_ARCH[e] === a)
 );
 
 // ── log and state the dashboard reads ──────────────────────────────
@@ -145,6 +160,30 @@ let live: AppEntry[] = [...APPS];
 // ── processes ──────────────────────────────────────────────────────
 
 const procs: Proc[] = [];
+/** Stop every process and drop this run's Elasticsearch indexes. */
+async function teardown(): Promise<void> {
+  for (const p of procs) await kill(p);
+  try {
+    const es =
+      await (await fetch(`${K.esUrl}/_cat/indices/${ES_PREFIX}-*?format=json`))
+        .json() as { index: string }[];
+    for (const { index } of es) {
+      await fetch(`${K.esUrl}/${index}`, { method: "DELETE" }).then((r) =>
+        r.text()
+      );
+    }
+    say(`deleted ${es.length} Elasticsearch indexes ${ES_PREFIX}-*`);
+  } catch (e) {
+    say(`could not delete Elasticsearch indexes: ${e}`);
+  }
+}
+// A run that fails still leaves nothing running and no indexes behind.
+globalThis.addEventListener("unhandledrejection", async (e) => {
+  e.preventDefault();
+  console.error("the run failed:", e.reason);
+  await teardown();
+  Deno.exit(1);
+});
 const aPorts = new Map<string, number>(); // `${arch}|${app}`
 const bPorts = new Map<Arch, number>();
 const healthz = (port: number) => async () =>
@@ -217,31 +256,52 @@ async function bProc(engine: string): Promise<Proc> {
   };
 }
 
-/** B-routed: one FTS5 search node per app, each holding that app only. */
-const routedPorts = new Map<string, number>();
-const ROUTES = `${DIR}/routes.json`;
-async function routedProc(e: AppEntry): Promise<Proc> {
+/** The strategies' nodes and rigs: ports, and what each node holds. */
+const sNodes = new Map<
+  string,
+  { arch: StrategyArch; spec: NodeSpec; port: number }
+>();
+const sRigs = new Map<StrategyArch, number>();
+const allPlaces = world.spaces.map((s) => s.place);
+const nodeName = (arch: StrategyArch, id: string) => `${arch} ${id}`;
+async function strategyNodeProc(
+  arch: StrategyArch,
+  spec: NodeSpec,
+  seedDir = DIR,
+): Promise<Proc> {
   const port = await freePort();
-  const app = e.model.name;
-  routedPorts.set(app, port);
+  const name = nodeName(arch, spec.id);
+  sNodes.set(name, { arch, spec, port });
+  const file = `${DIR}/${arch}-${spec.id}`;
+  const args = [
+    new URL("../b/node.ts", import.meta.url).pathname,
+    `--engine=${spec.engine}`,
+    `--port=${port}`,
+    `--db=${file}.db`,
+    `--seed=${seedDir}`,
+    `--grants=${grants}`,
+    "--batch=500",
+    "--retry=500",
+    `--es-url=${K.esUrl}`,
+    `--es-prefix=${ES_PREFIX}-${arch.toLowerCase()}-${spec.id}`,
+    `--es-refresh=${K.esRefresh}`,
+    `--neo4j-url=${K.neo4jUrl}`,
+    `--move=${K.move}`,
+  ];
+  if (spec.apps) args.push(`--apps=${spec.apps.join(",")}`);
+  if (spec.places) {
+    await Deno.writeTextFile(
+      `${file}.places.json`,
+      JSON.stringify(spec.places),
+    );
+    args.push(`--places=${file}.places.json`);
+  }
   return {
-    name: `B-routed ${app}`,
-    arch: "B-routed",
-    app,
+    name,
+    arch,
     port,
-    args: [
-      new URL("../b/node.ts", import.meta.url).pathname,
-      "--engine=fts5",
-      `--apps=${app}`,
-      `--port=${port}`,
-      `--db=${DIR}/B-routed-${app}.db`,
-      `--seed=${DIR}`,
-      `--grants=${grants}`,
-      "--batch=500",
-      "--retry=500",
-      `--move=${K.move}`,
-    ],
-    log: `${DIR}/B-routed-${app}.log`,
+    args,
+    log: `${file}.log`,
     child: null,
     pid: null,
     up: false,
@@ -251,28 +311,34 @@ async function routedProc(e: AppEntry): Promise<Proc> {
     jobs: { writer: null, waiting: new Map() },
   };
 }
-const writeRoutes = () =>
+const routesFile = (arch: StrategyArch) => `${DIR}/routes-${arch}.json`;
+const writeRoutes = (arch: StrategyArch) =>
   Deno.writeTextFile(
-    ROUTES,
-    JSON.stringify(Object.fromEntries(
-      [...routedPorts].map(([app, port]) => [app, `http://127.0.0.1:${port}`]),
-    )),
+    routesFile(arch),
+    JSON.stringify(
+      [...sNodes.values()].filter((n) => n.arch === arch).map((n) => ({
+        id: n.spec.id,
+        url: `http://127.0.0.1:${n.port}`,
+        patterns: n.spec.patterns,
+      })),
+    ),
   );
-async function rigProc(): Promise<Proc> {
+async function rigProc(arch: StrategyArch): Promise<Proc> {
   const port = await freePort();
-  bPorts.set("B-routed", port);
+  sRigs.set(arch, port);
+  bPorts.set(arch, port);
   return {
-    name: "B-routed rig",
-    arch: "B-routed",
+    name: `${arch} rig`,
+    arch,
     port,
     args: [
       new URL("../b/rig.ts", import.meta.url).pathname,
       `--port=${port}`,
       `--grants=${grants}`,
-      `--routes=${ROUTES}`,
+      `--routes=${routesFile(arch)}`,
       `--move=${K.move}`,
     ],
-    log: `${DIR}/B-routed-rig.log`,
+    log: `${DIR}/${arch}-rig.log`,
     child: null,
     pid: null,
     up: false,
@@ -281,6 +347,16 @@ async function rigProc(): Promise<Proc> {
     ready: async () => (await lagOf(port)).ready === true,
   };
 }
+/** A strategy's routing rule, as the driver uses it to place a removal. */
+const ownerOf = (arch: StrategyArch, uri: string) => {
+  for (const n of sNodes.values()) {
+    if (n.arch !== arch) continue;
+    if (connection(null, n.spec.patterns).accepts(uri)) {
+      return nodeName(arch, n.spec.id);
+    }
+  }
+  throw new Error(`${arch}: no node owns ${uri}`);
+};
 
 const setup: Record<string, number> = {};
 async function launch(p: Proc, timeoutMs = 900_000): Promise<number> {
@@ -294,32 +370,44 @@ async function launch(p: Proc, timeoutMs = 900_000): Promise<number> {
 phase = "setup";
 await Promise.all(
   APPS.flatMap((e) =>
-    (["A1", "A2"] as const).map(async (arch) => {
-      const p = await aProc(arch, e, `seed-${e.model.name}.jsonl`);
-      setup[p.name] = await launch(p);
-    })
+    (["A1", "A2"] as const).filter((a) => archs.includes(a)).map(
+      async (arch) => {
+        const p = await aProc(arch, e, `seed-${e.model.name}.jsonl`);
+        setup[p.name] = await launch(p);
+      },
+    )
   ),
 );
-for (const engine of [...(K.b0 ? ["none"] : []), ...K.engines]) {
-  const p = await bProc(engine);
-  setup[p.name] = await launch(p);
-}
-if (K.routed) {
-  await Promise.all(APPS.map(async (e) => {
-    const p = await routedProc(e);
+if (K.suite === "engines") {
+  for (const engine of [...(K.b0 ? ["none"] : []), ...K.engines]) {
+    const p = await bProc(engine);
     setup[p.name] = await launch(p);
-  }));
-  await writeRoutes();
-  const rig = await rigProc();
+  }
+}
+const appNames = APPS.map((e) => e.model.name);
+const neo4jOn = K.engines.includes("neo4j");
+for (const arch of archs.filter(isStrategy)) {
+  // A strategy is ready when every node has filled: its setup time is the
+  // slowest node's, since they start together.
+  const t = performance.now();
+  await Promise.all(
+    nodesOf(arch, appNames, allPlaces, neo4jOn).map(async (spec) => {
+      const p = await strategyNodeProc(arch, spec);
+      setup[p.name] = await launch(p);
+    }),
+  );
+  await writeRoutes(arch);
+  const rig = await rigProc(arch);
   setup[rig.name] = await launch(rig);
+  setup[`${arch} (all nodes)`] = performance.now() - t;
 }
 
 const portOfA = (arch: Arch) => (app: string) =>
   aPorts.get(`${arch}|${app}`) ?? null;
 const urlOfB = (arch: Arch) => () => `http://127.0.0.1:${bPorts.get(arch)}`;
 /** Where B's deletes go: the app's worker inside the node's process. */
-const removeFor = (arch: Arch) => (app: string, uris: string[]) => {
-  const name = arch === "B-routed" ? `B-routed ${app}` : arch;
+const removeFor = (arch: Arch) => (_app: string, uris: string[]) => {
+  const name = isStrategy(arch) ? ownerOf(arch, uris[0]) : arch;
   const p = procs.find((x) => x.name === name);
   if (!p) throw new Error(`no node ${name}`);
   return removeVia(p, uris, 10_000);
@@ -331,15 +419,6 @@ for (const arch of archs) {
   if (arch === "A1" || arch === "A2") {
     backends.set(arch, aBackend(arch, portOfA(arch), K.timeoutMs));
     lanes.set(arch, new Lane(aTarget(arch, portOfA(arch)), 1000));
-  } else if (arch === "B-fanout") {
-    // The same nodes as B-routed, written through B-routed's lane.
-    backends.set(
-      arch,
-      bFanoutBackend((app) => {
-        const port = routedPorts.get(app);
-        return port === undefined ? null : `http://127.0.0.1:${port}`;
-      }, K.timeoutMs),
-    );
   } else {
     backends.set(
       arch,
@@ -364,6 +443,8 @@ interface Settle {
   nodeMax: number | null;
   nodeSum: number;
   requests: number;
+  /** Node requests a rig made for this keystroke. */
+  fanout: number;
   up: number;
   down: number;
   rows: number;
@@ -414,6 +495,7 @@ function record(
     nodeMax: a.trace.node.length ? Math.max(...a.trace.node) : null,
     nodeSum: a.trace.node.reduce((x, y) => x + y, 0),
     requests: a.trace.requests,
+    fanout: a.trace.fanout,
     up: a.trace.up,
     down: a.trace.down,
     rows: a.rows,
@@ -661,7 +743,6 @@ async function foldLoop() {
 
 const probeTargets = new Map<Arch, ReturnType<typeof aTarget>>();
 for (const arch of archs) {
-  if (arch === "B-fanout") continue; // B-routed's nodes, probed there
   probeTargets.set(
     arch,
     arch.startsWith("A") ? aTarget(arch, portOfA(arch)) : bTargetOf(arch),
@@ -814,6 +895,7 @@ function summarize(xs: Settle[]) {
     nodeP95: pct(node, 0.95),
     nodeSumP95: pct(ok.map((s) => s.nodeSum), 0.95),
     requests: mean(xs.map((s) => s.requests)),
+    fanout: mean(xs.map((s) => s.fanout)),
     targets: mean(xs.map((s) => s.targets)),
     upBytes: mean(ok.map((s) => s.up)),
     downBytes: mean(ok.map((s) => s.down)),
@@ -877,11 +959,10 @@ function series() {
 async function lags() {
   const out: Record<string, unknown> = {};
   const nodes: [string, number][] = [
-    ...[...bPorts].filter(([arch]) => arch !== "B0" && arch !== "B-routed"),
-    ...[...routedPorts].map(([app, port]): [string, number] => [
-      `B-routed ${app}`,
-      port,
-    ]),
+    ...[...bPorts].filter(([arch]) =>
+      arch !== "B0" && !isStrategy(arch as Arch)
+    ),
+    ...[...sNodes].map(([name, n]): [string, number] => [name, n.port]),
   ];
   for (const [arch, port] of nodes) {
     try {
@@ -926,8 +1007,7 @@ async function snapshot() {
         ).map(([k, v]) => [`fresh_${k}`, v]),
       ),
       lane: (() => {
-        // B-fanout reads B-routed's nodes and has no writes of its own.
-        const l = lanes.get(arch === "B-fanout" ? "B-routed" : arch)!;
+        const l = lanes.get(arch)!;
         return {
           queued: l.queued,
           done: l.done,
@@ -1091,11 +1171,28 @@ const killAndRestart = (p: Proc, note?: string) =>
     },
   ] as const;
 
+/** SIGSTOP a process for a while: it holds its connections and answers nothing. */
+const stallAndResume = (p: Proc) =>
+  [
+    async () => {
+      if (p.pid) Deno.kill(p.pid, "SIGSTOP");
+    },
+    async () => {
+      if (p.pid) Deno.kill(p.pid, "SIGCONT");
+      return {};
+    },
+  ] as const;
+const podman = (verb: string) => async () => {
+  await new Deno.Command("podman", { args: [verb, K.neo4jContainer] })
+    .output();
+};
+
 async function failures() {
   // Each step starts at its share of the run, and never before the one
   // before it has recovered.
   const at = (f: number) =>
     sleep(Math.max(5000, liveFrom + f * K.duration * 1000 - now()));
+  if (K.suite === "strategies") return strategyFailures(at);
   // A: one custom backend dies; the others keep answering.
   await at(0.14);
   if (!running) return;
@@ -1108,7 +1205,7 @@ async function failures() {
   // B: the one search node dies.
   const fts = procs.find((p) => p.name === "B-FTS5");
   if (fts) {
-    await at(0.26);
+    await at(0.30);
     if (!running) return;
     await failWindow(
       "fail: kill B-FTS5 search node",
@@ -1120,65 +1217,103 @@ async function failures() {
       ),
     );
   }
-  // B-routed: one app's node dies, behind the rig and without it.
-  const routedEvents = procs.find((p) => p.name === "B-routed events");
-  if (routedEvents) {
-    await at(0.38);
-    if (!running) return;
-    await failWindow(
-      "fail: kill B-routed events node",
-      "events node down",
-      ["B-routed", "B-fanout"],
-      ...killAndRestart(routedEvents),
-    );
-    await at(0.48);
-    if (!running) return;
-    await failWindow(
-      "fail: kill B-routed rig",
-      "rig down",
-      ["B-routed", "B-fanout"],
-      ...killAndRestart(procs.find((p) => p.name === "B-routed rig")!),
-    );
-  }
   // B: the engine behind the node stops answering; the node stays up.
   if (K.engines.includes("neo4j")) {
-    await at(0.58);
+    await at(0.50);
     if (!running) return;
-    let peak = 0;
-    const watch = setInterval(async () => {
-      const l = (await lags())["B-Neo4j"] as { pending?: number } | undefined;
-      peak = Math.max(peak, l?.pending ?? 0);
-    }, 1000);
-    await failWindow(
-      "fail: pause the Neo4j container",
-      "Neo4j paused",
-      ["B-Neo4j"],
-      async () => {
-        await new Deno.Command("podman", {
-          args: ["pause", K.neo4jContainer],
-        }).output();
-      },
-      async () => {
-        await new Deno.Command("podman", {
-          args: ["unpause", K.neo4jContainer],
-        }).output();
-        const t = performance.now();
-        for (;;) {
-          const l = (await lags())["B-Neo4j"] as {
-            pending?: number;
-            sweeping?: boolean;
-          };
-          if (l.pending === 0 && !l.sweeping) break;
-          if (performance.now() - t > 120_000) break;
-          await sleep(200);
-        }
-        clearInterval(watch);
-        return {
-          pendingPeak: peak,
-          drainAfterUnpauseMs: Math.round(performance.now() - t),
+    await neo4jStall(["B-Neo4j"], "B-Neo4j");
+  }
+}
+
+async function neo4jStall(archs: Arch[], lagKey: string) {
+  let peak = 0;
+  const watch = setInterval(async () => {
+    const l = (await lags())[lagKey] as { pending?: number } | undefined;
+    peak = Math.max(peak, l?.pending ?? 0);
+  }, 1000);
+  await failWindow(
+    "fail: pause the Neo4j container",
+    "Neo4j paused",
+    archs,
+    podman("pause"),
+    async () => {
+      await podman("unpause")();
+      const t = performance.now();
+      for (;;) {
+        const l = (await lags())[lagKey] as {
+          pending?: number;
+          sweeping?: boolean;
         };
+        if (l?.pending === 0 && !l.sweeping) break;
+        if (performance.now() - t > 120_000) break;
+        await sleep(200);
+      }
+      clearInterval(watch);
+      return {
+        pendingPeak: peak,
+        drainAfterUnpauseMs: Math.round(performance.now() - t),
+      };
+    },
+  );
+}
+
+/**
+ * The strategies' drills, every strategy at once: the node holding notes
+ * (A2's notes backend for comparison) dies, then the same nodes stall
+ * (SIGSTOP), then the Neo4j container pauses under S-engine's events.
+ */
+async function strategyFailures(at: (f: number) => Promise<unknown>) {
+  const victims: Proc[] = [procs.find((p) => p.name === "A2 notes")!];
+  for (const arch of archs.filter(isStrategy)) {
+    const id = [...sNodes.values()].find((n) =>
+      n.arch === arch &&
+      connection(null, n.spec.patterns).accepts(
+        `mutable://arena/orgs/${world.orgs[0]}/u01/notes/n000001`,
+      )
+    )!.spec.id;
+    victims.push(procs.find((p) => p.name === nodeName(arch, id))!);
+  }
+  const all = (
+    fn: (p: Proc) => readonly [
+      () => Promise<void>,
+      () => Promise<Record<string, unknown>>,
+    ],
+  ) =>
+    [
+      async () => {
+        await Promise.all(victims.map((p) => fn(p)[0]()));
       },
-    );
+      async () => {
+        const got = await Promise.all(victims.map(async (p) => {
+          const [, up] = fn(p);
+          return [p.name, await up()] as const;
+        }));
+        return Object.fromEntries(got);
+      },
+    ] as const;
+  await at(0.16);
+  if (!running) return;
+  // Each kill and restart pair shares its Proc: build them once.
+  const kills = new Map(victims.map((p) => [p, killAndRestart(p)]));
+  await failWindow(
+    "fail: kill the node holding notes",
+    "notes node down",
+    archs,
+    ...all((p) => kills.get(p)!),
+  );
+  await at(0.34);
+  if (!running) return;
+  const stalls = new Map(victims.map((p) => [p, stallAndResume(p)]));
+  await failWindow(
+    "fail: stall the node holding notes",
+    "notes node stalled",
+    archs,
+    ...all((p) => stalls.get(p)!),
+  );
+  if (neo4jOn && archs.includes("S-engine")) {
+    await at(0.52);
+    if (!running) return;
+    await neo4jStall(["S-engine"], nodeName("S-engine", "neo4j"));
   }
 }
 
@@ -1223,43 +1358,50 @@ async function addLateApps() {
     const timings: Record<string, unknown> = {};
     // A: two new services (one per flavour), each with a database, a port,
     // the membership table copied in, and an entry in the omnibar.
-    await Promise.all((["A1", "A2"] as const).map(async (arch) => {
-      const t = performance.now();
-      const p = await aProc(arch, e, `seed-${app}.jsonl`);
-      await launch(p, 120_000);
-      timings[`${arch} deploy to findable ms`] = Math.round(
-        performance.now() - t + (await findable(arch) ?? NaN),
-      );
-    }));
+    await Promise.all(
+      (["A1", "A2"] as const).filter((a) => archs.includes(a)).map(
+        async (arch) => {
+          const t = performance.now();
+          const p = await aProc(arch, e, `seed-${app}.jsonl`);
+          await launch(p, 120_000);
+          timings[`${arch} deploy to findable ms`] = Math.round(
+            performance.now() - t + (await findable(arch) ?? NaN),
+          );
+        },
+      ),
+    );
     // B: the app writes its declaration and its records; the operator
     // grants the index to the keys that reach its places.
     grants = await writeGrants(DIR, world, [...APPS, ...LATE_APPS]);
-    // B-routed: a new node for the app (seeded from its file, as A's are),
-    // then the rig learns its route.
-    const routed = K.routed
-      ? (async () => {
-        const t = performance.now();
-        const p = await routedProc(e);
-        await launch(p, 600_000);
-        await writeRoutes();
-        const rigPort = bPorts.get("B-routed")!;
-        await fetch(`http://127.0.0.1:${rigPort}/arena/grants`, {
+    // A strategy first takes the app into its routing: a node of its own
+    // (S-app), new patterns on the node of its engine (S-engine), nothing
+    // for a shared node or for shards (each place already routes).
+    const reshape = async (arch: StrategyArch) => {
+      const empty = `${DIR}/empty`;
+      await Deno.mkdir(empty, { recursive: true });
+      const names = [...APPS, ...LATE_APPS].map((x) => x.model.name);
+      for (const spec of nodesOf(arch, names, allPlaces, neo4jOn)) {
+        const name = nodeName(arch, spec.id);
+        const had = sNodes.get(name);
+        if (had) had.spec = spec;
+        else await launch(await strategyNodeProc(arch, spec, empty), 600_000);
+      }
+      await writeRoutes(arch);
+      for (const n of sNodes.values()) {
+        if (n.arch !== arch) continue;
+        await fetch(`http://127.0.0.1:${n.port}/arena/grants`, {
           method: "POST",
         });
-        await fetch(`http://127.0.0.1:${rigPort}/arena/routes`, {
-          method: "POST",
-        });
-        const f = await findable("B-routed");
-        timings["B-routed deploy to findable ms"] = f === null
-          ? null
-          : Math.round(performance.now() - t);
-      })()
-      : Promise.resolve();
+      }
+      await fetch(`http://127.0.0.1:${sRigs.get(arch)}/arena/routes`, {
+        method: "POST",
+      });
+    };
     await Promise.all([
-      routed,
-      ...[...bPorts].filter(([arch]) => arch !== "B-routed").map(
+      ...[...bPorts].map(
         async ([arch, port]) => {
           const t = performance.now();
+          if (isStrategy(arch)) await reshape(arch);
           await fetch(`http://127.0.0.1:${port}/arena/grants`, {
             method: "POST",
           });
@@ -1477,6 +1619,21 @@ for (const name of new Set(resourceLog.map((r) => r.name))) {
     mbMax: Math.max(...xs.map((r) => r.mb ?? 0)),
   };
 }
+/** Each architecture's processes together: count, CPU, memory. */
+const byArch: Record<string, unknown> = {};
+for (const arch of archs) {
+  const mine = procs.filter((p) => p.arch === arch);
+  let cpu = 0;
+  let mb = 0;
+  for (const p of mine) {
+    const r = resourceSummary[p.name] as
+      | { cpuPctMean: number | null; mbMax: number }
+      | undefined;
+    cpu += r?.cpuPctMean ?? 0;
+    mb += r?.mbMax ?? 0;
+  }
+  byArch[arch] = { processes: mine.length, cpuPctMean: cpu, rssMbMax: mb };
+}
 const results = {
   run: RUN,
   knobs: K,
@@ -1543,6 +1700,7 @@ const results = {
   ),
   writers: writerStats,
   resources: resourceSummary,
+  resourcesByArch: byArch,
   failures: Object.fromEntries(
     Object.entries(failureNotes).map(([k, v]) => [k, {
       ...v,
@@ -1569,20 +1727,7 @@ running = false;
 // ── teardown ───────────────────────────────────────────────────────
 
 if (!K.hold) {
-  for (const p of procs) await kill(p);
-  try {
-    const es =
-      await (await fetch(`${K.esUrl}/_cat/indices/${ES_PREFIX}-*?format=json`))
-        .json() as { index: string }[];
-    for (const { index } of es) {
-      await fetch(`${K.esUrl}/${index}`, { method: "DELETE" }).then((r) =>
-        r.text()
-      );
-    }
-    say(`deleted ${es.length} Elasticsearch indexes ${ES_PREFIX}-*`);
-  } catch (e) {
-    say(`could not delete Elasticsearch indexes: ${e}`);
-  }
+  await teardown();
   // An open dashboard holds its event stream: exit without waiting on it.
   for (const c of listeners) {
     try {

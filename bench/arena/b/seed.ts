@@ -43,6 +43,7 @@ export async function* seedOutputs(
   dir: string,
   size: number,
   only: string[] | null,
+  places: Set<string> | null,
 ): AsyncGenerator<Output[]> {
   let batch: Output[] = [];
   for (const e of [...APPS, ...LATE_APPS]) {
@@ -55,6 +56,7 @@ export async function* seedOutputs(
     for (const line of text.split("\n")) {
       if (!line) continue;
       const r = JSON.parse(line) as SeedRecord;
+      if (places !== null && !places.has(r.place)) continue;
       batch.push(...recordOutputs(e, r));
       const f = folds.get(r.place) ?? [];
       f.push([r.id, r.fields]);

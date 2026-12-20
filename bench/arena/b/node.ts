@@ -84,6 +84,11 @@ const SEED_DIR = flag("seed")!;
 const GRANTS = flag("grants")!;
 /** Only these apps' records and declarations (B-routed: one node per app). */
 const ONLY_APPS = flag("apps", false)?.split(",") ?? null;
+/** Only these places' records (a shard): a JSON file holding a list. */
+const PLACES_FILE = flag("places", false);
+const ONLY_PLACES = PLACES_FILE
+  ? new Set<string>(JSON.parse(await Deno.readTextFile(PLACES_FILE)))
+  : null;
 /** Records per follower round and per backfill run. */
 const BATCH = Number(flag("batch"));
 /** ms a follower waits after a failed round. */
@@ -134,7 +139,9 @@ const records: ProtocolInterfaceNode = new SaveClient(
 const t0 = performance.now();
 let seeded = 0;
 if (fresh) {
-  for await (const batch of seedOutputs(SEED_DIR, 500, ONLY_APPS)) {
+  for await (
+    const batch of seedOutputs(SEED_DIR, 500, ONLY_APPS, ONLY_PLACES)
+  ) {
     const results = await records.receive(batch);
     if (!results.every((r) => r.accepted)) throw new Error("seed refused");
     seeded += batch.length;

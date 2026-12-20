@@ -359,17 +359,10 @@
       <div class="tip" id="tip"></div>
     </div>
     <script type="module">
-    const ARCH_SLOT = {
-      "A1": 1,
-      "A2": 2,
-      "B0": 3,
-      "B-FTS5": 4,
-      "B-ES": 5,
-      "B-Neo4j": 6,
-      "B-routed": 7,
-      "B-fanout": 8,
-    };
-    const color = (a) => `var(--series-${ARCH_SLOT[a]})`;
+    // A series keeps its slot for the whole run: the order of this run's
+    // architectures, fixed when the run starts.
+    let ARCHS = [];
+    const color = (a) => `var(--series-${ARCHS.indexOf(a) + 1})`;
     const $ = (id) => document.getElementById(id);
     const tip = $("tip");
     const fmtMs = (x) =>
@@ -707,6 +700,7 @@
     function render() {
       const s = snap;
       if (!s || !s.archs) return;
+      ARCHS = s.archs;
       $("run").textContent = `${s.run} · scale ${s.knobs.scale} · ${
         s.apps.join(", ")
       }`;
@@ -754,6 +748,7 @@
           "e2e p95",
           "node p95",
           "requests",
+          "rig fan-out",
           "rows",
           "sent",
           "received",
@@ -771,6 +766,7 @@
             fmtMs(t.e2eP95),
             fmtMs(t.nodeP95),
             fmtNum(t.requests),
+            t.fanout ? fmtNum(t.fanout) : "–",
             fmtNum(t.rows, 0),
             fmtBytes(t.upBytes),
             fmtBytes(t.downBytes),

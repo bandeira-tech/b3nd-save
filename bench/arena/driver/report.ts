@@ -52,6 +52,7 @@ head([
   "> 50 ms node",
   "> 150 ms e2e",
   "requests",
+  "node requests in the rig",
   "targets",
   "rows on the wire",
   "row bytes before encoding",
@@ -72,6 +73,7 @@ for (const a of archs) {
     `${n((100 * s.over50) / Math.max(1, s.ok))}%`,
     `${n((100 * s.over150) / Math.max(1, s.ok))}%`,
     n(s.requests, 1),
+    s.fanout ? n(s.fanout, 1) : "–",
     n(s.targets, 1),
     n(s.rows),
     bytes(s.rawBytes),
@@ -146,6 +148,14 @@ console.log("\nCPU and memory (sampled every 3 s while live):\n");
 head(["process", "CPU % mean", "CPU % max", "RSS MB max"]);
 for (const [k, v] of Object.entries(d.resources) as [string, Any][]) {
   row([k, n(v.cpuPctMean, 1), n(v.cpuPctMax, 1), n(v.mbMax)]);
+}
+
+if (d.resourcesByArch) {
+  console.log("\nEach architecture's processes together (containers apart):\n");
+  head(["", "processes", "CPU % mean (sum)", "RSS MB max (sum)"]);
+  for (const [k, v] of Object.entries(d.resourcesByArch) as [string, Any][]) {
+    row([k, n(v.processes), n(v.cpuPctMean, 1), n(v.rssMbMax)]);
+  }
 }
 
 console.log("\nFailure isolation:\n");

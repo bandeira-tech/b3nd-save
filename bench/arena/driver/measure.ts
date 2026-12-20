@@ -12,6 +12,8 @@ export interface Trace {
   down: number;
   /** `server-timing` durations, one per response, ms. */
   node: number[];
+  /** Nodes a rig's reads reached (`x-arena-fanout`), summed. */
+  fanout: number;
 }
 
 const traces = new Map<string, Trace>();
@@ -20,7 +22,7 @@ const realFetch = globalThis.fetch;
 
 export function openTrace(): string {
   const id = `t${next++}`;
-  traces.set(id, { requests: 0, up: 0, down: 0, node: [] });
+  traces.set(id, { requests: 0, up: 0, down: 0, node: [], fanout: 0 });
   return id;
 }
 
@@ -64,6 +66,7 @@ globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
   trace.down += 17 + headerBytes(res.headers) + buf.byteLength;
   const timing = res.headers.get("server-timing")?.match(/dur=([\d.]+)/);
   if (timing) trace.node.push(Number(timing[1]));
+  trace.fanout += Number(res.headers.get("x-arena-fanout") ?? 0);
   return new Response(buf, {
     status: res.status,
     statusText: res.statusText,
