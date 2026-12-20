@@ -48,6 +48,7 @@ import { compileSaveGlob, matchesGlob } from "./glob.ts";
 import type { ParsedUrl, ReadParams } from "./url.ts";
 import { parseUrl } from "./url.ts";
 import { LocatorError } from "./locator-error.ts";
+import { compareCodePoints } from "./order.ts";
 
 export interface ReadHandlers {
   /** Point read. Return `undefined` for a miss. */
@@ -155,8 +156,8 @@ export interface ReadHandlers {
  * Filter a sorted row list to entries strictly past the cursor.
  * `cursor` is a URI from a previous page; with `sortOrder=asc` (default)
  * we drop rows up to and including the cursor, with `desc` we drop rows
- * at or after it. Comparison is the same `localeCompare` used by the
- * default URI sort, so cursor pagination tracks the sort direction.
+ * at or after it. Comparison is the code-point order of `./order.ts`,
+ * the order listings come back in, so a page neither skips nor repeats.
  */
 function filterByCursor<T>(
   rows: Output<T>[],
@@ -165,7 +166,9 @@ function filterByCursor<T>(
 ): Output<T>[] {
   const desc = sortOrder === "desc";
   return rows.filter(([uri]) =>
-    desc ? uri.localeCompare(cursor) < 0 : uri.localeCompare(cursor) > 0
+    desc
+      ? compareCodePoints(uri, cursor) < 0
+      : compareCodePoints(uri, cursor) > 0
   );
 }
 
@@ -191,7 +194,9 @@ function filterUrisByCursor(
 ): string[] {
   const desc = sortOrder === "desc";
   return uris.filter((uri) =>
-    desc ? uri.localeCompare(cursor) < 0 : uri.localeCompare(cursor) > 0
+    desc
+      ? compareCodePoints(uri, cursor) < 0
+      : compareCodePoints(uri, cursor) > 0
   );
 }
 
@@ -279,7 +284,7 @@ export async function dispatchRead<T = unknown>(
       !handlers.pushDownCursor;
     // Non-uri sortBy needs dispatch post-sort unless the backend
     // explicitly handles arbitrary sortBy itself. `leaf` is a
-    // dispatch-level sort (basename localeCompare); it always
+    // dispatch-level sort (basename, code-point order); it always
     // post-sorts.
     const needsSortByPostSort = sortBy !== undefined && sortBy !== "uri" &&
       !handlers.pushDownSortBy;
@@ -341,6 +346,18 @@ export async function dispatchRead<T = unknown>(
             break;
           }
           let arr: unknown[] = raw as unknown[];
+          if (!needsSortByPostSort) {
+            // In URI order before the cursor is applied, whatever order
+            // the backend walked in: the cursor is compared in that order.
+            const dir = parsed.params.sortOrder === "desc" ? -1 : 1;
+            arr = handlerFormat === "uris"
+              ? [...(arr as string[])].sort((a, b) =>
+                compareCodePoints(a, b) * dir
+              )
+              : [...(arr as Array<Output>)].sort(([a], [b]) =>
+                compareCodePoints(a, b) * dir
+              );
+          }
 
           if (needsPatternPostFilter) {
             // Hoist the compiled glob — the row loop is the only hot
@@ -374,7 +391,7 @@ export async function dispatchRead<T = unknown>(
             const dir = parsed.params.sortOrder === "desc" ? -1 : 1;
             if (sortBy === "leaf") {
               arr = [...(arr as Array<Output>)].sort(([a], [b]) =>
-                leafOf(a).localeCompare(leafOf(b)) * dir
+                compareCodePoints(leafOf(a), leafOf(b)) * dir
               );
             } else {
               arr = [...(arr as Array<Output>)].sort(([, a], [, b]) => {
