@@ -471,6 +471,45 @@ Deno.test("neo4j - an executor that ignores the signal is not waited for, and no
   assertEquals(statements, 1);
 });
 
+Deno.test("neo4j - status is bounded by the deadline: a paused graph is unhealthy in time, and its probe aborted", async () => {
+  const { executor, signals } = pausedGraph();
+  const node = neo4jSearch({
+    executor,
+    space: "t",
+    covers: () => true,
+    textOf: jsonText,
+    page: 256,
+    deadlineMs: 100,
+  });
+  const began = performance.now();
+  const status = await node.status();
+  const took = performance.now() - began;
+  assert(took >= 90 && took < 2_000, `answered after ${took} ms`);
+  assertEquals(status.status, "unhealthy");
+  assert(
+    status.message?.includes(
+      "Neo4j did not answer within the deadline of 100 ms",
+    ),
+    status.message,
+  );
+  assertEquals(signals.length, 1);
+  assert(signals[0]?.aborted);
+});
+
+Deno.test("neo4j - status answers healthy in time, and unhealthy on a failed probe", async () => {
+  const { executor } = recording();
+  const node = neo4jSearch({ ...KNOBS, executor, textOf: jsonText });
+  assertEquals((await node.status()).status, "healthy");
+  const failing = neo4jSearch({
+    ...KNOBS,
+    executor: { run: () => Promise.reject(new Error("connection refused")) },
+    textOf: jsonText,
+  });
+  const status = await failing.status();
+  assertEquals(status.status, "unhealthy");
+  assert(status.message?.includes("connection refused"), status.message);
+});
+
 /**
  * A graph whose plain searches answer from `uris` and whose ranked ones do
  * what `ranked` says: stall, or fail.

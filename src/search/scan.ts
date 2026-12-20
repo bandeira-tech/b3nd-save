@@ -4,7 +4,9 @@
  * node that holds it, a page at a time, and keep what matches.
  *
  *     const node = searchable(new SaveClient(mapToBytes, BYTES_ENTITY, store), {
+ *       textOf: jsonText,
  *       ordered: true,
+ *       page: 256,
  *     });
  *     await node.read(["mutable://app/orgs/acme/{account}/notes/{id}?search=dent&limit=20"]);
  *
@@ -70,8 +72,11 @@ export interface SearchableOptions {
    * is right for every protocol (`jsonText` is one choice among others).
    */
   textOf: TextOf;
-  /** The most records asked of the node behind in one read. Default 256. */
-  page?: number;
+  /**
+   * The most records asked of the node behind in one read. Required, a
+   * whole number from 1: the measures here ran 256.
+   */
+  page: number;
   /**
    * True when the node behind lists in code-point order of URI under
    * `sortBy=uri`, its cursor meaning "after" in that order. Only then can
@@ -366,9 +371,17 @@ export function searchable(
   if (options.timeOf !== undefined && typeof options.timeOf !== "function") {
     throw new Error("searchable: timeOf, when given, must be a function");
   }
+  const page = options.page;
+  if (!Number.isInteger(page) || page < 1) {
+    throw new Error(
+      `searchable: page is required, the most records asked of the node behind in one read, a whole number from 1; got ${
+        String(page)
+      }`,
+    );
+  }
   const settled: Settled = {
     textOf: options.textOf,
-    page: Math.max(1, Math.floor(options.page ?? 256)),
+    page,
     ordered: options.ordered ?? false,
     timeOf: options.timeOf,
   };

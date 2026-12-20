@@ -296,6 +296,7 @@ async function build(heads: number[], wordLists: boolean) {
     const reader = postingSearch(metered(client), {
       ...layout,
       keys: nodeKeys,
+      page: 256,
       firstPage,
     });
     Object.assign(meter, { keys: 0, points: 0, calls: 0 });
