@@ -38,6 +38,7 @@ import type {
 import {
   matcher,
   plan,
+  spellsOutRoute,
   TemplateError,
   type TemplatePlan,
   toGlobLocator,
@@ -75,9 +76,9 @@ export function toObservePattern(p: TemplatePlan): string {
   }
   // Every variable has a value: one URI, observed as it is.
   if (p.tail.length === 0) return p.prefix;
-  if (!/^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/]*\//.test(p.prefix)) {
+  if (!spellsOutRoute(p.prefix)) {
     throw new TemplateError(
-      "A template must spell out its scheme and host before its first variable",
+      "A template must spell out its scheme and host (or, with no scheme, its first segment) before its first variable",
     );
   }
   const deep = segments.findIndex((segment) => segment.includes(MANY));

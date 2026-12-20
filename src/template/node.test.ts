@@ -207,3 +207,33 @@ Deno.test("templates(node): observe lowers the template and keeps only what it n
     "not both",
   );
 });
+
+Deno.test("templates - a URI with no scheme is routed by its first segment", async () => {
+  // Apps that address their data as `orgs/<org>/…`, with no scheme.
+  const store = new MemoryStore();
+  await store.provisionEntity(store.entitySupport(BYTES_ENTITY));
+  const node = templates(new SaveClient(mapToBytes, BYTES_ENTITY, store));
+  await node.receive([
+    ["orgs/o/u1/notes/1", new Uint8Array([1])],
+    ["orgs/o/u1/notes/2", new Uint8Array([1])],
+    ["orgs/o/u2/notes/3", new Uint8Array([1])],
+    ["orgs/p/u1/notes/4", new Uint8Array([1])],
+  ]);
+  const [[, mine]] = await node.read(["orgs/o/u1/notes/{id}"]);
+  assertEquals(mine, ["orgs/o/u1/notes/1", "orgs/o/u1/notes/2"]);
+  const [[, org]] = await node.read(["orgs/o/{account}/notes/{id}"]);
+  assertEquals(org, [
+    "orgs/o/u1/notes/1",
+    "orgs/o/u1/notes/2",
+    "orgs/o/u2/notes/3",
+  ]);
+  assertEquals(
+    toObservePattern(plan("orgs/o/{account}/notes/{id}")),
+    "orgs/o/*/notes/*",
+  );
+  // Nothing to route by when the first segment is a hole or runs into one.
+  for (const bad of ["{org}/u1/notes/{id}", "orgs{x}/notes/{id}"]) {
+    await assertRejects(() => node.read([bad]), TemplateError, undefined, bad);
+    assertThrows(() => toObservePattern(plan(bad)), TemplateError);
+  }
+});
