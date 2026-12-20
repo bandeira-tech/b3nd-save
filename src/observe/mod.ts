@@ -42,6 +42,15 @@
  *     (a journal that let the entry go, a cursor from another stream), and
  *     mid-stream when it falls behind what it keeps.
  *
+ * ## Pulling acknowledges
+ *
+ * A resumable supplier is read on demand: it looks when asked for the next
+ * batch, not before. A consumer asks for the next batch only once it has
+ * handled the last one and kept its resume point, so the asking is the
+ * acknowledgement a replication slot needs: a supplier may let go of what
+ * came before the last resume point it yielded once the next batch is
+ * asked for. A consumer that stops without asking keeps that point.
+ *
  * A supplier says which guarantee it keeps (see `ObserveGuarantee`), and
  * `./conformance.ts` holds it to that.
  */

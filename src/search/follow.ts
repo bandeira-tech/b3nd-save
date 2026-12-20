@@ -53,10 +53,15 @@
  * first, `batch` at a time, reads each from the store as it is now, and
  * hands the target `[uri, payload]`, or `[uri, null]` when the URI no
  * longer reads. While a sweep runs, one batch is drained after each
- * backfill run, so live writes do not wait for the sweep to end. It asks
- * the stream for more only while fewer than `batch` URIs are pending, so
- * a supplier that is read on demand (a journal) is read at the pace the
- * target takes; an emitter buffers what it is not asked for.
+ * backfill run, so live writes do not wait for the sweep to end.
+ *
+ * Behind a supplier that resumes, it asks the stream for the next batch
+ * only once nothing is pending and the last resume point heard is saved:
+ * asking acknowledges the batch before, and a supplier may let go of what
+ * came before that point (a replication slot moves on). The stream is
+ * read at the pace the target takes. An emitter, which does not resume,
+ * buffers what it is not asked for in memory either way, so it is read at
+ * once and its repeats fold in the pending set.
  *
  * A pending change is handed on once. It leaves the pending set when it is
  * drained, or when a backfill run that began after it was seen covers its
@@ -379,10 +384,21 @@ export function followStore(options: FollowOptions): Follower {
     wake = null;
     w?.();
   };
-  /** Resolves the reader waiting for the pending set to shrink. */
+  /** The resume point last saved. */
+  let kept: string | null = null;
+  /**
+   * Behind a supplier that resumes: nothing is pending and the last
+   * resume point heard is saved. Only then is the next batch asked for,
+   * so asking acknowledges the last one.
+   */
+  const handled = () =>
+    !resumable ||
+    (pending.size === 0 && inFlight.size === 0 &&
+      (heard === null || kept === heard));
+  /** Resolves the reader waiting for the last batch to be handled. */
   let roomy: (() => void) | null = null;
   const freeRoom = () => {
-    if (pending.size >= batch && resumable && !signal.aborted) return;
+    if (!handled() && !signal.aborted) return;
     const r = roomy;
     roomy = null;
     r?.();
@@ -486,16 +502,16 @@ export function followStore(options: FollowOptions): Follower {
   }
 
   /**
-   * Wait while the pending set is full, so a supplier that resumes (and so
-   * holds what it is not asked for) is read on demand. One that does not
-   * buffers what it is not asked for in memory either way: it is read at
-   * once, and repeats fold in the pending set.
+   * Behind a supplier that resumes, wait until the last batch is handled
+   * (`handled`): the stream is read on demand, and a supplier may let go
+   * of what came before the last resume point once the next batch is
+   * asked for. One that does not resume buffers what it is not asked for
+   * in memory either way: it is read at once, and repeats fold in the
+   * pending set.
    */
   const room = () =>
     new Promise<void>((resolve) => {
-      if (signal.aborted || !resumable || pending.size < batch) {
-        return resolve();
-      }
+      if (signal.aborted || handled()) return resolve();
       roomy = resolve;
     });
 
@@ -601,6 +617,7 @@ export function followStore(options: FollowOptions): Follower {
       throw new Error(`savePosition: ${describe(e)}`);
     }
     saved = key;
+    kept = position.resume;
   }
 
   /** One backfill run of the sweep. */
@@ -762,13 +779,13 @@ export function followStore(options: FollowOptions): Follower {
           if (!failed) lastError = null;
         } else failed = true;
       }
-      freeRoom();
       try {
         await persist();
       } catch (e) {
         lastError = describe(e);
         failed = true;
       }
+      freeRoom();
       if (failed) {
         await pause(o.retry);
         continue;
