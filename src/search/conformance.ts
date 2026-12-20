@@ -78,6 +78,15 @@ export interface ConformanceOptions {
    * here must be refused. Default: none, the floor only.
    */
   orders?: SearchOrder[];
+  /**
+   * Reads of several searches at once, as an omnibar asks: each holds 2 to
+   * 7 locators (most often the same words under different scopes, at times
+   * one locator twice), each paged with its own limit, the next read
+   * holding the next page of each still paging. Every locator must answer
+   * what it answers alone. Default 12; drawn from a stream of their own,
+   * so the searches above ask what they asked before.
+   */
+  batches?: number;
 }
 
 /** The template every record of the corpus is written under. */
@@ -461,6 +470,102 @@ export async function searchConformance(
       }
     }
     found += got.length;
+  }
+
+  // Batches: several searches in one read, each paged on its own.
+  const batching = prng(seed ^ 0x2545f491);
+  const draw = <T>(list: readonly T[]): T =>
+    list[Math.floor(batching() * list.length)];
+  const askWords = () =>
+    Array.from({ length: 1 + Math.floor(batching() * 2) }, () => {
+      const word = draw(VOCABULARY);
+      return word.slice(0, 1 + Math.floor(batching() * word.length));
+    }).join(" ");
+  for (let b = 0; b < (options.batches ?? 12); b++) {
+    const shared = batching() < 0.7 ? askWords() : null;
+    const asks: {
+      first: string;
+      rows: "uris" | "records";
+      expected: string[];
+      got: string[];
+    }[] = [];
+    for (let k = 2 + Math.floor(batching() * 6); k > 0; k--) {
+      if (asks.length > 0 && batching() < 0.1) {
+        const again = asks[Math.floor(batching() * asks.length)];
+        asks.push({ ...again, got: [] });
+        continue;
+      }
+      const search = shared ?? askWords();
+      const org = batching() < 0.8 ? draw(orgs) : undefined;
+      const account = batching() < 0.6 ? draw(accounts) : undefined;
+      const glob = options.globs && org !== undefined && batching() < 0.2;
+      const base = glob
+        ? `mutable://app/orgs/${org}/**?fn=find&format=uris`
+        : CORPUS_TEMPLATE.replace("{org}", org ?? "{org}").replace(
+          "{account}",
+          account ?? "{account}",
+        ) + "?fn=find";
+      const inScope = (uri: string) => {
+        if (glob) return uri.startsWith(`mutable://app/orgs/${org}/`);
+        const m = /^mutable:\/\/app\/orgs\/([^/]+)\/([^/]+)\/notes\/([^/]+)$/
+          .exec(uri);
+        return m !== null && (org === undefined || m[1] === org) &&
+          (account === undefined || m[2] === account);
+      };
+      const parsed = parseSearch(search);
+      const expected = [...truth.entries(), ...outside]
+        .filter(([uri, payload]) => {
+          if (!inScope(uri)) return false;
+          const text = textOf(uri, payload);
+          return text !== null && matches(text, parsed);
+        })
+        .map(([uri]) => uri)
+        .sort(compare);
+      const rows = batching() < 0.3 ? "records" : "uris";
+      const shaped = glob
+        ? (rows === "uris" ? base : base.replace("&format=uris", ""))
+        : (rows === "uris" ? base : `${base}&format=records`);
+      asks.push({
+        first: `${shaped}&search=${encodeURIComponent(search)}&limit=${
+          1 + Math.floor(batching() * 4)
+        }`,
+        rows,
+        expected,
+        got: [],
+      });
+    }
+    let next: (string | null)[] = asks.map((a) => a.first);
+    for (let round = 0; next.some((at) => at !== null); round++) {
+      if (round > 200) fail(`a batch does not stop paging: ${asks[0].first}`);
+      const at = next.flatMap((locator, i) =>
+        locator === null ? [] : [{ locator, i }]
+      );
+      const answers = await subject.read(at.map((a) => a.locator));
+      next = asks.map(() => null);
+      at.forEach(({ locator, i }, j) => {
+        if (!Array.isArray(answers[j])) {
+          fail(`a batch answered nothing in the place of ${locator}`);
+        }
+        let shaped: ReturnType<typeof urisOf>;
+        try {
+          shaped = urisOf(answers[j][1], locator, asks[i].rows);
+        } catch (e) {
+          return fail(`in a batch: ${(e as Error).message}`);
+        }
+        asks[i].got.push(...shaped.uris);
+        next[i] = shaped.next ?? null;
+      });
+    }
+    for (const { first, expected, got } of asks) {
+      if (got.join("\n") !== expected.join("\n")) {
+        fail(
+          `${first}, in a batch of ${asks.length}:\n  answered ${
+            JSON.stringify(got)
+          }\n  expected ${JSON.stringify(expected)}`,
+        );
+      }
+      found += got.length;
+    }
   }
 
   // Refusals: a search with no words, and one with too many; an order no

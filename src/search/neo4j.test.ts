@@ -23,8 +23,10 @@ import { MemoryStore } from "../memory/mod.ts";
 import { neo4jHttp } from "../../tests/helpers/neo4j-http.ts";
 import { searchConformance, type SearchSubject } from "./conformance.ts";
 import { compareUris } from "./locator.ts";
+import { backfillReach, coversReach } from "./reach.ts";
 import {
   backfillNeo4j,
+  dropNeo4jSpace,
   foldersOf,
   type Neo4jExecutor,
   neo4jSearch,
@@ -119,6 +121,8 @@ Deno.test("neo4j - receive sends folded words, the last write of a URI, and dele
   const { calls, executor } = recording();
   const node = neo4jSearch({
     executor,
+    space: "t",
+    covers: () => true,
     textOf: (uri, payload) =>
       uri.endsWith("sealed") ? null : (payload as { t: string }).t,
   });
@@ -153,6 +157,8 @@ Deno.test("neo4j - receive sends folded words, the last write of a URI, and dele
 Deno.test("neo4j - a write the graph refuses is answered as not accepted", async () => {
   const node = neo4jSearch({
     executor: { run: () => Promise.reject(new Error("down")) },
+    space: "t",
+    covers: () => true,
     textOf: jsonText,
   });
   const results = await node.receive([["mutable://a/1", { t: "x" }]]);
@@ -162,7 +168,12 @@ Deno.test("neo4j - a write the graph refuses is answered as not accepted", async
 
 Deno.test("neo4j - read refuses before it asks the graph anything", async () => {
   const { calls, executor } = recording();
-  const node = neo4jSearch({ executor, textOf: jsonText });
+  const node = neo4jSearch({
+    executor,
+    space: "t",
+    covers: () => true,
+    textOf: jsonText,
+  });
   const refused = async (locators: string[]) => {
     const e = await assertRejects(() => node.read(locators), SearchError);
     assertEquals((e as SearchError).code, "INVALID_URI");
@@ -200,7 +211,12 @@ Deno.test("neo4j - a batch of searches is one statement per round, answers in in
       })));
     },
   };
-  const node = neo4jSearch({ executor, textOf: jsonText });
+  const node = neo4jSearch({
+    executor,
+    space: "t",
+    covers: () => true,
+    textOf: jsonText,
+  });
   const answers = await node.read([
     "mutable://r1/{id}?search=a",
     "mutable://r2/{id}?search=b&limit=1",
@@ -215,6 +231,36 @@ Deno.test("neo4j - a batch of searches is one statement per round, answers in in
     ],
   ]);
   assertThrows(() => neo4jSearch({} as Neo4jSearchOptions));
+});
+
+Deno.test("neo4j - a write the index does not cover sends nothing; space and covers are required", async () => {
+  const { calls, executor } = recording();
+  const node = neo4jSearch({
+    executor,
+    space: "app.notes@1",
+    covers: (uri) => uri.startsWith("mutable://a/n/"),
+    textOf: jsonText,
+  });
+  const results = await node.receive([
+    ["mutable://a/links/1", { t: "x" }],
+    ["mutable://a/links/2", null],
+  ]);
+  assertEquals(results.every((r) => r.accepted), true);
+  assertEquals(calls.length, 0);
+  await node.receive([["mutable://a/n/1", { t: "x" }]]);
+  assertEquals(calls.length, 1);
+  assertEquals(calls[0].params!.space, "app.notes@1");
+  const [row] = calls[0].params!.rows as { dir: string }[];
+  assertEquals(row.dir, "mutable://a/n/");
+  for (
+    const missing of [
+      { executor, covers: () => true, textOf: jsonText },
+      { executor, space: "", covers: () => true, textOf: jsonText },
+      { executor, space: "s", textOf: jsonText },
+    ]
+  ) {
+    assertThrows(() => neo4jSearch(missing as unknown as Neo4jSearchOptions));
+  }
 });
 
 // ── integration ──────────────────────────────────────────────────────
@@ -242,7 +288,14 @@ async function memoryStore(): Promise<ProtocolInterfaceNode> {
  * store.
  */
 /** How often each way of answering was taken, and how often a walk gave way. */
-const ways = { none: 0, words: 0, walk: 0, fromWords: 0, ranked: 0 };
+const ways = {
+  none: 0,
+  words: 0,
+  rest: 0,
+  walk: 0,
+  afterWalk: 0,
+  ranked: 0,
+};
 
 async function subject(
   textOf: TextOf,
@@ -252,16 +305,23 @@ async function subject(
   const executor: Neo4jExecutor = {
     async run(cypher, params) {
       const rows = await http.run(cypher, params);
-      const asks = params?.asks as { i: number; words: boolean }[] | undefined;
+      const asks = params?.asks as { i: number; walked: number }[] | undefined;
       for (const row of asks ? rows : []) {
-        ways[row.mode as "none" | "words" | "walk" | "ranked"]++;
-        if (asks![Number(row.i)].words) ways.fromWords++;
+        ways[row.mode as "none" | "words" | "rest" | "walk" | "ranked"]++;
+        if (asks![Number(row.i)].walked > 0) ways.afterWalk++;
       }
       return rows;
     },
   };
   const store = await memoryStore();
-  const search = neo4jSearch({ executor, textOf, store, ...options });
+  const search = neo4jSearch({
+    executor,
+    space: "t",
+    covers: () => true,
+    textOf,
+    store,
+    ...options,
+  });
   const read = async (locators: string[]): Promise<Output[]> => {
     const searches = locators.filter((l) => l.includes("search="));
     const rest = locators.filter((l) => !l.includes("search="));
@@ -347,7 +407,7 @@ Deno.test({
     // search of the check starts some word, so none finds no edges.)
     console.log(`rounds by way: ${JSON.stringify(ways)}`);
     assert(ways.words > 0 && ways.walk > 0);
-    assert(ways.fromWords > 0);
+    assert(ways.afterWalk > 0);
   },
 });
 
@@ -501,5 +561,90 @@ Deno.test({
     const records4 = together[4][1] as unknown[];
     assert(records4.length > 1);
     assert((records4[0] as Output)[1] instanceof Uint8Array);
+  },
+});
+
+Deno.test({
+  name:
+    "neo4j - two spaces over the same records answer apart; filling or dropping one leaves the other alone",
+  ignore,
+  sanitizeResources: false,
+  async fn() {
+    const http = await connect();
+    const store = await memoryStore();
+    const decoder = new TextDecoder();
+    const field = (name: string): TextOf => (_uri, payload) =>
+      (JSON.parse(decoder.decode(payload as Uint8Array)) as Record<
+        string,
+        string
+      >)[name] ?? null;
+    const NOTES = "mutable://app/orgs/{org}/{space}/notes/{id}";
+    const titles = neo4jSearch({
+      executor: http,
+      space: "app.titles@1",
+      covers: () => true,
+      textOf: field("title"),
+      store,
+    });
+    const bodies = neo4jSearch({
+      executor: http,
+      space: "app.bodies@1",
+      covers: (uri) => /\/notes\/[^/]+$/.test(uri),
+      textOf: field("body"),
+      store,
+    });
+    const records: Output[] = [];
+    for (let i = 0; i < 30; i++) {
+      const app = i % 3 === 0 ? "notes" : "links";
+      records.push([`mutable://app/orgs/o${i % 2}/s/${app}/${i}`, {
+        title: "alpha",
+        body: "beta",
+      }]);
+    }
+    await store.receive(asBytes(records));
+    const docs = async (space: string) =>
+      Number(
+        (await http.run(
+          "MATCH (d:Doc) WHERE d.space = $space RETURN count(d) AS n",
+          { space },
+        ))[0].n,
+      );
+    // Titles over the whole prefix; bodies over the reach of its covers.
+    await backfillNeo4j(store, titles, { prefix: "mutable://app/" });
+    assertEquals(await docs("app.titles@1"), 30);
+    const listed: string[] = [];
+    let mark: string | null = null;
+    do {
+      const run: { mark: string | null } = await backfillReach(
+        coversReach([NOTES]),
+        { from: mark ?? undefined, budget: 4 },
+        (r, run) => {
+          listed.push(r.glob);
+          return backfillNeo4j(store, bodies, { ...r, ...run });
+        },
+      );
+      mark = run.mark;
+    } while (mark !== null);
+    assertEquals(listed.every((g) => g === "*/*/notes/**"), true);
+    assertEquals(await docs("app.bodies@1"), 10);
+    assertEquals(await docs("app.titles@1"), 30);
+
+    const ask = async (node: ProtocolInterfaceNode, q: string) =>
+      ((await node.read([`${NOTES}?search=${q}`]))[0][1] as string[]).length;
+    assertEquals(await ask(titles, "alpha"), 10);
+    assertEquals(await ask(titles, "beta"), 0);
+    assertEquals(await ask(bodies, "beta"), 10);
+    assertEquals(await ask(bodies, "alpha"), 0);
+
+    // Dropped, one space is gone and the other answers as before.
+    await dropNeo4jSpace(http, "app.bodies@1", 7);
+    assertEquals(await docs("app.bodies@1"), 0);
+    assertEquals(await ask(bodies, "beta"), 0);
+    assertEquals(await ask(titles, "alpha"), 10);
+    const words = await http.run(
+      "MATCH (w:Word) WHERE w.space = $space RETURN count(w) AS n",
+      { space: "app.bodies@1" },
+    );
+    assertEquals(Number(words[0].n), 0);
   },
 });

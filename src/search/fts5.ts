@@ -111,6 +111,36 @@
  * reads no fewer rows and costs far more time: each question decodes
  * the word's whole list again.)
  *
+ * ## A batch of searches
+ *
+ * An omnibar asks one search per root it may read, every one with the
+ * same words. A search word is a prefix, and FTS5 answers a prefix that no
+ * prefix list holds (`FtsSchemaOptions.prefixes`) by merging the list of
+ * every word it starts into one list in memory, whole, before it hands
+ * back the first row: for a date held by 200,000 records, about 12 ms,
+ * however small the scope token beside it. Asked once per locator, that
+ * merge is paid once per locator.
+ *
+ * So a `read` resolves each distinct search word once for the whole batch.
+ * A word of a length a prefix list holds is asked as a prefix, which the
+ * engine reads from that one list as it goes. Any other is looked up in
+ * the index's vocabulary (`{table}_vocab`, FTS5's `fts5vocab`): the words
+ * the index holds that start with it, and the word itself. When there are
+ * at most `EXPANSION` of them, each locator asks for those words by name
+ * (`"w2026" OR "w20261"`), which the engine reads as it goes and stops at
+ * the page; with more, or when their lists are so short that merging them
+ * costs less than setting up the `OR`, it asks the prefix as before. Only a word of ASCII
+ * letters and digits is looked up: the tokenizer keeps those as they are,
+ * so the words looked up are the words a query would reach. A word that
+ * starts no word the index holds answers every locator asking it with no
+ * rows, and the engine is not asked.
+ *
+ * Every locator of the batch then goes the way above, each with its own
+ * limit and cursor, and each round of the batch is one statement for the
+ * engine's side of every locator still going and one for the walks (a
+ * `UNION ALL` of one `SELECT` per locator, bound by `BATCH_STATEMENT`).
+ * The rows of every page are read from the node behind in one `read`.
+ *
  * ## Ranked
  *
  * `x-order=relevance` is answered with the reference relevance of
@@ -129,6 +159,7 @@ import type {
 import { IDENTIFIER_PATTERN, isValidIdentifier } from "../identifiers.ts";
 import type { SqliteExecutor } from "../sqlite/mod.ts";
 import { upperBound } from "../template/template.ts";
+import { scopeReach } from "./reach.ts";
 import {
   answerPage,
   compareUris,
@@ -205,6 +236,26 @@ const FIRST_ROUND = 16;
 const WALK_RATIO = 3;
 
 /**
+ * The most words a search word is asked as by name; one that starts more
+ * is asked as a prefix. An `OR` of 33 words cost about 0.4 ms against an
+ * index of 200,000 records, a prefix merged in memory 46 ms (`2026`).
+ */
+export const EXPANSION = 32;
+
+/**
+ * Records a prefix's lists may hold, per word it starts, and still be
+ * merged rather than asked by name: an `OR` costs about 12 µs a word to
+ * set up, a merge about 0.23 µs a record.
+ */
+const MERGE_PER_WORD = 64;
+
+/**
+ * The most locators one statement asks about. Each takes one or two bound
+ * values, under the 100 a statement may bind on D1 and Durable Objects.
+ */
+export const BATCH_STATEMENT = 40;
+
+/**
  * True when the database compares text by code point, which the walk in
  * URI order needs. The same question `SqliteStore` asks.
  */
@@ -215,6 +266,7 @@ interface Tables {
   docs: string;
   fts: string;
   layout: string;
+  vocab: string;
 }
 
 function tables(table: string): Tables {
@@ -227,6 +279,7 @@ function tables(table: string): Tables {
     docs: `${table}_docs`,
     fts: `${table}_fts`,
     layout: `${table}_layout`,
+    vocab: `${table}_vocab`,
   };
 }
 
@@ -245,14 +298,14 @@ export interface FtsSchemaOptions {
    * index for (FTS5's `prefix` option). Required: `[]` keeps none.
    *
    * A search word of one of these lengths is read from one list. Any other
-   * is answered by merging the list of every word it starts, once per
-   * locator: one or two letters start hundreds of words. On the omnibar
-   * fixture (`tests/search-omnibar-measure.ts`), 50 locators of one letter
-   * took 35 to 63 ms p50 with none and 8 ms with `[1, 2, 3]`; the database
-   * holding the index grew from 3.19 to 4.13 MB (its FTS5 data from 0.35 to
-   * 0.80 MB). A longer word that many records hold is still merged once per
-   * locator (`2026`: 43 ms p50 for 50 locators either way). Answers are the
-   * same with or without.
+   * is asked by the words it starts, by name, when it starts at most
+   * `EXPANSION` of them (see "A batch of searches"), and otherwise by
+   * merging the list of every word it starts, once per locator: one or two
+   * letters start hundreds of words. On the omnibar fixture
+   * (`tests/search-omnibar-measure.ts`), 50 locators of one letter took 35
+   * to 63 ms p50 with none and 8 ms with `[1, 2, 3]`; the database holding
+   * the index grew from 3.19 to 4.13 MB (its FTS5 data from 0.35 to 0.80
+   * MB). Answers are the same with or without.
    *
    * Asked of a new index only: tables already there are left as they are.
    * To change it, drop the index's tables, provision again and fill it
@@ -289,6 +342,7 @@ export function ftsSearchSchema(
   return [
     `CREATE TABLE IF NOT EXISTS "${t.docs}" (id INTEGER PRIMARY KEY, uri TEXT NOT NULL UNIQUE, words TEXT NOT NULL)`,
     `CREATE VIRTUAL TABLE IF NOT EXISTS "${t.fts}" USING fts5(words, content='', contentless_delete=1, detail=none${prefix}, tokenize='${TOKENIZER}')`,
+    `CREATE VIRTUAL TABLE IF NOT EXISTS "${t.vocab}" USING fts5vocab("${t.fts}", 'row')`,
   ];
 }
 
@@ -340,6 +394,35 @@ function checkLayout(executor: SqliteExecutor, t: Tables, who: string): void {
       }, this code reads layout ${FTS_LAYOUT}; drop its tables, provision again and fill it with backfillFts`,
     );
   }
+}
+
+/**
+ * What a search word can be asked as: the lengths FTS5 keeps a prefix
+ * list for (with the mark), read from how the table was made. Refuses an
+ * index with no vocabulary table, which `provisionFtsSearch` adds to one
+ * made before it was part of the schema.
+ */
+function readVocabulary(
+  executor: SqliteExecutor,
+  t: Tables,
+  who: string,
+): { prefixSizes: Set<number> } {
+  const made = executor.query(
+    `SELECT name, sql FROM sqlite_master WHERE name IN (?, ?)`,
+    [t.fts, t.vocab],
+  ).rows as { name: string; sql: string | null }[];
+  if (!made.some((row) => row.name === t.vocab)) {
+    throw new Error(
+      `${who}: the index in "${t.docs}" has no vocabulary table "${t.vocab}"; provisionFtsSearch adds it to the tables already there`,
+    );
+  }
+  const sql = made.find((row) => row.name === t.fts)?.sql ?? "";
+  const listed = /prefix\s*=\s*'([0-9 ]*)'/i.exec(sql)?.[1] ?? "";
+  return {
+    prefixSizes: new Set(
+      listed.split(" ").filter((k) => k !== "").map(Number),
+    ),
+  };
 }
 
 /** A word as the index holds it. */
@@ -596,6 +679,46 @@ function openIndex(options: FtsSearchOptions, who: string) {
   };
 }
 
+/** A word of the index, quoted for a MATCH expression. */
+function quoted(token: string): string {
+  return `"${token.replaceAll('"', '""')}"`;
+}
+
+/**
+ * Indexed words the tokenizer keeps as they are: ASCII letters and digits
+ * (folded to lower case by `text.ts`) behind the mark. Only these are
+ * looked up in the vocabulary; see "A batch of searches".
+ */
+const PLAIN = /^[a-z0-9]+$/;
+
+/** One statement's worth of a batch: a `SELECT` per locator. */
+interface Part {
+  sql: string;
+  args: unknown[];
+}
+
+/** One search locator in URI order, as a batch answers it. */
+interface Job {
+  asked: SearchLocator;
+  /** `limit + 1`, or every match. */
+  want: number;
+  /** The MATCH expression; null: a word starts nothing the index holds. */
+  match: string | null;
+  /** True when the range starts after the cursor, not at `lower`. */
+  after: boolean;
+  start: string;
+  /** The engine's side: candidates in range, and the last id read. */
+  candidates: string[];
+  lastId: number;
+  /** The walk's side: matches in URI order, and where the walk stands. */
+  found: string[];
+  from: string;
+  strict: boolean;
+  round: number;
+  /** The answer, once there is one. */
+  done: string[] | null;
+}
+
 /** Wrap a node so it also answers `?search=` locators from an FTS5 index. */
 export function ftsSearch(
   inner: ProtocolInterfaceNode,
@@ -604,78 +727,233 @@ export function ftsSearch(
   const index = openIndex(options, "ftsSearch");
   const { executor, scope, t, covers, changeFor, apply, ordersByCodePoint } =
     index;
+  const { prefixSizes } = readVocabulary(executor, t, "ftsSearch");
 
   /**
-   * The URIs that match, in order, after the cursor: `limit + 1` of them
-   * when there is a limit, so the page knows whether more follow.
+   * What each search word of a batch is asked as, looked up once for the
+   * whole batch: a prefix, the words it starts by name, or null when it
+   * starts no word the index holds. See "A batch of searches".
    */
-  function find(asked: SearchLocator): string[] {
-    const want = asked.limit === undefined ? Infinity : asked.limit + 1;
-    // The engine is asked only about records under the search's own
-    // prefix, cut back to a "/": every one of them holds that token, since
-    // the prefix is under the scope (see `answer`).
-    const dir = directory(asked.lower);
-    const match = matchExpression(asked.search.terms) +
-      (dir === "" ? "" : ` AND "${scopeToken(dir)}"`);
-    const after = asked.cursor !== undefined &&
-      compareUris(asked.cursor, asked.lower) >= 0;
-    const start = after ? asked.cursor! : asked.lower;
-    const inRange = (uri: string) =>
-      (after ? compareUris(uri, start) > 0 : compareUris(uri, start) >= 0) &&
-      (asked.upper === null || compareUris(uri, asked.upper) < 0);
-    const keep = (uri: string, stored: string) =>
-      asked.inScope(uri) && matchesWords(stored.split(" "), asked.search);
-
-    // The engine's side: candidates in id order, each with its URI and
-    // words, all of them once the engine runs out.
-    const candidates: string[] = [];
-    let lastId = 0;
-    // The walk's side: the range in URI order, every record's words read.
-    const found: string[] = [];
-    let from = start;
-    let strict = after;
-
-    let round = Math.max(FIRST_ROUND, Number.isFinite(want) ? want : 0);
-    for (;;) {
-      const offered = executor.query(
-        `SELECT "${t.fts}".rowid AS id, d.uri AS uri, d.words AS words FROM "${t.fts}" JOIN "${t.docs}" d ON d.id = "${t.fts}".rowid WHERE "${t.fts}" MATCH ? AND "${t.fts}".rowid > ? ORDER BY "${t.fts}".rowid LIMIT ?`,
-        [match, lastId, round],
-      ).rows as { id: number; uri: string; words: string }[];
-      for (const { uri, words: stored } of offered) {
-        if (inRange(uri) && keep(uri, stored)) candidates.push(uri);
+  function resolve(terms: Iterable<string>): Map<string, string | null> {
+    const out = new Map<string, string | null>();
+    for (const term of terms) {
+      if (out.has(term)) continue;
+      const token = indexed(term);
+      const prefix = `${quoted(token)}*`;
+      if (!PLAIN.test(token) || prefixSizes.has(token.length)) {
+        out.set(term, prefix);
+        continue;
       }
-      if (offered.length < round) {
-        candidates.sort(compareUris);
-        return Number.isFinite(want) ? candidates.slice(0, want) : candidates;
+      // The words that start with it and are longer: the vocabulary is
+      // read from just past the word itself, so a word held by many
+      // records is not counted.
+      const end = upperBound(token);
+      const args: unknown[] = [`${token}\u0001`];
+      let range = `term >= ?`;
+      if (end !== null) {
+        range += ` AND term < ?`;
+        args.push(end);
       }
-      lastId = Number(offered[offered.length - 1].id);
-
-      // A record walked costs one row. A candidate costs about three: its
-      // row in the engine, its row here, and the engine reads again every
-      // candidate it handed back before, on its way past them. So the walk
-      // takes three times as many, and both sides spend alike.
-      const args: unknown[] = [from];
-      let range = `uri ${strict ? ">" : ">="} ?`;
-      if (asked.upper !== null) {
-        range += ` AND uri < ?`;
-        args.push(asked.upper);
-      }
-      args.push(WALK_RATIO * round);
-      const walked = executor.query(
-        `SELECT uri, words FROM "${t.docs}" WHERE ${range} ORDER BY uri LIMIT ?`,
+      args.push(EXPANSION);
+      const rows = executor.query(
+        `SELECT term, doc FROM "${t.vocab}" WHERE ${range} LIMIT ?`,
         args,
-      ).rows as { uri: string; words: string }[];
-      for (const { uri, words: stored } of walked) {
-        if (keep(uri, stored)) {
-          found.push(uri);
-          if (found.length >= want) return found;
+      ).rows as { term: unknown; doc: unknown }[];
+      const longer = rows.map((row) => String(row.term));
+      if (
+        longer.length >= EXPANSION ||
+        longer.some((word) => !PLAIN.test(word) || !word.startsWith(token))
+      ) {
+        out.set(term, prefix);
+        continue;
+      }
+      if (longer.length > 0) {
+        // A prefix whose lists are short is merged in less time than an
+        // `OR` of its words takes to set up, once per locator. The word's
+        // own list is not counted: it is read as far as it matters.
+        const cheap = MERGE_PER_WORD * (longer.length + 1) -
+          rows.reduce((sum, row) => sum + Number(row.doc), 0);
+        if (cheap > 0) {
+          const own = executor.query(
+            `SELECT count(*) AS n FROM (SELECT rowid FROM "${t.fts}" WHERE "${t.fts}" MATCH ? LIMIT ?)`,
+            [quoted(token), cheap],
+          ).rows as { n: unknown }[];
+          if (Number(own[0]?.n) < cheap) {
+            out.set(term, prefix);
+            continue;
+          }
         }
       }
-      if (walked.length < WALK_RATIO * round) return found;
-      from = walked[walked.length - 1].uri;
-      strict = true;
-      round *= 2;
+      if (longer.length === 0) {
+        // Only the word itself can match: one row says whether any does.
+        const held = executor.query(
+          `SELECT rowid FROM "${t.fts}" WHERE "${t.fts}" MATCH ? LIMIT 1`,
+          [quoted(token)],
+        ).rows;
+        out.set(term, held.length === 0 ? null : quoted(token));
+        continue;
+      }
+      out.set(term, `(${[token, ...longer].map(quoted).join(" OR ")})`);
     }
+    return out;
+  }
+
+  /**
+   * The MATCH expression of a search: its words as resolved, and the token
+   * of its own prefix, cut back to a "/". Every record under that prefix
+   * holds the token, since the prefix is under the scope (see `answer`).
+   * Null when a word starts nothing the index holds.
+   */
+  function matchOf(
+    asked: SearchLocator,
+    resolved: Map<string, string | null>,
+  ): string | null {
+    const parts: string[] = [];
+    for (const term of asked.search.terms) {
+      const part = resolved.get(term);
+      if (part === null || part === undefined) return null;
+      parts.push(part);
+    }
+    const dir = directory(asked.lower);
+    if (dir !== "") parts.push(quoted(scopeToken(dir)));
+    return parts.join(" AND ");
+  }
+
+  /**
+   * Run one `SELECT` per job as few statements as `BATCH_STATEMENT`
+   * allows, and hand back each job's rows. Each part selects its job's
+   * index first, as `q`.
+   */
+  function union<R>(
+    jobs: Job[],
+    part: (job: Job, q: number) => Part,
+  ): Map<Job, R[]> {
+    const out = new Map<Job, R[]>(jobs.map((job) => [job, []]));
+    for (let at = 0; at < jobs.length; at += BATCH_STATEMENT) {
+      const chunk = jobs.slice(at, at + BATCH_STATEMENT);
+      const parts = chunk.map((job, q) => part(job, q));
+      const rows = executor.query(
+        parts.map((p) => `SELECT * FROM (${p.sql})`).join(" UNION ALL "),
+        parts.flatMap((p) => p.args),
+      ).rows as (R & { q: unknown })[];
+      for (const row of rows) out.get(chunk[Number(row.q)])!.push(row);
+    }
+    return out;
+  }
+
+  /**
+   * The URIs that match each search, in order, after its cursor: `limit +
+   * 1` of them when there is a limit, so the page knows whether more
+   * follow. Every search goes both ways a round at a time (see "Finding
+   * the page"), and each round is one statement for the engine's side of
+   * every search still going and one for their walks.
+   */
+  function findAll(asks: SearchLocator[], matches: (string | null)[]) {
+    const jobs = asks.map((asked, i): Job => {
+      const want = asked.limit === undefined ? Infinity : asked.limit + 1;
+      const after = asked.cursor !== undefined &&
+        compareUris(asked.cursor, asked.lower) >= 0;
+      const start = after ? asked.cursor! : asked.lower;
+      return {
+        asked,
+        want,
+        match: matches[i],
+        after,
+        start,
+        candidates: [],
+        lastId: 0,
+        found: [],
+        from: start,
+        strict: after,
+        round: Math.max(FIRST_ROUND, Number.isFinite(want) ? want : 0),
+        done: matches[i] === null ? [] : null,
+      };
+    });
+    const inRange = (job: Job, uri: string) =>
+      (job.after
+        ? compareUris(uri, job.start) > 0
+        : compareUris(uri, job.start) >= 0) &&
+      (job.asked.upper === null || compareUris(uri, job.asked.upper) < 0);
+    const keep = (job: Job, uri: string, stored: string) =>
+      job.asked.inScope(uri) &&
+      matchesWords(stored.split(" "), job.asked.search);
+
+    for (;;) {
+      let live = jobs.filter((job) => job.done === null);
+      if (live.length === 0) break;
+
+      // The engine's side: candidates in id order, each with its URI and
+      // words, all of them once the engine runs out.
+      const offered = union<{ id: number; uri: string; words: string }>(
+        live,
+        (job, q) => ({
+          sql:
+            `SELECT ${q} AS q, "${t.fts}".rowid AS id, d.uri AS uri, d.words AS words FROM "${t.fts}" JOIN "${t.docs}" d ON d.id = "${t.fts}".rowid WHERE "${t.fts}" MATCH ? AND "${t.fts}".rowid > ${job.lastId} ORDER BY "${t.fts}".rowid LIMIT ${job.round}`,
+          args: [job.match],
+        }),
+      );
+      for (const job of live) {
+        const rows = offered.get(job)!;
+        for (const { uri, words: stored } of rows) {
+          if (inRange(job, uri) && keep(job, uri, stored)) {
+            job.candidates.push(uri);
+          }
+        }
+        if (rows.length < job.round) {
+          job.candidates.sort(compareUris);
+          job.done = Number.isFinite(job.want)
+            ? job.candidates.slice(0, job.want)
+            : job.candidates;
+        } else {
+          for (const row of rows) {
+            job.lastId = Math.max(job.lastId, Math.trunc(Number(row.id)));
+          }
+        }
+      }
+
+      // The walk's side: the range in URI order, every record's words
+      // read. A record walked costs one row. A candidate costs about
+      // three: its row in the engine, its row here, and the engine reads
+      // again every candidate it handed back before, on its way past
+      // them. So the walk takes three times as many, and both sides spend
+      // alike.
+      live = live.filter((job) => job.done === null);
+      if (live.length === 0) break;
+      const walked = union<{ uri: string; words: string }>(live, (job, q) => {
+        const args: unknown[] = [job.from];
+        let range = `uri ${job.strict ? ">" : ">="} ?`;
+        if (job.asked.upper !== null) {
+          range += ` AND uri < ?`;
+          args.push(job.asked.upper);
+        }
+        return {
+          sql:
+            `SELECT ${q} AS q, uri, words FROM "${t.docs}" WHERE ${range} ORDER BY uri LIMIT ${
+              WALK_RATIO * job.round
+            }`,
+          args,
+        };
+      });
+      for (const job of live) {
+        const rows = walked.get(job)!.sort((a, b) => compareUris(a.uri, b.uri));
+        for (const { uri, words: stored } of rows) {
+          if (keep(job, uri, stored)) {
+            job.found.push(uri);
+            if (job.found.length >= job.want) break;
+          }
+        }
+        if (
+          job.found.length >= job.want || rows.length < WALK_RATIO * job.round
+        ) {
+          job.done = job.found;
+          continue;
+        }
+        job.from = rows[rows.length - 1].uri;
+        job.strict = true;
+        job.round *= 2;
+      }
+    }
+    return jobs.map((job) => job.done!);
   }
 
   /**
@@ -683,11 +961,12 @@ export function ftsSearch(
    * with its key: `limit + 1` of them when there is a limit. Every
    * candidate the engine has is read, a round at a time.
    */
-  function ranked(asked: SearchLocator): { uri: string; key: number }[] {
+  function ranked(
+    asked: SearchLocator,
+    match: string | null,
+  ): { uri: string; key: number }[] {
+    if (match === null) return [];
     const want = asked.limit === undefined ? Infinity : asked.limit + 1;
-    const dir = directory(asked.lower);
-    const match = matchExpression(asked.search.terms) +
-      (dir === "" ? "" : ` AND "${scopeToken(dir)}"`);
     let kept: { uri: string; key: number }[] = [];
     const cut = () => {
       kept.sort((a, b) => compareRanked(a.key, a.uri, b.key, b.uri));
@@ -718,39 +997,78 @@ export function ftsSearch(
     return kept;
   }
 
-  async function answer(locator: string): Promise<unknown> {
-    const asked = parseSearchLocator(locator);
-    refuseOrder(asked, ["relevance"], "ftsSearch");
-    if (index.base(asked.lower) === null) {
-      throw new SearchError(
-        `This index covers ${
-          scope.join(", ")
-        }; ${locator} names records outside it`,
-      );
-    }
+  /** Answer a batch of search locators, in the order asked. */
+  async function answer(locators: string[]): Promise<unknown[]> {
+    // A refused locator refuses the whole read, before anything is asked.
+    const asks = locators.map((locator) => {
+      const asked = parseSearchLocator(locator);
+      refuseOrder(asked, ["relevance"], "ftsSearch");
+      if (index.base(asked.lower) === null) {
+        throw new SearchError(
+          `This index covers ${
+            scope.join(", ")
+          }; ${locator} names records outside it`,
+        );
+      }
+      return asked;
+    });
+    if (asks.length === 0) return [];
     if (!ordersByCodePoint()) {
       throw new SearchError(
         "This database does not compare text by code point, so it cannot walk URIs in the order a search answers in",
       );
     }
-    const hits = asked.order === null
-      ? find(asked).map((uri) => ({ uri, key: null }))
-      : ranked(asked);
-    const uris = hits.map((h) => h.uri);
-    const keys = hits.map((h) => h.key);
-    const limit = asked.limit ?? uris.length;
-    const page = uris.slice(0, limit);
-    const more = uris.length > limit;
-    if (asked.rows === "uris") return answerPage(asked, page, more, keys);
-    const records = page.length === 0 ? [] : await inner.read(page);
-    for (const [uri, payload] of records) {
-      if (payload === undefined || payload === null) {
-        throw new SearchError(
-          `${uri} is in the search index and not in the node behind it; the index is out of step`,
-        );
+    const resolved = resolve(asks.flatMap((asked) => asked.search.terms));
+    const matches = asks.map((asked) => matchOf(asked, resolved));
+    const plain = asks.flatMap((asked, i) => asked.order === null ? [i] : []);
+    const inOrder = findAll(
+      plain.map((i) => asks[i]),
+      plain.map((i) => matches[i]),
+    );
+    const hits: { uri: string; key: number | null }[][] = asks.map((
+      asked,
+      i,
+    ) => asked.order === null ? [] : ranked(asked, matches[i]));
+    plain.forEach((i, k) => {
+      hits[i] = inOrder[k].map((uri) => ({ uri, key: null }));
+    });
+
+    const pages = asks.map((asked, i) => {
+      const limit = asked.limit ?? hits[i].length;
+      const shown = hits[i].slice(0, limit);
+      return {
+        uris: shown.map((h) => h.uri),
+        keys: shown.map((h) => h.key),
+        more: hits[i].length > limit,
+      };
+    });
+    // The rows of every page that asks for rows, in one read.
+    const wanted = [
+      ...new Set(
+        pages.flatMap((page, i) => asks[i].rows === "records" ? page.uris : []),
+      ),
+    ];
+    const rows = new Map<string, unknown>();
+    if (wanted.length > 0) {
+      for (const [uri, payload] of await inner.read(wanted)) {
+        if (payload === undefined || payload === null) {
+          throw new SearchError(
+            `${uri} is in the search index and not in the node behind it; the index is out of step`,
+          );
+        }
+        rows.set(uri, payload);
       }
     }
-    return answerPage(asked, records as Output[], more, keys);
+    return asks.map((asked, i) => {
+      const { uris, keys, more } = pages[i];
+      if (asked.rows === "uris") return answerPage(asked, uris, more, keys);
+      return answerPage(
+        asked,
+        uris.map((uri): Output => [uri, rows.get(uri)]),
+        more,
+        keys,
+      );
+    });
   }
 
   return {
@@ -770,10 +1088,7 @@ export function ftsSearch(
 
     async read<T = unknown>(locators: string[]): Promise<Output<T>[]> {
       const passed = locators.filter((locator) => !isSearch(locator));
-      const answers: unknown[] = [];
-      for (const locator of locators) {
-        if (isSearch(locator)) answers.push(await answer(locator));
-      }
+      const answers = await answer(locators.filter(isSearch));
       const through = passed.length > 0 ? await inner.read<T>(passed) : [];
       let p = 0;
       let s = 0;
@@ -781,7 +1096,6 @@ export function ftsSearch(
         isSearch(locator) ? [locator, answers[s++] as T] : through[p++]
       );
     },
-
     observe: (locators, signal) => inner.observe(locators, signal),
 
     async status() {
@@ -860,23 +1174,21 @@ export async function backfillFts(
   }
   // Each prefix once, none inside another, in order: then every record in
   // scope is under exactly one of them, and they follow one another. A
-  // template is listed from its literal head, and what is listed is indexed
-  // only where the scope covers it.
-  const heads = [...new Set(roots.map((r) => r.head))];
-  const prefixes = heads
-    .filter((p) => !heads.some((q) => q !== p && p.startsWith(q)))
-    .sort(compareUris);
-  for (const prefix of prefixes) {
-    if (/[*?#{]/.test(prefix)) {
+  // template is listed from its literal head, through the glob of its
+  // holes (`orgs/{org}/{account}/notes/` as `orgs/` and `*/*/notes/**`),
+  // and what is listed is indexed only where the scope covers it.
+  for (const { head } of roots) {
+    if (/[*?#]/.test(head)) {
       throw new Error(
-        `backfillFts: ${prefix} holds a character a listing reads as a wildcard, so it cannot be listed as itself`,
+        `backfillFts: ${head} holds a character a listing reads as a wildcard, so it cannot be listed as itself`,
       );
     }
   }
+  const reaches = scopeReach(roots.map((r) => r.entry));
 
   let mark = run.from ?? null;
   let records = 0;
-  for (const prefix of prefixes) {
+  for (const { prefix, glob } of reaches) {
     let after: string | null = null;
     if (mark !== null) {
       if (mark.startsWith(prefix)) after = mark;
@@ -890,7 +1202,7 @@ export async function backfillFts(
         limit: String(Math.min(BACKFILL_PAGE, budget - records)),
       });
       if (after !== null) params.set("cursor", after);
-      const listing = `${prefix}**?${params}`;
+      const listing = `${prefix}${glob}?${params}`;
       const [[, answer]] = await inner.read([listing]);
       if (!Array.isArray(answer) || answer.length === 0) {
         throw new Error(

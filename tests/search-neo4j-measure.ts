@@ -200,7 +200,14 @@ const executor: Neo4jExecutor = {
 const memory = new MemoryStore();
 await memory.provisionEntity(memory.entitySupport(BYTES_ENTITY));
 const store = new SaveClient(mapToBytes, BYTES_ENTITY, memory);
-const search = neo4jSearch({ executor, textOf: jsonText, timeOf, store });
+const search = neo4jSearch({
+  executor,
+  space: "measure",
+  covers: () => true,
+  textOf: jsonText,
+  timeOf,
+  store,
+});
 
 const encoder = new TextEncoder();
 const bytes = (o: Output[]): Output<Uint8Array>[] =>

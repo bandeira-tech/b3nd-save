@@ -235,6 +235,7 @@ function esOptions(
     executor,
     index: esIndexFor(run, d.key),
     textOf: d.textOf,
+    covers: d.covers,
     timeOf: d.timeOf ?? undefined,
     store: records,
     refresh: "wait_for",

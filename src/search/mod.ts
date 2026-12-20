@@ -81,6 +81,8 @@ export {
   backfillFts,
   type BackfillResult,
   type BackfillRun,
+  BATCH_STATEMENT,
+  EXPANSION,
   FTS_LAYOUT,
   type FtsSchemaOptions,
   ftsSearch,
@@ -102,9 +104,17 @@ export {
 } from "./postings.ts";
 export { postingSearch, type PostingSearchOptions } from "./posting-search.ts";
 export {
+  backfillReach,
+  coversReach,
+  type Reach,
+  type ReachRun,
+  scopeReach,
+} from "./reach.ts";
+export {
   backfillNeo4j,
   type BackfillNeo4jResult,
   type BackfillNeo4jRun,
+  dropNeo4jSpace,
   foldersOf,
   NEO4J_SEARCH_SCHEMA,
   type Neo4jExecutor,

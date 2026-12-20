@@ -586,7 +586,8 @@ Deno.test("fts5 - the engine is asked only about records under the search's own 
   const executor: SqliteExecutor = {
     query(sql, args) {
       const result = plain.query(sql, args);
-      if (sql.includes(" MATCH ")) {
+      // A candidate is a row with its URI (a word's lookup reads none).
+      if (sql.includes(" MATCH ") && sql.includes("d.uri")) {
         for (const row of result.rows) offered.push(row.uri as string);
       }
       return result;

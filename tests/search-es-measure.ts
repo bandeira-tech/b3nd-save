@@ -224,6 +224,7 @@ async function measure(sorted: boolean) {
     index,
     store: client,
     textOf: jsonText,
+    covers: () => true,
     timeOf,
     refresh: "wait_for",
   });
@@ -243,6 +244,7 @@ async function measure(sorted: boolean) {
     executor,
     index,
     textOf: jsonText,
+    covers: () => true,
     timeOf,
     refresh: false,
   });
