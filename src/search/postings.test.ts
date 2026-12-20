@@ -13,6 +13,7 @@ import { nodeKeys, type OrderedKeys } from "../template/seek.ts";
 import { searchConformance } from "./conformance.ts";
 import { postingSearch } from "./posting-search.ts";
 import {
+  backfillPostings,
   compileLayout,
   indexing,
   indexRecord,
@@ -535,4 +536,79 @@ Deno.test("postings - a scope with no scheme, routed by its first segment", asyn
     ]);
     assertEquals(glob, ["orgs/acme/u1/notes/1"]);
   }
+});
+
+Deno.test("postings - backfillPostings indexes what was written past it, and takes out the deleted", async () => {
+  const store = await memoryNode();
+  const textOf = jsonText;
+  const layout = BY_ACCOUNT;
+  const writer = indexing(store, { ...layout, textOf });
+  const reader = postingSearch(store, { ...layout, keys: nodeKeys });
+  const notes = "mutable://app/orgs/acme/u1/notes/";
+  const find = async (words: string) => {
+    const [[, uris]] = await reader.read([
+      `${notes}{id}?search=${encodeURIComponent(words)}`,
+    ]);
+    return uris;
+  };
+  // Indexed as written, then deleted past the index; and written past it.
+  await writer.receive([[`${notes}1`, json({ t: "dentist friday" })]]);
+  await store.receive([[`${notes}1`, null]]);
+  await store.receive([
+    [`${notes}2`, json({ t: "dentist monday" })],
+    [`${notes}3`, json({ t: "cafe" })],
+  ]);
+  assertEquals(await find("dent"), [`${notes}1`]);
+
+  let mark: string | null = null;
+  let runs = 0;
+  let removed = 0;
+  do {
+    const out = await backfillPostings(store, { ...layout, textOf }, {
+      prefix: notes,
+      from: mark ?? undefined,
+      budget: 1,
+    });
+    mark = out.mark;
+    removed += out.removed;
+    runs++;
+  } while (mark !== null);
+  assert(runs >= 2, `ran ${runs} times`);
+  assertEquals(removed, 1);
+  assertEquals(await find("dent"), [`${notes}2`]);
+  assertEquals(await find("caf"), [`${notes}3`]);
+
+  // In step: a rerun writes nothing.
+  let writes = 0;
+  const counting: ProtocolInterfaceNode = {
+    ...store,
+    read: (l) => store.read(l),
+    observe: (l, s) => store.observe(l, s),
+    status: () => store.status(),
+    receive: (outputs) => {
+      writes += outputs.length;
+      return store.receive(outputs);
+    },
+  };
+  const again = await backfillPostings(counting, { ...layout, textOf }, {
+    prefix: notes,
+  });
+  assertEquals([again.mark, again.records, again.removed, writes], [
+    null,
+    2,
+    0,
+    0,
+  ]);
+});
+
+Deno.test("postings - backfillPostings refuses a prefix wider than one index", async () => {
+  const store = await memoryNode();
+  await assertRejects(
+    () =>
+      backfillPostings(store, { ...BY_ACCOUNT, textOf: jsonText }, {
+        prefix: "mutable://app/orgs/acme/",
+      }),
+    Error,
+    "does not lie inside one index",
+  );
 });

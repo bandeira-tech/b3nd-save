@@ -101,6 +101,12 @@ Each of these answers searches and nothing else, all held to the same check
   graph missed. It has no auth and holds every record's words: the rig reaches
   it, nothing public does.
 
+Every way that indexes on `receive` (FTS5, postings, Elasticsearch, Neo4j) can
+be fed by the writer, which then waits for the index, or by `followStore`
+(`follow.ts`), which follows the store's changes and hands them to the index
+seconds later, and says how far behind it is (`lag()`). See
+[`OPERATING.md`](OPERATING.md#search-nodes-beside-the-store).
+
 ## Measured
 
 On a fixture of 16,302 records in one SQLite Durable Object, run locally: one

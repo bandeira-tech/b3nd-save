@@ -33,6 +33,9 @@
  * candidate checked against its leaf. So every layout is exact; what the
  * heads and words buy is how little a search reads.
  *
+ * `backfillPostings` writes the same outputs for records already held, or
+ * missed, and takes out the leaves of records the store no longer holds.
+ *
  * Postings are never taken back by the writer. When a record is
  * rewritten, the heads it no longer has keep their postings, so every
  * candidate is checked against the record's leaf before it is answered,
@@ -60,6 +63,7 @@ import type {
   ReceiveResult,
 } from "@bandeira-tech/b3nd-core/types";
 import { spellsOutRoute } from "../template/template.ts";
+import { compareUris } from "./locator.ts";
 import { MAX_WORD, SearchError, type TextOf, words } from "./text.ts";
 
 /** Where postings go and how heads are cut. Shared by writer and reader. */
@@ -607,4 +611,181 @@ export function indexing(
       };
     },
   };
+}
+
+/** Records listed from the store per page of a backfill. */
+const BACKFILL_PAGE = 200;
+
+export interface BackfillPostingsRun {
+  /**
+   * The literal prefix to replay, listed as `<prefix>**`. It lies inside
+   * one index: the scope with its holes filled, or under it.
+   */
+  prefix: string;
+  /** Go on after this URI: the mark a run before this one returned. */
+  from?: string;
+  /**
+   * Stop at the first page boundary after this many records have been
+   * listed. Without it, the run goes to the end of `prefix`.
+   */
+  budget?: number;
+}
+
+export interface BackfillPostingsResult {
+  /** The last URI done, to go on from; null once `prefix` is done. */
+  mark: string | null;
+  /** Records listed from the store in this run. */
+  records: number;
+  /** Leaves taken out because the store no longer holds their record. */
+  removed: number;
+}
+
+const sameBytes = (a: Uint8Array, b: unknown): boolean =>
+  b instanceof Uint8Array && a.length === b.length &&
+  a.every((byte, i) => byte === b[i]);
+
+/**
+ * Bring the postings under one index in step with the records `store`
+ * holds under `prefix`: for records written before the index was there,
+ * or past `indexing`.
+ *
+ *     let mark: string | null = null;
+ *     do {
+ *       ({ mark } = await backfillPostings(store, options, {
+ *         prefix: "mutable://app/orgs/acme/", from: mark ?? undefined, budget: 1000,
+ *       }));
+ *     } while (mark !== null);
+ *
+ * `store` keeps both the records and their postings. It lists
+ * `<prefix>**` a page at a time in code-point order, and writes what
+ * `indexing` would write for each record, given its leaf as it is now: a
+ * record whose leaf already says its words writes nothing. Over the same
+ * stretch it lists the leaves, and takes out each leaf whose record the
+ * store no longer lists, so a record deleted past the index stops being
+ * found. Its postings stay, as they do after a live delete.
+ *
+ * A prefix wider than one index (`mutable://app/orgs/` under a scope of
+ * `mutable://app/orgs/{org}/`) is refused: the leaves of a partition whose
+ * every record was deleted could not be found from the records' listing.
+ */
+export async function backfillPostings(
+  store: ProtocolInterfaceNode,
+  options: IndexingOptions,
+  run: BackfillPostingsRun,
+): Promise<BackfillPostingsResult> {
+  const who = "backfillPostings";
+  if (typeof options.textOf !== "function") {
+    throw new Error(`${who}: textOf is required`);
+  }
+  const c = compileLayout(options);
+  const { prefix } = run;
+  if (typeof prefix !== "string" || /[*?#{]/.test(prefix)) {
+    throw new Error(
+      `${who}: prefix must be literal, with no wildcard: ${prefix}`,
+    );
+  }
+  const part = c.partitionOf(prefix);
+  if (part === null) {
+    throw new Error(
+      `${who}: ${prefix} does not lie inside one index of ${options.scope}; give the prefix of one (the scope with its holes filled) or one under it`,
+    );
+  }
+  const budget = run.budget ?? Infinity;
+  if (budget !== Infinity && (!Number.isInteger(budget) || budget < 1)) {
+    throw new Error(`${who}: budget must be a whole number above 0: ${budget}`);
+  }
+  const tail = (uri: string) => uri.slice(part.prefix.length);
+  const leaves = leafOf(part.root, tail(prefix));
+
+  /** One page of a listing: its rows after `after`, and whether it is the last. */
+  async function page(head: string, after: string | null, limit: number) {
+    const params = new URLSearchParams({ fn: "find", limit: String(limit) });
+    if (after !== null) params.set("cursor", after);
+    const listing = `${head}**?${params}`;
+    const [[, answer]] = await store.read([listing]);
+    if (!Array.isArray(answer) || answer.length === 0) {
+      throw new Error(`${who}: ${listing} was not answered with a page`);
+    }
+    const slot = answer[answer.length - 1] as [string, { next?: unknown }];
+    const rows = (answer.slice(0, -1) as Output[]).filter(([uri]) =>
+      uri.startsWith(head) && (after === null || compareUris(uri, after) > 0)
+    );
+    return { rows, last: rows.length === 0 || slot?.[1]?.next === null };
+  }
+
+  let after: string | null =
+    run.from !== undefined && run.from.startsWith(prefix) ? run.from : null;
+  let mark = after;
+  let records = 0;
+  let removed = 0;
+  for (;;) {
+    if (records >= budget) return { mark, records, removed };
+    const listed = await page(
+      prefix,
+      after,
+      Math.min(BACKFILL_PAGE, budget - records),
+    );
+    const rows = listed.rows.filter(([uri]) => uri !== part.prefix);
+    const done = listed.last;
+
+    // The leaves over the stretch this page covers: after the leaf of
+    // `after`, up to the leaf of the page's last record, or to the end.
+    const upTo = done
+      ? null
+      : leafOf(part.root, tail(listed.rows[listed.rows.length - 1][0]));
+    const held = new Map<string, unknown>();
+    let cursor = after === null ? null : leafOf(part.root, tail(after));
+    for (let more = true; more;) {
+      const got = await page(leaves, cursor, BACKFILL_PAGE);
+      for (const [uri, payload] of got.rows) {
+        if (upTo !== null && compareUris(uri, upTo) > 0) {
+          more = false;
+          break;
+        }
+        held.set(uri, payload);
+      }
+      if (got.last) more = false;
+      else cursor = got.rows[got.rows.length - 1][0];
+    }
+
+    const outputs: Output[] = [];
+    for (const [uri, payload] of rows) {
+      const leaf = leafOf(part.root, tail(uri));
+      const before = decodeLeaf(leaf, held.get(leaf));
+      held.delete(leaf);
+      const text = payload === null || payload === undefined
+        ? undefined
+        : options.textOf(uri, payload);
+      const change = indexRecord(c, uri, text, before);
+      // A leaf that already says the record's words: nothing to write.
+      const [only] = change.outputs;
+      if (
+        before !== null && change.outputs.length === 1 && only[0] === leaf &&
+        sameBytes(encodeLeaf(before), only[1])
+      ) continue;
+      outputs.push(...change.outputs);
+    }
+    for (const leaf of held.keys()) {
+      outputs.push([leaf, null]);
+      removed++;
+    }
+    if (outputs.length > 0) {
+      const results = await store.receive(outputs);
+      const refused = results.findIndex((r) => !r.accepted);
+      if (refused >= 0) {
+        throw new Error(
+          `${who}: ${outputs[refused][0]} was not written: ${
+            results[refused].error
+          }`,
+        );
+      }
+    }
+
+    records += rows.length;
+    if (listed.rows.length > 0) {
+      mark = listed.rows[listed.rows.length - 1][0];
+      after = mark;
+    }
+    if (done) return { mark: null, records, removed };
+  }
 }
