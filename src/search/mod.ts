@@ -21,6 +21,9 @@
  *   - `elasticsearchSearch`: an Elasticsearch index kept as a projection
  *     beside a store, filled on `receive` and by
  *     `backfillElasticsearchSearch`; rows are read from the store.
+ *
+ * `followStore` keeps any of the indexes in step by following the store's
+ * changes instead of indexing on the write path; see `./follow.ts`.
  */
 
 export {
@@ -100,6 +103,15 @@ export {
   searchDocId,
   searchScopes,
 } from "./elasticsearch.ts";
+export {
+  alreadyKept,
+  type FollowBackfillResult,
+  type Follower,
+  type FollowLag,
+  type FollowOptions,
+  type FollowRun,
+  followStore,
+} from "./follow.ts";
 export {
   type ConformanceOptions,
   CORPUS_TEMPLATE,

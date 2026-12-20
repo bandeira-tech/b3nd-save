@@ -1,0 +1,835 @@
+/// <reference lib="deno.ns" />
+/**
+ * `followStore`: the order it follows a store in, what it reports, and
+ * every strategy that indexes on `receive` kept in step by it, held to
+ * `searchConformance` while a writer writes and deletes, and across a
+ * stop and a restart from its mark.
+ *
+ * The strategies in memory (FTS5 on an in-memory SQLite, postings on a
+ * memory store) always run. Elasticsearch and Neo4j run when their URLs
+ * are set:
+ *
+ *     B3ND_ES_URL=http://127.0.0.1:9200 \
+ *     B3ND_NEO4J_URL=http://127.0.0.1:7474 \
+ *       deno test -A src/search/follow.test.ts
+ *
+ * Each Elasticsearch test works in an index of its own, named `follow-…`,
+ * and deletes it. The Neo4j tests clear the graph they are pointed at.
+ */
+
+import { assert, assertEquals, assertThrows } from "@std/assert";
+import { type BindValue, Database } from "@db/sqlite";
+import type {
+  Output,
+  ProtocolInterfaceNode,
+  ReceiveResult,
+} from "@bandeira-tech/b3nd-core/types";
+import { mapToBytes, SaveClient } from "../clients/mod.ts";
+import { BYTES_ENTITY } from "../entity.ts";
+import { MemoryStore } from "../memory/mod.ts";
+import { SqliteStore } from "../sqlite/store.ts";
+import type { SqliteExecutor } from "../sqlite/mod.ts";
+import { nodeKeys } from "../template/seek.ts";
+import { fetchExecutor } from "../../tests/helpers/elasticsearch-search-executor.ts";
+import { neo4jHttp } from "../../tests/helpers/neo4j-http.ts";
+import { searchConformance, type SearchSubject } from "./conformance.ts";
+import {
+  backfillElasticsearchSearch,
+  elasticsearchSearch,
+  type ElasticsearchSearchOptions,
+  provisionElasticsearchSearch,
+} from "./elasticsearch.ts";
+import {
+  alreadyKept,
+  type FollowBackfillResult,
+  type Follower,
+  type FollowOptions,
+  type FollowRun,
+  followStore,
+} from "./follow.ts";
+import { backfillFts, ftsSearch, provisionFtsSearch } from "./fts5.ts";
+import { compareUris, isSearch } from "./locator.ts";
+import { backfillNeo4j, neo4jSearch, provisionNeo4jSearch } from "./neo4j.ts";
+import { postingSearch } from "./posting-search.ts";
+import { backfillPostings, indexing, type PostingLayout } from "./postings.ts";
+import type { TextOf } from "./text.ts";
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+const json = (value: unknown) => encoder.encode(JSON.stringify(value));
+
+/** What the wire carries: a payload as JSON bytes, or null to delete. */
+const asBytes = (outputs: Output[]): Output[] =>
+  outputs.map((
+    [uri, payload],
+  ) => [uri, payload === null ? null : json(payload)]);
+
+const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+const wait = (ms: number) =>
+  new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** A promise, or a failure naming what did not happen in time. */
+async function within<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+  let timer: number | undefined;
+  try {
+    return await Promise.race([
+      p,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`${what} did not happen in ${ms} ms`)),
+          ms,
+        );
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function memoryStore(): Promise<SaveClient> {
+  const store = new MemoryStore();
+  await store.provisionEntity(store.entitySupport(BYTES_ENTITY));
+  return new SaveClient(mapToBytes, BYTES_ENTITY, store);
+}
+
+async function put(store: ProtocolInterfaceNode, outputs: Output[]) {
+  const results = await store.receive(asBytes(outputs));
+  const refused = results.find((r) => !r.accepted);
+  if (refused) throw new Error(`the store refused: ${refused.error}`);
+}
+
+// ── the follower alone, against a target that records what it gets ──
+
+const N = "mutable://app/n/";
+
+/** A backfill that only lists: what it lists is logged, nothing indexed. */
+function listingBackfill(store: ProtocolInterfaceNode, swept: string[]) {
+  return async (run: FollowRun): Promise<FollowBackfillResult> => {
+    const params = new URLSearchParams({
+      fn: "find",
+      limit: String(run.budget),
+      format: "uris",
+    });
+    if (run.from !== undefined) params.set("cursor", run.from);
+    const [[, page]] = await store.read([`${run.prefix}**?${params}`]);
+    const answer = page as unknown[];
+    const slot = answer[answer.length - 1] as [string, { next: unknown }];
+    const uris = answer.slice(0, -1) as string[];
+    swept.push(...uris);
+    const done = uris.length === 0 || slot[1].next === null;
+    return { mark: done ? null : uris[uris.length - 1], records: uris.length };
+  };
+}
+
+interface Recorder {
+  target: Pick<ProtocolInterfaceNode, "receive">;
+  got: Output[];
+  /** While set, receive waits for it. */
+  gate: Promise<void> | null;
+  /** Resolves when receive is next entered. */
+  entered(): Promise<void>;
+  /** Answer the next call for these URIs as refused. */
+  refuse: Set<string>;
+  onCall?: () => void;
+}
+
+function recorder(): Recorder {
+  let enter: (() => void) | null = null;
+  const r: Recorder = {
+    got: [],
+    gate: null,
+    refuse: new Set(),
+    entered: () => new Promise<void>((resolve) => (enter = resolve)),
+    target: {
+      async receive(outputs: Output[]): Promise<ReceiveResult[]> {
+        r.onCall?.();
+        const e = enter;
+        enter = null;
+        e?.();
+        if (r.gate) await r.gate;
+        return outputs.map(([uri, payload]) => {
+          if (r.refuse.has(uri)) {
+            r.refuse.delete(uri);
+            return { accepted: false, error: "down for now" };
+          }
+          r.got.push([uri, payload]);
+          return { accepted: true };
+        });
+      },
+    },
+  };
+  return r;
+}
+
+function knobs(
+  store: ProtocolInterfaceNode,
+  target: Pick<ProtocolInterfaceNode, "receive">,
+  extra: Partial<FollowOptions> = {},
+): FollowOptions {
+  return {
+    store,
+    prefix: N,
+    target,
+    backfill: listingBackfill(store, []),
+    mark: null,
+    saveMark: () => Promise.resolve(),
+    batch: 2,
+    retry: 5,
+    ...extra,
+  };
+}
+
+const text = (payload: unknown) =>
+  payload === null ? null : JSON.parse(decoder.decode(payload as Uint8Array));
+
+Deno.test("follow - every knob is required; none has a default", async () => {
+  const store = await memoryStore();
+  const full = knobs(store, recorder().target);
+  for (
+    const key of [
+      "store",
+      "prefix",
+      "target",
+      "backfill",
+      "mark",
+      "saveMark",
+      "batch",
+      "retry",
+    ] as const
+  ) {
+    const partial: Partial<FollowOptions> = { ...full };
+    delete partial[key];
+    assertThrows(
+      () => followStore(partial as FollowOptions),
+      Error,
+      key,
+      `without ${key}`,
+    );
+  }
+  for (const prefix of ["mutable://app/n", "mutable://app/*/", "a/:x/"]) {
+    assertThrows(() => followStore({ ...full, prefix }), Error, "prefix");
+  }
+  assertThrows(() => followStore({ ...full, batch: 0 }), Error, "batch");
+});
+
+Deno.test("follow - it subscribes before it sweeps: a write during the first run is not lost", async () => {
+  const store = await memoryStore();
+  await put(store, [[`${N}1`, "one"], [`${N}2`, "two"]]);
+  const r = recorder();
+  const swept: string[] = [];
+  const list = listingBackfill(store, swept);
+  let runs = 0;
+  const f = followStore(knobs(store, r.target, {
+    batch: 10,
+    async backfill(run) {
+      // Between the subscription and the sweep's own read of the store.
+      if (runs++ === 0) {
+        await put(store, [[`${N}9`, "nine"], [`${N}1`, null]]);
+      }
+      return await list(run);
+    },
+  }));
+  await within(f.caughtUp(), 5000, "catching up");
+  await f.stop();
+  // The sweep read the store after both writes, and the drain hands on
+  // what it saw: the new record, and the delete as [uri, null].
+  assertEquals(swept, [`${N}2`, `${N}9`]);
+  assertEquals(
+    r.got.map(([uri, payload]) => [uri, text(payload)]),
+    [[`${N}9`, "nine"], [`${N}1`, null]],
+  );
+});
+
+Deno.test("follow - a change a later backfill run covers is not handed on again", async () => {
+  const store = await memoryStore();
+  await put(store, [1, 2, 3, 4, 5, 6].map((i) => [`${N}${i}`, `v${i}`]));
+  const r = recorder();
+  const swept: string[] = [];
+  const list = listingBackfill(store, swept);
+  let runs = 0;
+  const f = followStore(knobs(store, r.target, {
+    batch: 2,
+    async backfill(run) {
+      const out = await list(run);
+      if (runs++ === 0) {
+        // Seen during the first run, oldest first: 6, 5, 4, 3.
+        for (const i of [6, 5, 4, 3]) await put(store, [[`${N}${i}`, `w${i}`]]);
+      }
+      return out;
+    },
+  }));
+  await within(f.caughtUp(), 5000, "catching up");
+  const lag = f.lag();
+  await f.stop();
+  // After the first run, the drain takes the two oldest (6, 5). The second
+  // run began after 4 and 3 were seen and covers them, so they leave the
+  // pending set without being handed on a second time.
+  assertEquals(r.got.map(([uri]) => uri), [`${N}6`, `${N}5`]);
+  assertEquals(swept, [1, 2, 3, 4, 5, 6].map((i) => `${N}${i}`));
+  assertEquals(lag.indexed, 2);
+  assertEquals(lag.pending, 0);
+  assert(lag.inStep);
+});
+
+Deno.test("follow - from a mark, the sweep goes to the end and round to the mark", async () => {
+  const store = await memoryStore();
+  await put(store, [1, 2, 3, 4, 5, 6].map((i) => [`${N}${i}`, `v${i}`]));
+  const swept: string[] = [];
+  const list = listingBackfill(store, swept);
+  const froms: (string | undefined)[] = [];
+  const saved: (string | null)[] = [];
+  const f = followStore(knobs(store, recorder().target, {
+    batch: 2,
+    mark: `${N}3`,
+    backfill: (run) => {
+      froms.push(run.from);
+      return list(run);
+    },
+    saveMark: (mark) => {
+      saved.push(mark);
+      return Promise.resolve();
+    },
+  }));
+  await within(f.caughtUp(), 5000, "catching up");
+  await f.stop();
+  assertEquals(froms, [`${N}3`, `${N}5`, undefined, `${N}2`]);
+  assertEquals(swept, [4, 5, 6, 1, 2, 3, 4].map((i) => `${N}${i}`));
+  // Where the next circle would start; null once a circle is complete.
+  assertEquals(saved, [`${N}5`, null, `${N}2`, null]);
+});
+
+Deno.test("follow - lag counts what it has seen and not handed on, and how long it has waited", async () => {
+  const store = await memoryStore();
+  const r = recorder();
+  const f = followStore(knobs(store, r.target, { batch: 10 }));
+  await within(f.caughtUp(), 5000, "the first sweep");
+  let lag = f.lag();
+  assertEquals(
+    [lag.observing, lag.inStep, lag.pending, lag.sweeping],
+    [true, true, 0, false],
+  );
+  assertEquals(lag.oldestPendingMs, null);
+
+  let open!: () => void;
+  r.gate = new Promise((resolve) => (open = resolve));
+  const entered = r.entered();
+  await put(store, [[`${N}1`, "a"]]);
+  await within(entered, 5000, "the first hand-on");
+  await put(store, [[`${N}2`, "b"]]);
+  await put(store, [[`${N}2`, "c"]]);
+  await wait(30);
+  lag = f.lag();
+  // 1 is in the target's hands, 2 is pending once for its two writes.
+  assertEquals(lag.pending, 2);
+  assertEquals(lag.inStep, false);
+  assert(lag.oldestPendingMs! >= 30, `oldest ${lag.oldestPendingMs}`);
+
+  open();
+  r.gate = null;
+  await within(f.caughtUp(), 5000, "catching up");
+  lag = f.lag();
+  await f.stop();
+  assertEquals([lag.pending, lag.inStep, lag.indexed], [0, true, 2]);
+  assertEquals(
+    r.got.map(([uri, payload]) => [uri, text(payload)]),
+    [[`${N}1`, "a"], [`${N}2`, "c"]],
+  );
+  assertEquals(f.lag().observing, false);
+});
+
+Deno.test("follow - a change the target refuses stays pending and is tried again", async () => {
+  const store = await memoryStore();
+  const r = recorder();
+  r.refuse.add(`${N}1`);
+  const f = followStore(knobs(store, r.target));
+  await within(f.caughtUp(), 5000, "the first sweep");
+  const errors: (string | null)[] = [];
+  r.onCall = () => errors.push(f.lag().lastError);
+  await put(store, [[`${N}1`, "a"]]);
+  await within(f.caughtUp(), 5000, "catching up");
+  await f.stop();
+  assertEquals(r.got.map(([uri]) => uri), [`${N}1`]);
+  assertEquals(errors.length, 2);
+  assertEquals(errors[0], null);
+  assert(errors[1]?.includes("down for now"), String(errors[1]));
+  assertEquals(f.lag().lastError, null);
+});
+
+Deno.test("follow - a subscription that ends is opened again, and the prefix swept again", async () => {
+  const store = await memoryStore();
+  await put(store, [[`${N}1`, "a"]]);
+  let subscriptions = 0;
+  const flaky: ProtocolInterfaceNode = {
+    receive: (o) => store.receive(o),
+    read: (l) => store.read(l),
+    status: () => store.status(),
+    observe(locators, signal) {
+      // The first stream ends at once, as a dropped connection would.
+      if (subscriptions++ === 0) {
+        return {
+          [Symbol.asyncIterator]: () => ({
+            next: () =>
+              Promise.resolve({ done: true as const, value: undefined }),
+          }),
+        };
+      }
+      return store.observe(locators, signal);
+    },
+  };
+  const swept: string[] = [];
+  const f = followStore(
+    knobs(flaky, recorder().target, {
+      backfill: listingBackfill(store, swept),
+    }),
+  );
+  await within(f.caughtUp(), 5000, "catching up");
+  await f.stop();
+  assertEquals(subscriptions, 2);
+  assertEquals(swept.filter((uri) => uri === `${N}1`).length >= 2, true);
+});
+
+Deno.test("follow - alreadyKept writes nothing under its prefix and the rest to the store", async () => {
+  const store = await memoryStore();
+  await put(store, [[`${N}1`, "kept"]]);
+  const node = alreadyKept(store, N);
+  const results = await node.receive([
+    [`${N}1`, json("stale copy")],
+    ["mutable://app/index/1", json("posting")],
+  ]);
+  assertEquals(results.map((r) => r.accepted), [true, true]);
+  const [[, one], [, posting]] = await store.read([
+    `${N}1`,
+    "mutable://app/index/1",
+  ]);
+  assertEquals(text(one), "kept");
+  assertEquals(text(posting), "posting");
+});
+
+// ── each strategy kept in step by followers, held to the check ────────
+
+/** One follower: what it follows, what it hands changes to, its backfill. */
+interface Lane {
+  prefix: string;
+  target: Pick<ProtocolInterfaceNode, "receive">;
+  backfill: (run: FollowRun) => Promise<FollowBackfillResult>;
+}
+
+/** A store, the node that answers searches, and the followers that feed it. */
+interface Rig {
+  store: ProtocolInterfaceNode;
+  /** Answers `?search=` locators. */
+  search: ProtocolInterfaceNode;
+  lanes: Lane[];
+}
+
+/** Searches to the search node, everything else to the store. */
+async function route(rig: Rig, locators: string[]): Promise<Output[]> {
+  const asks = locators.filter(isSearch);
+  const plain = locators.filter((l) => !isSearch(l));
+  const found = asks.length > 0 ? await rig.search.read(asks) : [];
+  const kept = plain.length > 0 ? await rig.store.read(plain) : [];
+  let s = 0;
+  let p = 0;
+  return locators.map((l) => isSearch(l) ? found[s++] : kept[p++]);
+}
+
+/** Followers over every lane, each keeping its mark in `marks`. */
+class Fleet {
+  followers: Follower[] = [];
+  marks = new Map<string, string | null>();
+  /** Backfill runs per lane, since the fleet last started. */
+  runs = new Map<string, number>();
+  /** Calls to each lane's target, since the fleet last started. */
+  handed = new Map<string, number>();
+  /** Set: the fleet stops itself at its first hand-on, noting what is pending. */
+  stopAtFirstHand = false;
+  /** Set: the fleet stops itself after this many backfill runs of a lane. */
+  stopAfterRuns = 0;
+  stopped: Promise<void> | null = null;
+  pendingAtStop = 0;
+  constructor(readonly rig: Rig, readonly batch: number) {}
+
+  start(): void {
+    this.followers = this.rig.lanes.map((lane) => {
+      this.runs.set(lane.prefix, 0);
+      this.handed.set(lane.prefix, 0);
+      return followStore({
+        store: this.rig.store,
+        prefix: lane.prefix,
+        target: {
+          receive: (outputs) => {
+            this.handed.set(lane.prefix, this.handed.get(lane.prefix)! + 1);
+            if (this.stopAtFirstHand && this.stopped === null) {
+              this.pendingAtStop = this.pending();
+              this.stopped = this.stop();
+            }
+            return lane.target.receive(outputs);
+          },
+        },
+        backfill: async (run) => {
+          const out = await lane.backfill(run);
+          const runs = this.runs.get(lane.prefix)! + 1;
+          this.runs.set(lane.prefix, runs);
+          if (runs === this.stopAfterRuns && this.stopped === null) {
+            this.stopped = this.stop();
+          }
+          return out;
+        },
+        mark: this.marks.get(lane.prefix) ?? null,
+        saveMark: (mark) => {
+          this.marks.set(lane.prefix, mark);
+          return Promise.resolve();
+        },
+        batch: this.batch,
+        retry: 20,
+      });
+    });
+  }
+
+  async stop(): Promise<void> {
+    await Promise.all(this.followers.map((f) => f.stop()));
+    this.followers = [];
+  }
+
+  async caughtUp(): Promise<void> {
+    await within(
+      Promise.all(this.followers.map((f) => f.caughtUp())),
+      120_000,
+      "the followers catching up",
+    );
+  }
+
+  pending(): number {
+    return this.followers.reduce((n, f) => n + f.lag().pending, 0);
+  }
+}
+
+/** Write in small pieces, yielding between them, so followers interleave. */
+async function trickle(store: ProtocolInterfaceNode, outputs: Output[]) {
+  for (let i = 0; i < outputs.length; i += 7) {
+    await put(store, outputs.slice(i, i + 7));
+    await tick();
+  }
+}
+
+/**
+ * The check, with writes going to the store only while followers run;
+ * before a search is read, the followers catch up.
+ */
+function followed(rig: Rig, batch: number): {
+  subject: SearchSubject;
+  fleet: Fleet;
+} {
+  const fleet = new Fleet(rig, batch);
+  fleet.start();
+  return {
+    fleet,
+    subject: {
+      write: (outputs) => trickle(rig.store, outputs),
+      async read(locators) {
+        await fleet.caughtUp();
+        return await route(rig, locators);
+      },
+    },
+  };
+}
+
+/**
+ * The check across a stop. `mode` says where the followers are stopped:
+ *
+ *   - `drain`: they follow the corpus as it is written, and are stopped
+ *     with changes still pending;
+ *   - `sweep`: the corpus is written with none running, they start and
+ *     are stopped in the middle of their sweep, with a mark saved.
+ *
+ * Either way the rewrites and deletes are written with none running, and
+ * a new fleet started from the saved marks must bring the index in step.
+ */
+function restarted(
+  rig: Rig,
+  batch: number,
+  mode: "drain" | "sweep",
+  seen: { stoppedPending: number; marks: (string | null)[]; touched: string[] },
+): { subject: SearchSubject; fleet: Fleet } {
+  const fleet = new Fleet(rig, batch);
+  let writes = 0;
+  let restarted = false;
+  const subject: SearchSubject = {
+    async write(outputs) {
+      writes++;
+      if (writes === 1 && mode === "drain") {
+        fleet.stopAtFirstHand = true;
+        fleet.start();
+        await put(rig.store, outputs);
+        await within(
+          (async () => {
+            while (fleet.stopped === null) await tick();
+            await fleet.stopped;
+          })(),
+          60_000,
+          "a first hand-on",
+        );
+        fleet.stopAtFirstHand = false;
+        fleet.stopped = null;
+        seen.stoppedPending = fleet.pendingAtStop;
+        return;
+      }
+      if (writes === 1 && mode === "sweep") {
+        await trickle(rig.store, outputs);
+        fleet.stopAfterRuns = 2;
+        fleet.start();
+        await within(
+          (async () => {
+            while (fleet.stopped === null) await tick();
+            await fleet.stopped;
+          })(),
+          60_000,
+          "two backfill runs",
+        );
+        fleet.stopAfterRuns = 0;
+        fleet.stopped = null;
+        seen.marks = [...fleet.marks.values()];
+        return;
+      }
+      seen.touched.push(...outputs.map(([uri]) => uri));
+      await trickle(rig.store, outputs);
+    },
+    async read(locators) {
+      if (!restarted) {
+        restarted = true;
+        fleet.start();
+      }
+      await fleet.caughtUp();
+      return await route(rig, locators);
+    },
+  };
+  return { subject, fleet };
+}
+
+/** The stretches a restart from these marks must not skip: both sides. */
+function assertBothSides(marks: (string | null)[], touched: string[]) {
+  const mark = marks.find((m) => m !== null);
+  assert(mark !== undefined, "a mark was saved mid-sweep");
+  assert(
+    touched.some((uri) => compareUris(uri, mark) < 0) &&
+      touched.some((uri) => compareUris(uri, mark) > 0),
+    `writes after the stop land before and after ${mark}`,
+  );
+}
+
+type MakeRig = (
+  textOf: TextOf,
+) => Promise<Rig & { close?: () => Promise<void> | void }>;
+
+/** Run the three checks of a strategy: live, stopped mid-drain, mid-sweep. */
+async function checkStrategy(
+  name: string,
+  make: MakeRig,
+  seeds: number[],
+  batch: { live: number; sweep: number },
+) {
+  for (const seed of seeds) {
+    let rig: Awaited<ReturnType<MakeRig>> | undefined;
+    let fleet: Fleet | undefined;
+    try {
+      const { found } = await searchConformance(async (textOf) => {
+        rig = await make(textOf);
+        const f = followed(rig, batch.live);
+        fleet = f.fleet;
+        return f.subject;
+      }, { seed, globs: true });
+      assert(found > 0, `${name} seed ${seed} found something`);
+    } finally {
+      await fleet?.stop();
+      await rig?.close?.();
+    }
+  }
+  for (const mode of ["drain", "sweep"] as const) {
+    const seen = {
+      stoppedPending: 0,
+      marks: [] as (string | null)[],
+      touched: [] as string[],
+    };
+    let rig: Awaited<ReturnType<MakeRig>> | undefined;
+    let fleet: Fleet | undefined;
+    try {
+      await searchConformance(async (textOf) => {
+        rig = await make(textOf);
+        const r = restarted(
+          rig,
+          mode === "sweep" ? batch.sweep : batch.live,
+          mode,
+          seen,
+        );
+        fleet = r.fleet;
+        return r.subject;
+      }, { seed: seeds[0], globs: true });
+    } finally {
+      await fleet?.stop();
+      await rig?.close?.();
+    }
+    if (mode === "drain") {
+      assert(seen.stoppedPending > 0, `${name}: stopped with changes pending`);
+    } else assertBothSides(seen.marks, seen.touched);
+  }
+}
+
+// FTS5 on an in-memory SQLite: one follower over the whole app.
+
+function executorOf(db: Database): SqliteExecutor {
+  let depth = 0;
+  const executor: SqliteExecutor = {
+    query(sql, args) {
+      const rows = db.prepare(sql).all(...((args ?? []) as BindValue[]));
+      return { rows: rows as Record<string, unknown>[] };
+    },
+    transaction(fn) {
+      if (depth > 0) return fn(executor);
+      depth++;
+      db.exec("BEGIN");
+      try {
+        const out = fn(executor);
+        db.exec("COMMIT");
+        return out;
+      } catch (e) {
+        db.exec("ROLLBACK");
+        throw e;
+      } finally {
+        depth--;
+      }
+    },
+  };
+  return executor;
+}
+
+const APP = "mutable://app/";
+
+const fts5Rig: MakeRig = async (textOf) => {
+  const db = new Database(":memory:");
+  const executor = executorOf(db);
+  const sqlite = new SqliteStore("t", executor);
+  await sqlite.provisionEntity(sqlite.entitySupport(BYTES_ENTITY));
+  provisionFtsSearch(executor, "t_search");
+  const store = new SaveClient(mapToBytes, BYTES_ENTITY, sqlite);
+  const options = { executor, textOf, scope: [APP], table: "t_search" };
+  return {
+    store,
+    search: ftsSearch(store, options),
+    lanes: [{
+      prefix: APP,
+      target: ftsSearch(alreadyKept(store, APP), options),
+      backfill: ({ from, budget }) =>
+        backfillFts(store, options, { from, budget }),
+    }],
+    close: () => db.close(),
+  };
+};
+
+// Postings on a memory store: one index per org, one follower per index.
+
+const BY_ORG: PostingLayout = {
+  scope: "mutable://app/orgs/{org}/",
+  root: "mutable://app/search/{org}/notes",
+  heads: [1, 2, 3],
+  words: true,
+};
+
+const postingsRig: MakeRig = async (textOf) => {
+  const store = await memoryStore();
+  const options = { ...BY_ORG, textOf };
+  return {
+    store,
+    search: postingSearch(store, { ...BY_ORG, keys: nodeKeys }),
+    lanes: ["acme", "beta", "c"].map((org) => {
+      const prefix = `mutable://app/orgs/${org}/`;
+      return {
+        prefix,
+        target: indexing(alreadyKept(store, prefix), options),
+        backfill: (run: FollowRun) => backfillPostings(store, options, run),
+      };
+    }),
+  };
+};
+
+Deno.test("follow - FTS5 kept in step: while writing, and across a stop", async () => {
+  await checkStrategy("fts5", fts5Rig, [1, 2, 3], { live: 16, sweep: 5 });
+});
+
+Deno.test("follow - postings kept in step: while writing, and across a stop", async () => {
+  await checkStrategy("postings", postingsRig, [1, 2, 3], {
+    live: 16,
+    sweep: 3,
+  });
+});
+
+// ── Elasticsearch and Neo4j, live ─────────────────────────────────────
+
+const ES_URL = Deno.env.get("B3ND_ES_URL");
+const NEO4J_URL = Deno.env.get("B3ND_NEO4J_URL");
+
+Deno.test({
+  name: "follow - Elasticsearch kept in step: while writing, and across a stop",
+  ignore: !ES_URL,
+  sanitizeResources: false,
+  sanitizeOps: false,
+  async fn() {
+    const executor = fetchExecutor(ES_URL!);
+    let n = 0;
+    const made: string[] = [];
+    const esRig: MakeRig = async (textOf) => {
+      const index = `follow-${Date.now().toString(36)}-${n++}`;
+      made.push(index);
+      await provisionElasticsearchSearch(executor, index);
+      const store = await memoryStore();
+      const options: ElasticsearchSearchOptions = {
+        executor,
+        index,
+        textOf,
+        store,
+        refresh: "wait_for",
+      };
+      const search = elasticsearchSearch(options);
+      return {
+        store,
+        search,
+        lanes: [{
+          prefix: APP,
+          target: search,
+          backfill: (run) => backfillElasticsearchSearch(store, options, run),
+        }],
+        close: () => executor.deleteIndex(index),
+      };
+    };
+    try {
+      await checkStrategy("elasticsearch", esRig, [1], { live: 64, sweep: 20 });
+    } finally {
+      for (const index of made) await executor.deleteIndex(index);
+    }
+  },
+});
+
+Deno.test({
+  name: "follow - Neo4j kept in step: while writing, and across a stop",
+  ignore: !NEO4J_URL,
+  sanitizeResources: false,
+  sanitizeOps: false,
+  async fn() {
+    const executor = neo4jHttp(NEO4J_URL!);
+    await provisionNeo4jSearch(executor);
+    const neo4jRig: MakeRig = async (textOf) => {
+      await executor.wipe();
+      const store = await memoryStore();
+      const search = neo4jSearch({ executor, textOf, store });
+      return {
+        store,
+        search,
+        lanes: [{
+          prefix: APP,
+          target: search,
+          backfill: (run) => backfillNeo4j(store, search, run),
+        }],
+      };
+    };
+    await checkStrategy("neo4j", neo4jRig, [1, 2], { live: 32, sweep: 10 });
+  },
+});
