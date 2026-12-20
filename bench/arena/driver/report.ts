@@ -84,6 +84,15 @@ for (const a of archs) {
   ]);
 }
 
+console.log(
+  "\nWhat the omnibar showed, per settled keystroke (complete: every place answered; partial: some places answered and the rest were refused or failed; blank: nothing):\n",
+);
+head(["", "complete", "partial", "blank"]);
+for (const a of archs) {
+  const s = d.steady[a];
+  row([a, n(s.ok), n(s.partial ?? 0), n(s.blank ?? s.failed)]);
+}
+
 console.log("\nBy typist (e2e p50 / p95 ms; node p95 ms; requests):\n");
 head(["", "typical (2–6 places)", "heavy (20 places)"]);
 for (const a of archs) {

@@ -287,7 +287,7 @@
         <section class="card">
           <h2>End to end, p50 per settled keystroke</h2>
           <div
-            class="cap">ms, log scale, 5 s windows, settled keystrokes that every target answered</div>
+            class="cap">ms, log scale, 5 s windows, settled keystrokes that every place answered</div>
           <div class="legend" data-for="line"></div>
           <div id="c-p50"></div>
         </section>
@@ -743,7 +743,8 @@
         [
           "architecture",
           "settled",
-          "failed",
+          "partial",
+          "blank",
           "e2e p50",
           "e2e p95",
           "node p95",
@@ -761,7 +762,8 @@
           return [
             a,
             t.settles,
-            t.failed,
+            t.partial ?? 0,
+            t.blank ?? t.failed,
             fmtMs(t.e2eP50),
             fmtMs(t.e2eP95),
             fmtMs(t.nodeP95),

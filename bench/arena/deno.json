@@ -24,5 +24,14 @@
         "no-unversioned-import"
       ]
     }
+  },
+  "compilerOptions": {
+    "strict": true,
+    "lib": [
+      "ES2020",
+      "DOM",
+      "DOM.Iterable",
+      "deno.ns"
+    ]
   }
 }

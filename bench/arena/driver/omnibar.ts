@@ -17,6 +17,7 @@ import type { AppEntry } from "../apps/registry.ts";
 import type { Fields } from "../apps/model.ts";
 import { type Person, placeRoot } from "../world.ts";
 import { closeTrace, openTrace, type Trace } from "./measure.ts";
+import { isSearchRefusal } from "../../../src/search/refusal.ts";
 
 export type Arch =
   | "A1"
@@ -204,6 +205,16 @@ export function bBackend(
           const more: typeof asks = [];
           answers.forEach(([, answer], i) => {
             const { tg } = asks[i];
+            // A refused search comes back in its own slot; the rest answer.
+            if (isSearchRefusal(answer)) {
+              failed.push({
+                what: `${tg.e.model.name} @ ${tg.place}`,
+                error: `refused (${answer.refused.code}): ${
+                  answer.refused.message.slice(0, 120)
+                }`,
+              });
+              return;
+            }
             const list = answer as unknown[];
             for (const row of list) {
               if (typeof row === "string") {
@@ -243,7 +254,7 @@ export function bBackend(
       return {
         ok: failed.length === 0,
         failed,
-        hits: failed.length ? [] : hits,
+        hits: failed.some((f) => f.what === "the read") ? [] : hits,
         rows,
         raw,
         trace: closeTrace(id),
@@ -311,7 +322,7 @@ export function b0Backend(url: () => string, timeoutMs: number): Backend {
       return {
         ok: failed.length === 0,
         failed,
-        hits: failed.length ? [] : hits,
+        hits: failed.some((f) => f.what === "the read") ? [] : hits,
         rows,
         raw,
         trace: closeTrace(id),

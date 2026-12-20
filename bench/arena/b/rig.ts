@@ -15,7 +15,6 @@
  * Each answer says in `x-arena-fanout` how many nodes the read reached.
  */
 
-import { AsyncLocalStorage } from "node:async_hooks";
 import { connection, Rig } from "@bandeira-tech/b3nd-core";
 import type { ProtocolInterfaceNode } from "@bandeira-tech/b3nd-core/types";
 import { httpApi, HttpClient, httpOutputsFrame } from "../move.ts";
@@ -64,8 +63,6 @@ async function route(): Promise<void> {
   rig = rigOf as unknown as ProtocolInterfaceNode;
   apps = routes.map((r) => r.id);
 }
-/** Per HTTP request: the nodes its read reached. */
-const fanout = new AsyncLocalStorage<{ nodes: Set<string> }>();
 await route();
 
 /**
@@ -92,22 +89,21 @@ async function receive(
   });
 }
 
-const pin: ProtocolInterfaceNode = {
+/** The rig as a node, counting into `reached` the nodes its reads reach. */
+const pinFor = (reached: Set<string>): ProtocolInterfaceNode => ({
   receive,
   read: (locators) => {
-    const here = fanout.getStore();
     for (const l of locators) {
       const c = connections.find((x) => x.accepts(l));
-      if (c && here) here.nodes.add(c.id);
+      if (c) reached.add(c.id);
     }
     return rig.read(locators);
   },
   observe: (locators, signal) => rig.observe(locators, signal),
   status: () => rig.status(),
-};
+});
 
 let grants: Grants = JSON.parse(await Deno.readTextFile(GRANTS));
-const handlers = new Map<string, (req: Request) => Promise<Response>>();
 const json = (body: unknown) =>
   new Response(JSON.stringify(body), {
     headers: { "content-type": "application/json" },
@@ -124,24 +120,21 @@ Deno.serve(
     }
     if (url.pathname === "/arena/grants" && req.method === "POST") {
       grants = JSON.parse(await Deno.readTextFile(GRANTS));
-      handlers.clear();
       return json({ ok: true });
     }
     const token = req.headers.get("authorization")?.replace(/^Bearer /, "");
     if (!token || !grants[token]) {
       return new Response("no key", { status: 401 });
     }
-    let handler = handlers.get(token);
-    if (!handler) {
-      handler = httpApi(door(grants[token], pin), { codec });
-      handlers.set(token, handler);
-    }
+    // One handler per request, so its read counts its own fan-out.
     const t = performance.now();
-    const reached = { nodes: new Set<string>() };
-    const res = await fanout.run(reached, () => handler!(req));
+    const reached = new Set<string>();
+    const res = await httpApi(door(grants[token], pinFor(reached)), { codec })(
+      req,
+    );
     const body = new Uint8Array(await res.arrayBuffer());
     const headers = new Headers(res.headers);
-    headers.set("x-arena-fanout", String(reached.nodes.size));
+    headers.set("x-arena-fanout", String(reached.size));
     headers.set(
       "server-timing",
       `node;dur=${(performance.now() - t).toFixed(2)}`,

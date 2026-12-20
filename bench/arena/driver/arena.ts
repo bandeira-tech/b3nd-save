@@ -62,6 +62,8 @@ const K = {
   foldMs: Number(flag("fold-ms", "5000")),
   failMs: Number(flag("fail-ms", "15000")),
   timeoutMs: Number(flag("timeout-ms", "10000")),
+  /** ms a node lets a read wait on Elasticsearch or Neo4j, then refuses. */
+  deadlineMs: Number(flag("deadline-ms", "2000")),
   port: Number(flag("port", "0")),
   engines: flag("engines", "fts5,es,neo4j").split(","),
   failures: flag("failures", "on") === "on",
@@ -243,6 +245,7 @@ async function bProc(engine: string): Promise<Proc> {
       `--es-prefix=${ES_PREFIX}`,
       `--es-refresh=${K.esRefresh}`,
       `--neo4j-url=${K.neo4jUrl}`,
+      `--deadline-ms=${K.deadlineMs}`,
       `--move=${K.move}`,
     ],
     log: `${DIR}/${arch}.log`,
@@ -286,6 +289,7 @@ async function strategyNodeProc(
     `--es-prefix=${ES_PREFIX}-${arch.toLowerCase()}-${spec.id}`,
     `--es-refresh=${K.esRefresh}`,
     `--neo4j-url=${K.neo4jUrl}`,
+    `--deadline-ms=${K.deadlineMs}`,
     `--move=${K.move}`,
   ];
   if (spec.apps) args.push(`--apps=${spec.apps.join(",")}`);
@@ -451,6 +455,8 @@ interface Settle {
   raw: number;
   ok: boolean;
   failed: number;
+  /** The one read failed (B) or nothing answered at all. */
+  whole: boolean;
   stale: boolean;
   window: string | null;
 }
@@ -502,6 +508,8 @@ function record(
     raw: a.raw,
     ok: a.ok,
     failed: a.failed.length,
+    whole: a.failed.some((f) => f.what === "the read") ||
+      a.failed.length >= targets,
     stale,
     window: w?.name ?? null,
   });
@@ -516,10 +524,14 @@ function record(
     };
     const whole = a.failed.some((f) => f.what === "the read");
     const shown = a.ok
-      ? "every target answered"
+      ? "complete: every place answered"
       : whole
-      ? "nothing: the one read failed"
-      : `partial: ${targets - a.failed.length} of ${targets} targets answered`;
+      ? "blank: the one read failed"
+      : a.failed.length >= targets
+      ? "blank: every place refused"
+      : `partial: ${
+        targets - a.failed.length
+      } of ${targets} answered, the rest refused or failed`;
     note.e2e.push(a.e2e);
     const key = shown.replace(/\d+ of \d+/, "some");
     note.shown[key] = (note.shown[key] ?? 0) + 1;
@@ -903,6 +915,8 @@ function summarize(xs: Settle[]) {
     rows: mean(ok.map((s) => s.rows)),
     rawBytes: mean(ok.map((s) => s.raw)),
     over50: ok.filter((s) => (s.nodeMax ?? 0) > 50).length,
+    partial: xs.filter((s) => !s.ok && !s.whole).length,
+    blank: xs.filter((s) => !s.ok && s.whole).length,
     over150: ok.filter((s) => s.e2e > 150).length,
   };
 }

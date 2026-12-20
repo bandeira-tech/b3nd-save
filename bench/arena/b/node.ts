@@ -58,7 +58,6 @@ import {
   provisionFtsSearch,
   provisionNeo4jSearch,
   SearchError,
-  type TextOf,
 } from "../../../src/search/mod.ts";
 import { fetchExecutor } from "../../../tests/helpers/elasticsearch-search-executor.ts";
 import { neo4jHttp } from "../../../tests/helpers/neo4j-http.ts";
@@ -93,6 +92,8 @@ const ONLY_PLACES = PLACES_FILE
 const BATCH = Number(flag("batch"));
 /** ms a follower waits after a failed round. */
 const RETRY = Number(flag("retry"));
+/** ms a read may wait on Elasticsearch or Neo4j before a search is refused. */
+const DEADLINE_MS = Number(flag("deadline-ms"));
 
 // ── the store ──────────────────────────────────────────────────────
 
@@ -298,8 +299,10 @@ if (ENGINE === "fts5") {
     executor: es,
     index: `${prefix}-${indexName(d.key)}`,
     textOf: d.textOf,
+    covers: d.covers,
     store: records,
     page: 256,
+    deadlineMs: DEADLINE_MS,
     refresh,
   });
   layer = (below, d) => front(below, d, nodes.get(d.key)!, false);
@@ -336,37 +339,36 @@ if (ENGINE === "fts5") {
   const http = neo4jHttp(flag("neo4j-url")!);
   await provisionNeo4jSearch(http);
   if (fresh) await http.wipe();
-  // One graph for every declaration (Neo4j Community has one database and
-  // the graph has no namespace): a record's text is that of the
-  // declaration that covers it. These declarations cover disjoint URIs.
-  const textOf: TextOf = (uri, payload) => {
-    for (const d of declared.values()) {
-      if (d.covers(uri)) return d.textOf(uri, payload);
-    }
-    return null;
-  };
-  const graph = neo4jSearch({
-    executor: http,
-    textOf,
-    store: records,
-    page: 256,
-  });
-  layer = (below, d) => front(below, d, graph, true);
-  keep = async () => {
-    // A new declaration changes what the one graph holds: sweep it all
-    // again, and let each filling index take the runs as its fill.
-    await followers.get("graph")?.stop();
-    followers.set(
-      "graph",
-      follow(graph, async (run) => {
-        const result = await backfillNeo4j(records, graph, run);
-        for (const i of node!.indexes()) {
-          if (i.state === "filling") {
-            await node!.fill(i.key, async () => result);
-          }
-        }
-        return result;
+  // One graph, one space per declaration: each index keeps its own docs
+  // and words, and its fill reads only what its declaration covers.
+  const nodes = new Map<string, ProtocolInterfaceNode>();
+  layer = (below, d) => front(below, d, nodes.get(d.key)!, false);
+  prepare = async (d) => {
+    nodes.set(
+      d.key,
+      neo4jSearch({
+        executor: http,
+        space: indexName(d.key),
+        covers: d.covers,
+        textOf: d.textOf,
+        store: records,
+        page: 256,
+        deadlineMs: DEADLINE_MS,
       }),
+    );
+  };
+  keep = async (d) => {
+    const graph = nodes.get(d.key)!;
+    followers.set(
+      d.key,
+      follow(
+        graph,
+        filled(
+          d.key,
+          (from, budget) =>
+            backfillNeo4j(records, graph, { prefix: ORGS_ROOT, from, budget }),
+        ),
+      ),
     );
   };
 }
@@ -440,7 +442,9 @@ const pin: ProtocolInterfaceNode = {
 async function removals(): Promise<void> {
   let buffered = "";
   for await (
-    const chunk of Deno.stdin.readable.pipeThrough(new TextDecoderStream())
+    const chunk of Deno.stdin.readable.pipeThrough(
+      new TextDecoderStream() as unknown as TransformStream<Uint8Array, string>,
+    )
   ) {
     buffered += chunk;
     let nl: number;

@@ -86,7 +86,14 @@ export function start(p: Proc): void {
   // stdout carries the removal answers among the log lines.
   const lines = async (s: ReadableStream<Uint8Array>) => {
     let buffered = "";
-    for await (const text of s.pipeThrough(new TextDecoderStream())) {
+    for await (
+      const text of s.pipeThrough(
+        new TextDecoderStream() as unknown as TransformStream<
+          Uint8Array,
+          string
+        >,
+      )
+    ) {
       buffered += text;
       let nl: number;
       while ((nl = buffered.indexOf("\n")) >= 0) {
