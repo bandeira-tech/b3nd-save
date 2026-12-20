@@ -1,0 +1,7 @@
+{
+  "name": "arena.bookmarks",
+  "version": 1,
+  "covers": ["mutable://arena/orgs/{org}/{space}/bookmarks/{id}"],
+  "except": ["mutable://arena/orgs/{org}/{space}/bookmarks/_fold"],
+  "text": ["/title", "/url"]
+}

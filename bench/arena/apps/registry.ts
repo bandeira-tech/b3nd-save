@@ -9,6 +9,7 @@ import { notes } from "./notes/model.ts";
 import { events } from "./events/model.ts";
 import { contacts } from "./contacts/model.ts";
 import { tasks } from "./tasks/model.ts";
+import { bookmarks } from "./bookmarks/model.ts";
 
 export interface AppEntry {
   model: AppModel;
@@ -36,4 +37,4 @@ export const APPS: AppEntry[] = await Promise.all(
 );
 
 /** Added mid-run, to both architectures. */
-export const LATE_APPS: AppEntry[] = [];
+export const LATE_APPS: AppEntry[] = await Promise.all([bookmarks].map(entry));
