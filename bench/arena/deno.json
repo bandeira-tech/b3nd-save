@@ -2,7 +2,7 @@
   "tasks": {
     "arena": "deno run -A driver/arena.ts",
     "check": "deno check driver/arena.ts driver/b0-worker.ts b/node.ts b/rig.ts apps/*/a-service.ts",
-    "nested": "mkdir -p .cache/b3nd-move-nested && git -C ../../../b3nd-move-nested-bytes archive fix/nested-bytes-all-transports src | tar -x -C .cache/b3nd-move-nested"
+    "nested": "mkdir -p .cache/b3nd-move-nested && git -C ../../../b3nd-move-nested-bytes archive fix/nested-bytes-all-transports src ':(exclude)*.test.ts' | tar -x -C .cache/b3nd-move-nested"
   },
   "imports": {
     "@bandeira-tech/b3nd-core": "jsr:@bandeira-tech/b3nd-core@^0.25.0",
