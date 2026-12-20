@@ -31,7 +31,7 @@ import {
   observePgChanges,
   pgListenNudge,
   PostgresStore,
-  provisionPgChangesSlot,
+  provisionPgChanges,
 } from "./mod.ts";
 
 const URL = Deno.env.get("B3ND_OBSERVE_PG_URL");
@@ -181,7 +181,12 @@ Deno.test({
         const meta = store.entitySupport(BYTES_ENTITY);
         await store.provisionEntity(meta);
         const slot = `${prefix}_slot`;
-        await provisionPgChangesSlot(side.executor, slot);
+        const publication = `${prefix}_pub`;
+        await provisionPgChanges(side.executor, {
+          slot,
+          publication,
+          table: meta.tableName,
+        });
         const writer = new SaveClient(mapToBytes, BYTES_ENTITY, store);
         const reader = new SaveClient(mapToBytes, BYTES_ENTITY, store);
         return {
@@ -190,6 +195,7 @@ Deno.test({
             observePgChanges({
               executor: side.executor,
               slot,
+              publication,
               table: meta.tableName,
               limit: 16,
               poll: 5,
@@ -205,6 +211,7 @@ Deno.test({
             await side.executor.query("SELECT pg_drop_replication_slot($1)", [
               slot,
             ]);
+            await side.executor.query(`DROP PUBLICATION ${publication}`);
             await side.executor.query(`DROP TABLE ${meta.tableName}`);
             await side.close();
           },

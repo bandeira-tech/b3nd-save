@@ -39,7 +39,7 @@ export function changeOf([, payload]: Output): string {
 export function fileExecutor(path: string): {
   executor: SqliteExecutor;
   db: Database;
-  rows: { read: number };
+  rows: { read: number; queries: number };
   close: () => void;
 } {
   const db = new Database(path);
@@ -56,13 +56,14 @@ export function fileExecutor(path: string): {
 export function executorOver(
   db: Database,
   begin: string,
-): { executor: SqliteExecutor; rows: { read: number } } {
-  const rows = { read: 0 };
+): { executor: SqliteExecutor; rows: { read: number; queries: number } } {
+  const rows = { read: 0, queries: 0 };
   let depth = 0;
   const executor: SqliteExecutor = {
     query(sql, args) {
       const got = db.prepare(sql).all(...((args ?? []) as BindValue[]));
       rows.read += got.length;
+      rows.queries++;
       return { rows: got as Record<string, unknown>[] };
     },
     transaction(fn) {

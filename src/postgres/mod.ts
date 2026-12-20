@@ -24,5 +24,5 @@ export { type PgListener, pgListenNudge } from "./notify.ts";
 export {
   observePgChanges,
   type PgChangesOptions,
-  provisionPgChangesSlot,
+  provisionPgChanges,
 } from "./changes.ts";

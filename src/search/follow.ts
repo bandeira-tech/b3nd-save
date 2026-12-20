@@ -8,7 +8,7 @@
  * It knows only `observe`. What supplies it (an emitter in the writers'
  * process, the store's journal, a listing every few seconds, a Postgres
  * replication slot) is the store's business: see `../observe/mod.ts` and
- * `../../OBSERVE.md`. What the follower does with a supplier depends only
+ * `../OBSERVE.md`. What the follower does with a supplier depends only
  * on what the stream says, and it says it in the locator grammar.
  *
  *     const follower = followStore({

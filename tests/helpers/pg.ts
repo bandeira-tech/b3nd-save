@@ -10,20 +10,30 @@ import type { SqlExecutor } from "../../src/postgres/mod.ts";
 
 export function pgExecutor(url: string, max: number): {
   executor: SqlExecutor;
-  rows: { read: number };
+  rows: { read: number; queries: number };
   pool: pg.Pool;
   close: () => Promise<void>;
 } {
   const pool = new pg.Pool({ connectionString: url, max });
-  const rows = { read: 0 };
+  const rows = { read: 0, queries: 0 };
   const over =
     (q: (sql: string, args?: unknown[]) => Promise<pg.QueryResult>) =>
     async (sql: string, args?: unknown[]) => {
+      const t = performance.now();
       // deno-lint-ignore no-explicit-any
       const res = await q(sql, args as any[]);
+      const took = performance.now() - t;
+      if (took > Number(Deno.env.get("SLOW") ?? 1e9)) {
+        console.error(
+          `SLOW ${took.toFixed(0)} ms ${
+            sql.slice(0, 90).replaceAll("\n", " ")
+          }`,
+        );
+      }
       const got =
         (Array.isArray(res) ? res[res.length - 1] : res) as pg.QueryResult;
       rows.read += got.rows?.length ?? 0;
+      rows.queries++;
       return { rows: got.rows ?? [], rowCount: got.rowCount ?? 0 };
     };
   const executor: SqlExecutor = {

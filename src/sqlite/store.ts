@@ -399,6 +399,8 @@ CREATE INDEX IF NOT EXISTS "idx_${meta.tableName}_uri" ON "${meta.tableName}" (u
     try {
       this.executor.transaction((tx) => {
         const next = new Map<string, number>();
+        const entries: unknown[][] = [];
+        const trimmed: string[] = [];
         for (const { op, record } of accepted) {
           // The change first, so the write lock is taken before any number
           // is read.
@@ -422,11 +424,36 @@ CREATE INDEX IF NOT EXISTS "idx_${meta.tableName}_uri" ON "${meta.tableName}" (u
                 );
               }
             }
-            tx.query(insert, rowArgs(meta, seqKey(prefix, seq), entry));
+            entries.push(rowArgs(meta, seqKey(prefix, seq), entry));
             if (seq - plan.retain >= 1) {
-              tx.query(remove, [seqKey(prefix, seq - plan.retain)]);
+              trimmed.push(seqKey(prefix, seq - plan.retain));
             }
           }
+        }
+        // The entries in as few statements as the variable limit allows,
+        // then the ones past retention: two statements a batch, not two a
+        // change. A plain INSERT: a number taken twice fails the batch.
+        const width = meta.columns.length + 1;
+        const per = Math.max(1, Math.floor(30_000 / width));
+        const one = `(${Array.from({ length: width }, () => "?").join(", ")})`;
+        for (let at = 0; at < entries.length; at += per) {
+          const part = entries.slice(at, at + per);
+          tx.query(
+            insert.replace(
+              /VALUES \(.*\)$/,
+              `VALUES ${part.map(() => one).join(", ")}`,
+            ),
+            part.flat(),
+          );
+        }
+        for (let at = 0; at < trimmed.length; at += 30_000) {
+          const part = trimmed.slice(at, at + 30_000);
+          tx.query(
+            `DELETE FROM "${meta.tableName}" WHERE uri IN (${
+              part.map(() => "?").join(", ")
+            })`,
+            part,
+          );
         }
       });
       for (const { idx } of accepted) out[idx] = { success: true };

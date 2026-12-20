@@ -47,7 +47,7 @@ import {
   observePgChanges,
   pgListenNudge,
   PostgresStore,
-  provisionPgChangesSlot,
+  provisionPgChanges,
 } from "../src/postgres/mod.ts";
 import { SqliteStore } from "../src/sqlite/store.ts";
 import {
@@ -91,7 +91,7 @@ const ROOT = new URL("../", import.meta.url).pathname;
 interface Built {
   writer: ProtocolInterfaceNode;
   follow: ProtocolInterfaceNode;
-  rows: { read: number };
+  rows: { read: number; queries: number };
   /** Arguments to `helpers/observe-writer.ts`, before prefix and count. */
   other: string[];
   /** Run once the store is filled, before the first follower. */
@@ -323,6 +323,7 @@ if (PG !== null) {
       async build() {
         const s = await pgOpen(false, false);
         const slot = `${s.table}_slot`;
+        const publication = `${s.table}_pub`;
         return {
           ...s,
           follow: withObserve(
@@ -330,6 +331,7 @@ if (PG !== null) {
             observePgChanges({
               executor: s.r.executor,
               slot,
+              publication,
               table: s.meta.tableName,
               limit: BATCH,
               poll: POLL,
@@ -337,11 +339,19 @@ if (PG !== null) {
             }),
           ),
           rows: s.r.rows,
-          ready: () => provisionPgChangesSlot(s.r.executor, slot),
+          ready: () =>
+            provisionPgChanges(s.r.executor, {
+              slot,
+              publication,
+              table: s.meta.tableName,
+            }),
           close: async () => {
             await s.r.executor.query(
               "SELECT pg_drop_replication_slot($1) FROM pg_replication_slots WHERE slot_name = $1",
               [slot],
+            );
+            await s.r.executor.query(
+              `DROP PUBLICATION IF EXISTS ${publication}`,
             );
             await s.close();
           },
@@ -552,6 +562,78 @@ function missed(index: Index, store: Map<string, string>): number {
   return n;
 }
 
+/**
+ * A sender learning that its sends have settled: it observes the store
+ * itself (with an empty cursor, or bare when that is refused), sends 200
+ * outputs in 10 receives of 20, and times from each receive's return to
+ * the URI coming back through observe.
+ */
+async function sendSeen(
+  node: ProtocolInterfaceNode,
+  writer: ProtocolInterfaceNode,
+  tag: string,
+): Promise<{ p50: number; p95: number; allMs: number; seen: number }> {
+  const stop = new AbortController();
+  const pattern = `${APP}**`;
+  const open = (locator: string) =>
+    node.observe([locator], stop.signal)[Symbol.asyncIterator]();
+  let it = open(`${pattern}?cursor=`);
+  let first: Promise<IteratorResult<readonly string[]>> = it.next();
+  try {
+    await first;
+  } catch {
+    it = open(pattern); // refused: a live supplier, listening at once
+    first = it.next();
+  }
+  const sentAt = new Map<string, number>();
+  const seenAt = new Map<string, number>();
+  let done!: () => void;
+  const all = new Promise<void>((r) => (done = r));
+  (async () => {
+    let next = first;
+    try {
+      for (;;) {
+        const step = await next;
+        if (step.done) return;
+        const now = performance.now();
+        for (const v of step.value) {
+          if (sentAt.has(v) && !seenAt.has(v)) seenAt.set(v, now);
+        }
+        if (seenAt.size === 200) done();
+        next = it.next();
+      }
+    } catch {
+      // stopped
+    }
+  })();
+  const t0 = performance.now();
+  for (let b = 0; b < 10; b++) {
+    const batch: [string, string][] = [];
+    for (let k = 0; k < 20; k++) {
+      batch.push([`${APP}sent/${tag}/${b * 20 + k}`, `sent ${b} ${k}`]);
+    }
+    for (const [uri] of batch) sentAt.set(uri, 0);
+    await put(writer, batch);
+    const at = performance.now();
+    for (const [uri] of batch) {
+      sentAt.set(uri, at);
+      // Seen before the receive returned: counts as at once.
+      if (seenAt.has(uri)) seenAt.set(uri, at);
+    }
+  }
+  await Promise.race([all, pause(30_000)]);
+  const allMs = performance.now() - t0;
+  stop.abort();
+  it.return?.(undefined).catch(() => {});
+  const lat = [...seenAt].map(([uri, at]) => at - sentAt.get(uri)!);
+  return {
+    p50: pct(lat, 50),
+    p95: pct(lat, 95),
+    allMs,
+    seen: seenAt.size,
+  };
+}
+
 interface Row {
   strategy: string;
   n: number;
@@ -560,7 +642,9 @@ interface Row {
   firstMs: number;
   firstRows: number;
   idleRows: number;
+  idleQueries: number;
   lat: { p50: number; p95: number; max: number; got: number };
+  sent: { p50: number; p95: number; allMs: number; seen: number };
   other: { seen: boolean; ms: number };
   restart: { ms: number; rows: number; sweeps: number; missed: number };
   burst: {
@@ -615,14 +699,16 @@ async function measure(
     if (!(await index.until(all, 600_000))) {
       throw new Error("first start stalled");
     }
-    await follower!.caughtUp();
     const firstMs = performance.now() - t0;
+    await follower!.caughtUp();
     const firstRows = built.rows.read - rows0;
 
     // Idle.
     rows0 = built.rows.read;
+    const q0 = built.rows.queries;
     await pause(2000);
     const idleRows = built.rows.read - rows0;
+    const idleQueries = built.rows.queries - q0;
 
     // Delivery.
     const lats: number[] = [];
@@ -641,6 +727,13 @@ async function measure(
     }
     await index.until(() => index.agrees(lat), 60_000);
     await pause(10);
+
+    // A sender seeing its own sends settle.
+    const sent = await sendSeen(built.follow, built.writer, "a");
+    for (let i = 0; i < 200; i++) {
+      const b = Math.floor(i / 20);
+      index.expect(`${APP}sent/a/${i}`, `sent ${b} ${i % 20}`);
+    }
 
     // Another process.
     const other: string[] = [];
@@ -756,12 +849,14 @@ async function measure(
       firstMs,
       firstRows,
       idleRows,
+      idleQueries,
       lat: {
         p50: pct(lats, 50),
         p95: pct(lats, 95),
         max: Math.max(...lats),
         got: lats.length,
       },
+      sent,
       other: { seen, ms: otherMs },
       restart: {
         ms: restartMs,
@@ -795,7 +890,74 @@ console.log(
   `observe strategies; batch ${BATCH}; journal poll ${POLL} ms; sweep every ${SWEEP_EVERY} ms\n`,
 );
 const dir = await Deno.makeTempDir({ prefix: "observe-measure-" });
+
+/** Writing N through each kind of store, the median of `runs`. */
+async function overhead(n: number, runs: number) {
+  const kinds: [
+    string,
+    () => Promise<
+      { writer: ProtocolInterfaceNode; close: () => Promise<void> }
+    >,
+  ][] = [
+    [
+      "sqlite plain",
+      () => sqliteOpen(`${dir}/w-${crypto.randomUUID()}.db`, false),
+    ],
+    [
+      "sqlite journalled",
+      () => sqliteOpen(`${dir}/w-${crypto.randomUUID()}.db`, true),
+    ],
+  ];
+  if (PG !== null) {
+    kinds.push(
+      ["pg plain", () => pgOpen(false, false)],
+      ["pg journalled", () => pgOpen(true, false)],
+      ["pg journalled + NOTIFY", () => pgOpen(true, true)],
+    );
+  }
+  console.log(
+    `\n## writing ${
+      f(n)
+    } records, batches of 500, ${runs} rounds, each kind once a round\n`,
+  );
+  console.log("| store | median ms | median of the round's ratio to plain |");
+  console.log("| --- | --: | --: |");
+  const chosen = kinds.filter(([name]) =>
+    ONLY === null || ONLY.some((o) => name.includes(o.split(" ")[0]))
+  );
+  // Kinds interleaved within a round, so each ratio compares runs made
+  // under the same load.
+  const times = new Map<string, number[]>(chosen.map(([k]) => [k, []]));
+  const ratios = new Map<string, number[]>(chosen.map(([k]) => [k, []]));
+  for (let i = 0; i < runs; i++) {
+    const round = new Map<string, number>();
+    for (const [name, open] of chosen) {
+      const s = await open();
+      try {
+        round.set(name, await fill(s.writer, n, new Index()));
+      } finally {
+        await s.close();
+      }
+    }
+    for (const [name, ms] of round) {
+      times.get(name)!.push(ms);
+      const base = round.get(`${name.split(" ")[0]} plain`)!;
+      ratios.get(name)!.push(ms / base);
+    }
+  }
+  for (const [name] of chosen) {
+    console.log(
+      `| ${name} | ${f(pct(times.get(name)!, 50))} | ${
+        pct(ratios.get(name)!, 50).toFixed(2)
+      } |`,
+    );
+  }
+}
+
 for (const n of SIZES) {
+  if (flags.get("overhead") !== "0") {
+    await overhead(n, Number(flags.get("runs") ?? 3));
+  }
   const plain = new Map<string, number>();
   const rows: Row[] = [];
   for (const s of STRATEGIES) {
@@ -810,17 +972,19 @@ for (const n of SIZES) {
   }
   console.log(`\n## ${f(n)} records\n`);
   console.log(
-    "| strategy | write x plain | first start ms / rows | idle rows / 2 s | delivery p50 / p95 / max ms | other process | restart ms / rows / sweeps / missed | burst drain ms / max pending / p50 / p99 ms / per URI | missed |",
+    "| strategy | write x plain | first start ms / rows | idle queries / rows, 2 s | delivery p50 / p95 / max ms | send→seen p50 / p95 ms, all 200 | other process | restart ms / rows / sweeps / missed | burst drain ms / max pending / p50 / p99 ms / per URI | missed |",
   );
-  console.log("| --- | --: | --: | --: | --: | :-: | --: | --: | --: |");
+  console.log("| --- | --: | --: | --: | --: | --: | :-: | --: | --: | --: |");
   for (const r of rows) {
     console.log(
       `| ${r.strategy} | ${(r.writeMs / r.plainMs).toFixed(2)} (${
         f(r.writeMs)
-      } ms) | ${f(r.firstMs)} / ${f(r.firstRows)} | ${f(r.idleRows)} | ${
-        f(r.lat.p50, 1)
-      } / ${f(r.lat.p95, 1)} / ${f(r.lat.max, 1)}${
+      } ms) | ${f(r.firstMs)} / ${f(r.firstRows)} | ${f(r.idleQueries)} / ${
+        f(r.idleRows)
+      } | ${f(r.lat.p50, 1)} / ${f(r.lat.p95, 1)} / ${f(r.lat.max, 1)}${
         r.lat.got < 200 ? ` (${r.lat.got}/200)` : ""
+      } | ${f(r.sent.p50, 1)} / ${f(r.sent.p95, 1)}, ${
+        r.sent.seen === 200 ? `${f(r.sent.allMs)} ms` : `${r.sent.seen}/200`
       } | ${r.other.seen ? `yes, ${f(r.other.ms)} ms` : "no"} | ${
         f(r.restart.ms)
       } / ${f(r.restart.rows)} / ${r.restart.sweeps} / ${r.restart.missed} | ${
