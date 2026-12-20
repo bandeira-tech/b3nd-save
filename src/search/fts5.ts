@@ -149,6 +149,27 @@
  * Every candidate the engine hands back is read and scored, so a ranked
  * search costs what the engine's side costs above, all of it, whatever
  * the `limit`. `x-order=recent` is refused: the index keeps no time.
+ *
+ * ## Rows the node behind no longer holds
+ *
+ * Fed by a follower, the index takes a delete some time after the node
+ * behind took it. A row the index names and the node behind no longer
+ * holds is skipped, and the index is asked again after it, so the page
+ * still holds `limit` rows when that many follow. A search for URIs reads
+ * no rows, so it can still name such a URI until the index takes the
+ * delete.
+ *
+ * ## Refusals
+ *
+ * A search the node could never answer (no words, an order it does not
+ * declare, outside the scope) refuses the whole read. Any other failure
+ * is refused in the search's own slot (`refusal.ts`): `engine` when FTS5
+ * failed for it, `store` when the node behind failed to give its rows.
+ * The batch's shared work keeps a failure to the searches it belongs to: a
+ * word whose lookup fails refuses the searches that hold it; when a shared
+ * statement fails, each search is asked again alone, since SQLite does not
+ * say which part of one statement failed; when the one read of every
+ * page's rows fails, each page's rows are read alone.
  */
 
 import type {
@@ -160,8 +181,10 @@ import { IDENTIFIER_PATTERN, isValidIdentifier } from "../identifiers.ts";
 import type { SqliteExecutor } from "../sqlite/mod.ts";
 import { upperBound } from "../template/template.ts";
 import { scopeReach } from "./reach.ts";
+import { describeError, searchRefusal } from "./refusal.ts";
 import {
   answerPage,
+  askedAfter,
   compareUris,
   isSearch,
   parseSearchLocator,
@@ -697,6 +720,17 @@ interface Part {
   args: unknown[];
 }
 
+/** A hit of a search: its URI, and its key in a ranked order. */
+interface Hit {
+  uri: string;
+  key: number | null;
+}
+
+/** What failed a search, kept to the searches it belongs to. */
+class Failed {
+  constructor(readonly error: unknown) {}
+}
+
 /** One search locator in URI order, as a batch answers it. */
 interface Job {
   asked: SearchLocator;
@@ -734,84 +768,99 @@ export function ftsSearch(
    * whole batch: a prefix, the words it starts by name, or null when it
    * starts no word the index holds. See "A batch of searches".
    */
-  function resolve(terms: Iterable<string>): Map<string, string | null> {
-    const out = new Map<string, string | null>();
+  function resolve(
+    terms: Iterable<string>,
+  ): Map<string, string | null | Failed> {
+    const out = new Map<string, string | null | Failed>();
     for (const term of terms) {
       if (out.has(term)) continue;
-      const token = indexed(term);
-      const prefix = `${quoted(token)}*`;
-      if (!PLAIN.test(token) || prefixSizes.has(token.length)) {
-        out.set(term, prefix);
-        continue;
+      try {
+        out.set(term, resolveOne(term));
+      } catch (e) {
+        // A word whose lookup fails fails the searches that hold it.
+        out.set(term, new Failed(e));
       }
-      // The words that start with it and are longer: the vocabulary is
-      // read from just past the word itself, so a word held by many
-      // records is not counted.
-      const end = upperBound(token);
-      const args: unknown[] = [`${token}\u0001`];
-      let range = `term >= ?`;
-      if (end !== null) {
-        range += ` AND term < ?`;
-        args.push(end);
-      }
-      args.push(EXPANSION);
-      const rows = executor.query(
-        `SELECT term, doc FROM "${t.vocab}" WHERE ${range} LIMIT ?`,
-        args,
-      ).rows as { term: unknown; doc: unknown }[];
-      const longer = rows.map((row) => String(row.term));
-      if (
-        longer.length >= EXPANSION ||
-        longer.some((word) => !PLAIN.test(word) || !word.startsWith(token))
-      ) {
-        out.set(term, prefix);
-        continue;
-      }
-      if (longer.length > 0) {
-        // A prefix whose lists are short is merged in less time than an
-        // `OR` of its words takes to set up, once per locator. The word's
-        // own list is not counted: it is read as far as it matters.
-        const cheap = MERGE_PER_WORD * (longer.length + 1) -
-          rows.reduce((sum, row) => sum + Number(row.doc), 0);
-        if (cheap > 0) {
-          const own = executor.query(
-            `SELECT count(*) AS n FROM (SELECT rowid FROM "${t.fts}" WHERE "${t.fts}" MATCH ? LIMIT ?)`,
-            [quoted(token), cheap],
-          ).rows as { n: unknown }[];
-          if (Number(own[0]?.n) < cheap) {
-            out.set(term, prefix);
-            continue;
-          }
-        }
-      }
-      if (longer.length === 0) {
-        // Only the word itself can match: one row says whether any does.
-        const held = executor.query(
-          `SELECT rowid FROM "${t.fts}" WHERE "${t.fts}" MATCH ? LIMIT 1`,
-          [quoted(token)],
-        ).rows;
-        out.set(term, held.length === 0 ? null : quoted(token));
-        continue;
-      }
-      out.set(term, `(${[token, ...longer].map(quoted).join(" OR ")})`);
     }
     return out;
+  }
+
+  /** What one search word is asked as; see `resolve`. */
+  function resolveOne(term: string): string | null {
+    const token = indexed(term);
+    const prefix = `${quoted(token)}*`;
+    if (!PLAIN.test(token) || prefixSizes.has(token.length)) {
+      return prefix;
+    }
+    // The words that start with it and are longer: the vocabulary is
+    // read from just past the word itself, so a word held by many
+    // records is not counted.
+    const end = upperBound(token);
+    const args: unknown[] = [`${token}\u0001`];
+    let range = `term >= ?`;
+    if (end !== null) {
+      range += ` AND term < ?`;
+      args.push(end);
+    }
+    args.push(EXPANSION);
+    const rows = executor.query(
+      `SELECT term, doc FROM "${t.vocab}" WHERE ${range} LIMIT ?`,
+      args,
+    ).rows as { term: unknown; doc: unknown }[];
+    const longer = rows.map((row) => String(row.term));
+    if (
+      longer.length >= EXPANSION ||
+      longer.some((word) => !PLAIN.test(word) || !word.startsWith(token))
+    ) {
+      return prefix;
+    }
+    if (longer.length > 0) {
+      // A prefix whose lists are short is merged in less time than an
+      // `OR` of its words takes to set up, once per locator. The word's
+      // own list is not counted: it is read as far as it matters.
+      const cheap = MERGE_PER_WORD * (longer.length + 1) -
+        rows.reduce((sum, row) => sum + Number(row.doc), 0);
+      if (cheap > 0) {
+        const own = executor.query(
+          `SELECT count(*) AS n FROM (SELECT rowid FROM "${t.fts}" WHERE "${t.fts}" MATCH ? LIMIT ?)`,
+          [quoted(token), cheap],
+        ).rows as { n: unknown }[];
+        if (Number(own[0]?.n) < cheap) {
+          return prefix;
+        }
+      }
+    }
+    if (longer.length === 0) {
+      // Only the word itself can match: one row says whether any does.
+      const held = executor.query(
+        `SELECT rowid FROM "${t.fts}" WHERE "${t.fts}" MATCH ? LIMIT 1`,
+        [quoted(token)],
+      ).rows;
+      return held.length === 0 ? null : quoted(token);
+    }
+    return `(${[token, ...longer].map(quoted).join(" OR ")})`;
   }
 
   /**
    * The MATCH expression of a search: its words as resolved, and the token
    * of its own prefix, cut back to a "/". Every record under that prefix
-   * holds the token, since the prefix is under the scope (see `answer`).
-   * Null when a word starts nothing the index holds.
+   * holds the token, since the prefix is under the scope (see `check`).
+   * Null when a word starts nothing the index holds; what failed, when the
+   * lookup of one of its words failed.
    */
   function matchOf(
     asked: SearchLocator,
-    resolved: Map<string, string | null>,
-  ): string | null {
+    resolved: Map<string, string | null | Failed>,
+  ): string | null | Failed {
     const parts: string[] = [];
     for (const term of asked.search.terms) {
       const part = resolved.get(term);
-      if (part === null || part === undefined) return null;
+      if (part instanceof Failed) return part;
+    }
+    for (const term of asked.search.terms) {
+      const part = resolved.get(term);
+      if (part === null || part === undefined || part instanceof Failed) {
+        return null;
+      }
       parts.push(part);
     }
     const dir = directory(asked.lower);
@@ -997,78 +1046,181 @@ export function ftsSearch(
     return kept;
   }
 
-  /** Answer a batch of search locators, in the order asked. */
-  async function answer(locators: string[]): Promise<unknown[]> {
-    // A refused locator refuses the whole read, before anything is asked.
-    const asks = locators.map((locator) => {
-      const asked = parseSearchLocator(locator);
-      refuseOrder(asked, ["relevance"], "ftsSearch");
-      if (index.base(asked.lower) === null) {
-        throw new SearchError(
-          `This index covers ${
-            scope.join(", ")
-          }; ${locator} names records outside it`,
-        );
-      }
-      return asked;
-    });
-    if (asks.length === 0) return [];
+  /** A search as asked, or the throw that refuses the whole read. */
+  function check(locator: string): SearchLocator {
+    const asked = parseSearchLocator(locator);
+    refuseOrder(asked, ["relevance"], "ftsSearch");
+    if (index.base(asked.lower) === null) {
+      throw new SearchError(
+        `This index covers ${
+          scope.join(", ")
+        }; ${locator} names records outside it`,
+      );
+    }
     if (!ordersByCodePoint()) {
       throw new SearchError(
         "This database does not compare text by code point, so it cannot walk URIs in the order a search answers in",
       );
     }
-    const resolved = resolve(asks.flatMap((asked) => asked.search.terms));
-    const matches = asks.map((asked) => matchOf(asked, resolved));
-    const plain = asks.flatMap((asked, i) => asked.order === null ? [i] : []);
-    const inOrder = findAll(
-      plain.map((i) => asks[i]),
-      plain.map((i) => matches[i]),
-    );
-    const hits: { uri: string; key: number | null }[][] = asks.map((
-      asked,
-      i,
-    ) => asked.order === null ? [] : ranked(asked, matches[i]));
-    plain.forEach((i, k) => {
-      hits[i] = inOrder[k].map((uri) => ({ uri, key: null }));
-    });
+    return asked;
+  }
 
-    const pages = asks.map((asked, i) => {
-      const limit = asked.limit ?? hits[i].length;
-      const shown = hits[i].slice(0, limit);
-      return {
-        uris: shown.map((h) => h.uri),
-        keys: shown.map((h) => h.key),
-        more: hits[i].length > limit,
-      };
-    });
-    // The rows of every page that asks for rows, in one read.
-    const wanted = [
-      ...new Set(
-        pages.flatMap((page, i) => asks[i].rows === "records" ? page.uris : []),
-      ),
-    ];
-    const rows = new Map<string, unknown>();
-    if (wanted.length > 0) {
-      for (const [uri, payload] of await inner.read(wanted)) {
-        if (payload === undefined || payload === null) {
-          throw new SearchError(
-            `${uri} is in the search index and not in the node behind it; the index is out of step`,
-          );
+  /**
+   * The hits of each search, in its order, `limit + 1` when it has a
+   * limit; or what failed it. The words are resolved once for the batch,
+   * and the searches in URI order are found together; a failure is kept
+   * to the searches it belongs to (see `inURIOrder`).
+   */
+  function hitsOf(asks: SearchLocator[]): (Hit[] | Failed)[] {
+    const resolved = resolve(asks.flatMap((asked) => asked.search.terms));
+    const out: (Hit[] | Failed)[] = new Array(asks.length);
+    const matches = asks.map((asked) => matchOf(asked, resolved));
+    const plain: number[] = [];
+    asks.forEach((asked, i) => {
+      const match = matches[i];
+      if (match instanceof Failed) out[i] = match;
+      else if (asked.order === null) plain.push(i);
+      else {
+        try {
+          out[i] = ranked(asked, match);
+        } catch (e) {
+          out[i] = new Failed(e);
         }
-        rows.set(uri, payload);
       }
+    });
+    const found = inURIOrder(
+      plain.map((i) => asks[i]),
+      plain.map((i) => matches[i] as string | null),
+    );
+    plain.forEach((i, k) => out[i] = found[k]);
+    return out;
+  }
+
+  /**
+   * `findAll` over every search at once. When its shared statements fail,
+   * each search is asked again alone, so the failure refuses only the
+   * searches whose own statements fail: one statement holds them all, and
+   * SQLite does not say which part of it failed.
+   */
+  function inURIOrder(
+    asks: SearchLocator[],
+    matches: (string | null)[],
+  ): (Hit[] | Failed)[] {
+    const hits = (uris: string[]): Hit[] =>
+      uris.map((uri) => ({ uri, key: null }));
+    if (asks.length === 0) return [];
+    try {
+      return findAll(asks, matches).map(hits);
+    } catch (e) {
+      if (asks.length === 1) return [new Failed(e)];
     }
     return asks.map((asked, i) => {
-      const { uris, keys, more } = pages[i];
-      if (asked.rows === "uris") return answerPage(asked, uris, more, keys);
-      return answerPage(
-        asked,
-        uris.map((uri): Output => [uri, rows.get(uri)]),
-        more,
-        keys,
-      );
+      try {
+        return hits(findAll([asked], [matches[i]])[0]);
+      } catch (e) {
+        return new Failed(e);
+      }
     });
+  }
+
+  /**
+   * Answer a batch of checked searches, each in its own slot: its page, or
+   * its refusal (`engine`: FTS5 failed for it; `store`: the node behind
+   * failed to give its rows). The rows of every page are one read of the
+   * node behind; when that read fails, each page's rows are read alone.
+   *
+   * A row the index names and the node behind no longer holds is a delete
+   * the index has not followed yet: it is skipped, and the index is asked
+   * again after it for as many rows as were skipped, so the page holds
+   * `limit` rows whenever that many follow, and its cursor is its last row.
+   * The searches that skipped rows are asked again together.
+   */
+  async function answer(asks: SearchLocator[]): Promise<unknown[]> {
+    const out: unknown[] = new Array(asks.length);
+    const refuse = (i: number, code: "engine" | "store", error: unknown) => {
+      const waitingOn = code === "store" ? "the node behind" : "FTS5";
+      out[i] = searchRefusal(
+        code,
+        `ftsSearch: ${waitingOn} failed: ${describeError(error)}`,
+        waitingOn,
+      );
+    };
+    interface Item {
+      i: number;
+      /** The search as asked this round: after the rows kept so far. */
+      at: SearchLocator;
+      rows: Output[];
+      keys: (number | null)[];
+    }
+    let round: Item[] = asks.map((at, i) => ({ i, at, rows: [], keys: [] }));
+    while (round.length > 0) {
+      const found = hitsOf(round.map((item) => item.at));
+      const pages: { item: Item; page: Hit[]; more: boolean }[] = [];
+      round.forEach((item, k) => {
+        const hits = found[k];
+        if (hits instanceof Failed) return refuse(item.i, "engine", hits.error);
+        const limit = item.at.limit ?? hits.length;
+        const page = hits.slice(0, limit);
+        const more = hits.length > limit;
+        if (item.at.rows === "uris") {
+          out[item.i] = answerPage(
+            item.at,
+            page.map((h) => h.uri),
+            more,
+            page.map((h) => h.key),
+          );
+        } else pages.push({ item, page, more });
+      });
+
+      // The rows of every page, in one read; each page alone if it fails.
+      const rowsOf = new Map<string, unknown>();
+      const wanted = [
+        ...new Set(pages.flatMap(({ page }) => page.map((h) => h.uri))),
+      ];
+      let together = true;
+      if (wanted.length > 0) {
+        try {
+          for (const [uri, payload] of await inner.read(wanted)) {
+            rowsOf.set(uri, payload);
+          }
+        } catch {
+          together = false;
+        }
+      }
+      const next: Item[] = [];
+      for (const { item, page, more } of pages) {
+        let records: Output[];
+        if (together) records = page.map((h) => [h.uri, rowsOf.get(h.uri)]);
+        else {
+          try {
+            records = page.length === 0
+              ? []
+              : await inner.read(page.map((h) => h.uri));
+          } catch (e) {
+            refuse(item.i, "store", e);
+            continue;
+          }
+        }
+        let skipped = 0;
+        records.forEach(([uri, payload], k) => {
+          if (payload === undefined || payload === null) skipped++;
+          else {
+            item.rows.push([uri, payload]);
+            item.keys.push(page[k].key);
+          }
+        });
+        if (skipped > 0 && more) {
+          next.push({
+            ...item,
+            at: askedAfter(item.at, page[page.length - 1], skipped),
+          });
+        } else {
+          out[item.i] = answerPage(asks[item.i], item.rows, more, item.keys);
+        }
+      }
+      round = next;
+    }
+    return out;
   }
 
   return {
@@ -1088,7 +1240,9 @@ export function ftsSearch(
 
     async read<T = unknown>(locators: string[]): Promise<Output<T>[]> {
       const passed = locators.filter((locator) => !isSearch(locator));
-      const answers = await answer(locators.filter(isSearch));
+      // A wrong search refuses the whole read, before anything is asked;
+      // each other search is answered in its own slot, or refused there.
+      const answers = await answer(locators.filter(isSearch).map(check));
       const through = passed.length > 0 ? await inner.read<T>(passed) : [];
       let p = 0;
       let s = 0;

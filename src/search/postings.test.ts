@@ -1,4 +1,5 @@
 import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
+import { isSearchRefusal } from "./refusal.ts";
 import { type BindValue, Database } from "@db/sqlite";
 import type {
   Output,
@@ -240,6 +241,39 @@ Deno.test("postings - a term finds every word it starts, and only those", async 
     assertEquals(await t.find("d"), await t.find("den"));
     assertEquals(await t.find("DÉN T"), [`${NOTES}4`]);
     assertEquals(await t.find("tist"), []);
+  } finally {
+    t.close();
+  }
+});
+
+Deno.test("postings - a row the postings name and the node no longer holds is skipped, and the page still fills", async () => {
+  const t = await small();
+  const pages = async (first: string) => {
+    const out: string[][] = [];
+    for (let at: string | null = first; at !== null;) {
+      const [[, answer]] = await t.read([at]);
+      const rows = answer as unknown[];
+      const [again, { next }] = rows[rows.length - 1] as [
+        string,
+        { next: string | null },
+      ];
+      out.push(rows.slice(0, -1).map((row) => (row as Output)[0]));
+      at = next === null ? null : again;
+      if (out.length > 20) throw new Error("the paging does not end");
+    }
+    return out;
+  };
+  try {
+    const uris = [1, 2, 3, 4, 5, 6].map((i) => `${NOTES}${i}`);
+    await t.write(uris.map((uri) => [uri, { title: "Ana dentist" }]));
+    // Deletes made past `indexing`: the postings still name 3 and 4.
+    await t.node.receive([[uris[2], null], [uris[3], null]]);
+    assertEquals(
+      await pages(`${SEARCH}dent&format=records&limit=2`),
+      [[uris[0], uris[1]], [uris[4], uris[5]]],
+    );
+    // URIs only: the postings alone answer, and still name them.
+    assertEquals(await t.find("dent"), uris);
   } finally {
     t.close();
   }
@@ -611,4 +645,31 @@ Deno.test("postings - backfillPostings refuses a prefix wider than one index", a
     Error,
     "does not lie inside one index",
   );
+});
+
+Deno.test("postings - the node behind failing the searches' read refuses each search in its slot; a plain read beside them answers", async () => {
+  const t = await small();
+  try {
+    await t.write([[`${NOTES}1`, { title: "Ana dentist" }]]);
+    // The node behind fails every read of the index. The searches of a
+    // read go to it together, as one read, so they fail together.
+    const read = t.node.read.bind(t.node);
+    t.node.read = (locators) =>
+      locators.some((l) => l.includes("/.search/"))
+        ? Promise.reject(new Error("connection reset"))
+        : read(locators);
+    const answers = await t.read([
+      `${SEARCH}dent`,
+      `${SEARCH}ana&limit=1`,
+      `${NOTES}1`,
+    ]);
+    for (const [, payload] of answers.slice(0, 2)) {
+      assert(isSearchRefusal(payload), JSON.stringify(payload));
+      assertEquals(payload.refused.code, "store");
+      assert(payload.refused.message.includes("connection reset"));
+    }
+    assert(answers[2][1] instanceof Uint8Array);
+  } finally {
+    t.close();
+  }
 });

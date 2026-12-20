@@ -188,8 +188,8 @@ let profiling = false;
 let dbHits = 0;
 let rounds = 0;
 const executor: Neo4jExecutor = {
-  async run(cypher, params) {
-    if (!profiling) return http.run(cypher, params);
+  async run(cypher, params, options) {
+    if (!profiling) return http.run(cypher, params, options);
     const run = await http.profile(cypher, params);
     dbHits += run.dbHits;
     rounds++;
@@ -207,6 +207,8 @@ const search = neo4jSearch({
   textOf: jsonText,
   timeOf,
   store,
+  page: 256,
+  deadlineMs: 60_000,
 });
 
 const encoder = new TextEncoder();

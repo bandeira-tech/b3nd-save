@@ -1,6 +1,7 @@
 /// <reference lib="deno.ns" />
 
-import { assertEquals, assertRejects, assertThrows } from "@std/assert";
+import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
+import { isSearchRefusal } from "./refusal.ts";
 import { type BindValue, Database } from "@db/sqlite";
 import type { Output } from "@bandeira-tech/b3nd-core/types";
 import { SaveClient, type SaveMapper } from "../clients/mod.ts";
@@ -16,6 +17,7 @@ import {
   ftsSearchSchema,
   matchExpression,
   provisionFtsSearch,
+  scopeToken,
 } from "./fts5.ts";
 import { jsonText, SearchError, type TextOf, words } from "./text.ts";
 
@@ -394,6 +396,57 @@ Deno.test("fts5 - records come back as records, other locators pass through", as
   }
 });
 
+Deno.test("fts5 - a row the index names and the node behind no longer holds is skipped, and the page still fills", async () => {
+  const { db, inner, node } = await setup(jsonText);
+  const pages = async (first: string) => {
+    const out: string[][] = [];
+    for (let at: string | null = first; at !== null;) {
+      const [[, answer]] = await node.read([at]);
+      const rows = answer as unknown[];
+      const [again, { next }] = rows[rows.length - 1] as [
+        string,
+        { next: string | null },
+      ];
+      out.push(rows.slice(0, -1).map((row) => (row as Output)[0]));
+      at = next === null ? null : again;
+      if (out.length > 20) throw new Error("the paging does not end");
+    }
+    return out;
+  };
+  try {
+    const uris = [1, 2, 3, 4, 5, 6].map((i) => `mutable://app/notes/${i}`);
+    await node.receive(uris.map((uri) => [uri, { title: "Ana dentist" }]));
+    // The node behind takes deletes the index has not followed yet.
+    const deleted = await inner.receive([[uris[2], null], [uris[3], null]]);
+    assertEquals(deleted.map((r) => r.accepted), [true, true]);
+    for (const order of ["", "&x-order=relevance"]) {
+      assertEquals(
+        await pages(
+          `mutable://app/notes/{id}?search=dent&format=records&limit=2${order}`,
+        ),
+        [[uris[0], uris[1]], [uris[4], uris[5]]],
+        order,
+      );
+    }
+    const [[, all]] = await node.read([
+      "mutable://app/notes/{id}?search=dent&format=records",
+    ]);
+    assertEquals((all as Output[]).map(([uri]) => uri), [
+      uris[0],
+      uris[1],
+      uris[4],
+      uris[5],
+    ]);
+    // URIs only: the index alone answers, and still names them.
+    const [[, named]] = await node.read([
+      "mutable://app/notes/{id}?search=dent",
+    ]);
+    assertEquals(named, uris);
+  } finally {
+    db.close();
+  }
+});
+
 Deno.test("fts5 - a search outside the index's scope is refused, and what is outside is not indexed", async () => {
   const { db, node } = await setup(jsonText, ["mutable://app/in/"]);
   try {
@@ -759,4 +812,98 @@ Deno.test("ftsSearch - an index of an older layout is refused, not searched", as
     "mutable://app/n/{id}?search=dent",
   ]);
   assertEquals(found, ["mutable://app/n/1"]);
+});
+
+Deno.test("fts5 - a search the node behind or the engine fails is refused in its own slot; the others answer", async () => {
+  const { db, executor, inner, options } = await setup(jsonText);
+  try {
+    await ftsSearch(inner, options).receive([
+      ["mutable://app/notes/1", { title: "Ana dentist" }],
+    ]);
+    // The node behind fails to give rows; the engine fails a word.
+    const failing = Object.create(inner) as typeof inner;
+    failing.read = (locators) =>
+      locators.some((l) => l.startsWith("mutable://app/notes/"))
+        ? Promise.reject(new Error("disk I/O error"))
+        : inner.read(locators);
+    const engine: SqliteExecutor = {
+      ...executor,
+      query(sql, args) {
+        if ((args ?? []).some((a) => String(a).includes("zebra"))) {
+          throw new Error("fts5: syntax error");
+        }
+        return executor.query(sql, args);
+      },
+    };
+    const node = ftsSearch(failing, { ...options, executor: engine });
+    const answers = await node.read([
+      "mutable://app/notes/{id}?search=dent&format=records",
+      "mutable://app/notes/{id}?search=dent",
+      "mutable://app/notes/{id}?search=zebra",
+    ]);
+    const rows = answers[0][1];
+    assert(isSearchRefusal(rows), JSON.stringify(rows));
+    assertEquals(rows.refused.code, "store");
+    assert(rows.refused.message.includes("disk I/O error"));
+    assertEquals(answers[1][1], ["mutable://app/notes/1"]);
+    const words = answers[2][1];
+    assert(isSearchRefusal(words), JSON.stringify(words));
+    assertEquals(words.refused.code, "engine");
+    assertEquals(words.refused.waitingOn, "FTS5");
+    // A search it could never answer still throws the whole read.
+    await assertRejects(
+      () =>
+        node.read([
+          "mutable://app/notes/{id}?search=dent",
+          "mutable://elsewhere/{id}?search=dent",
+        ]),
+      SearchError,
+    );
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("fts5 - a batch's shared statement that fails is asked again per search, and refuses only the search whose own statement fails", async () => {
+  const { db, executor, inner, options } = await setup(jsonText);
+  try {
+    await ftsSearch(inner, options).receive([
+      ["mutable://app/a/1", { title: "Ana dentist" }],
+      ["mutable://app/b/1", { title: "Ana dentist" }],
+      ["mutable://app/c/1", { title: "Ana dentist" }],
+    ]);
+    const statements: string[] = [];
+    // Every statement of more than one search fails, and so does any
+    // statement that asks about the folder b.
+    const b = scopeToken("mutable://app/b/");
+    const engine: SqliteExecutor = {
+      ...executor,
+      query(sql, args) {
+        statements.push(sql);
+        if (
+          sql.includes("UNION ALL") ||
+          (args ?? []).some((a) => String(a).includes(b))
+        ) {
+          throw new Error("fts5: out of memory");
+        }
+        return executor.query(sql, args);
+      },
+    };
+    const node = ftsSearch(inner, { ...options, executor: engine });
+    const answers = await node.read([
+      "mutable://app/a/{id}?search=dent",
+      "mutable://app/b/{id}?search=dent",
+      "mutable://app/c/{id}?search=dent&format=records&limit=1",
+    ]);
+    assertEquals(answers[0][1], ["mutable://app/a/1"]);
+    const refused = answers[1][1];
+    assert(isSearchRefusal(refused), JSON.stringify(refused));
+    assertEquals(refused.refused.code, "engine");
+    assert(refused.refused.message.includes("out of memory"));
+    assertEquals((answers[2][1] as Output[])[0][0], "mutable://app/c/1");
+    // The shared statement was tried first.
+    assert(statements.some((sql) => sql.includes("UNION ALL")));
+  } finally {
+    db.close();
+  }
 });

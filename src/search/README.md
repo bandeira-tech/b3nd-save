@@ -94,12 +94,13 @@ Each of these answers searches and nothing else, all held to the same check
   `search_after` on `uri`, whose keyword order is code-point order. A batch of
   search locators is one `_msearch` per round. Rows are read from the store and
   checked again there, so a row is never a stale copy. `covers` says which URIs
-  the index holds; a write to any other sends nothing. `refresh` is the caller's
-  choice: `"wait_for"` reads its own writes and costs up to the refresh interval
-  per write; `false` is fast and answers late. A lone surrogate in a URI is
-  refused (Elasticsearch would store it as U+FFFD).
-  `backfillElasticsearchSearch` repairs what the index missed. It has no auth
-  and holds every record's words: the rig reaches it, nothing public does.
+  the index holds; a write to any other sends nothing. `page` (hits per search
+  per round) and `deadlineMs` are required. `refresh` is the caller's choice:
+  `"wait_for"` reads its own writes and costs up to the refresh interval per
+  write; `false` is fast and answers late. A lone surrogate in a URI is refused
+  (Elasticsearch would store it as U+FFFD). `backfillElasticsearchSearch`
+  repairs what the index missed. It has no auth and holds every record's words:
+  the rig reaches it, nothing public does.
 - **graph** (`neo4jSearch`, `neo4j.ts`): a projection beside the store, not in
   front of it. The URI tree is the graph (`(:Folder)-[:HOLDS]->(:Folder|:Doc)`)
   and each doc says its words (`(:Doc)-[:SAYS]->(:Word)`), folded by `text.ts`
@@ -109,15 +110,22 @@ Each of these answers searches and nothing else, all held to the same check
   locators, one per root a door admitted, is one Cypher statement per round, in
   which each word's edges are read once for every locator that goes from them.
   Neo4j compares strings by UTF-16 unit, so docs are ordered by `orderKey(uri)`,
-  a spelling with no surrogates whose order is code-point order. `backfillNeo4j`
-  repairs a write the store kept and the graph missed. It has no auth and holds
-  every record's words: the rig reaches it, nothing public does.
+  a spelling with no surrogates whose order is code-point order. `page` and
+  `deadlineMs` are required. `backfillNeo4j` repairs a write the store kept and
+  the graph missed. It has no auth and holds every record's words: the rig
+  reaches it, nothing public does.
 
 Every way that indexes on `receive` (FTS5, postings, Elasticsearch, Neo4j) can
 be fed by the writer, which then waits for the index, or by `followStore`
 (`follow.ts`), which follows the store's changes and hands them to the index
 seconds later, and says how far behind it is (`lag()`). See
 [`OPERATING.md`](OPERATING.md#search-nodes-beside-the-store).
+
+Behind a follower, the store takes a delete before the index does. A row the
+index still names and the store no longer holds is skipped by every node that
+reads rows, and the page is filled from what follows, so its cursor is still its
+last row. A search for URIs reads no rows, so it can still name that URI until
+the delete is followed.
 
 ## Ranked orders (`rank.ts`)
 
@@ -671,12 +679,24 @@ A paged search's cursor is the URI of the last row it returned, inside the same
 prefix, so a door that checks cursors as URIs under the root admits it. A ranked
 cursor is the same URI; the key it carries (`x-after`) is a number.
 
-A search that finds nothing answers an empty page. A search refused (outside an
-index's scope, no words, too many words) throws `SearchError`, which carries
-`code: "INVALID_URI"` and goes back over b3nd-move as a `400`. The two read
-differently on purpose: a caller learns its locator was wrong. A node that wants
-a miss and a wall to read the same, so that a refusal says nothing about what
-lies behind it, maps that refusal to an empty answer at its own door.
+A search that finds nothing answers an empty page. A search the caller got wrong
+(outside an index's scope, no words, too many words) throws `SearchError`, which
+carries `code: "INVALID_URI"`, and refuses the whole read: b3nd-core calls those
+programmer errors. The two read differently on purpose: a caller learns its
+locator was wrong. A node that wants a miss and a wall to read the same, so that
+a refusal says nothing about what lies behind it, maps that refusal to an empty
+answer at its own door.
+
+A search the node cannot answer now is refused in its own slot instead, and the
+other locators of the read answer: an engine that failed (`engine`), the store
+that failed to give rows (`store`), a deadline passed (`deadline`), an index not
+served or still filling (`unserved`, `filling`). The slot holds
+`{ refused: { code, message, waitingOn? } }`, which is never an array, where an
+answer always is; `isSearchRefusal(payload)` tells them apart. A node that talks
+to an engine outside the process (`elasticsearchSearch`, `neo4jSearch`) takes a
+required `deadlineMs`, and aborts the engine's request in flight when it passes.
+See [PROTOCOLS](PROTOCOLS.md#a-searchs-answer-or-its-refusal) for the convention
+and [OPERATING](OPERATING.md#a-stalled-engine) for what each node refuses.
 
 ## Where an index lives
 

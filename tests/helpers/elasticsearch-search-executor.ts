@@ -37,11 +37,13 @@ export function fetchExecutor(url: string): FetchExecutor {
     path: string,
     body?: string,
     type = "application/json",
+    signal?: AbortSignal,
   ): Promise<Response> {
     return await fetch(`${base}${path}`, {
       method,
       headers: body === undefined ? {} : { "Content-Type": type },
       body,
+      signal,
     });
   }
 
@@ -114,7 +116,7 @@ export function fetchExecutor(url: string): FetchExecutor {
       });
     },
 
-    async msearch(index, bodies) {
+    async msearch(index, bodies, options = {}) {
       let ndjson = "";
       for (const body of bodies) {
         ndjson += "{}\n" + JSON.stringify({ ...body, ...executor.extra }) +
@@ -125,6 +127,7 @@ export function fetchExecutor(url: string): FetchExecutor {
         `/${encodeURIComponent(index)}/_msearch`,
         ndjson,
         "application/x-ndjson",
+        options.signal,
       );
       const answer = await json(res, `_msearch ${index}`) as {
         responses: ElasticsearchSearchResponse[];

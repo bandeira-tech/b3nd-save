@@ -555,8 +555,8 @@ if (ONLY.includes("elasticsearch")) {
     const executor: ElasticsearchSearchExecutor = {
       createIndex: es.createIndex,
       bulk: es.bulk,
-      async msearch(index, bodies) {
-        const out = await es.msearch(index, bodies);
+      async msearch(index, bodies, options) {
+        const out = await es.msearch(index, bodies, options);
         rounds++;
         for (const r of out) if (r.profile) iterated += iteratedBy(r.profile);
         return out;
@@ -571,6 +571,8 @@ if (ONLY.includes("elasticsearch")) {
       covers: () => true,
       store: client,
       refresh: false,
+      page: 256,
+      deadlineMs: 60_000,
     });
     for (let i = 0; i < corpus.length; i += 500) {
       const results = await node.receive(bytes(corpus.slice(i, i + 500)));
@@ -635,9 +637,9 @@ if (ONLY.includes("neo4j")) {
     let rounds = 0;
     let dbHits = 0;
     const executor: Neo4jExecutor = {
-      async run(cypher, params) {
+      async run(cypher, params, options) {
         rounds++;
-        if (!profiling) return http.run(cypher, params);
+        if (!profiling) return http.run(cypher, params, options);
         const run = await http.profile(cypher, params);
         dbHits += run.dbHits;
         return run.rows;
@@ -653,6 +655,8 @@ if (ONLY.includes("neo4j")) {
       covers: () => true,
       textOf,
       store: client,
+      page: 256,
+      deadlineMs: 60_000,
     });
     for (let i = 0; !REUSE && i < corpus.length; i += 500) {
       const results = await node.receive(bytes(corpus.slice(i, i + 500)));

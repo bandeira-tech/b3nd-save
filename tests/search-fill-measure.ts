@@ -317,6 +317,7 @@ if (ONLY.includes("elasticsearch")) {
       covers: d.covers,
       store,
       page: 256,
+      deadlineMs: 60_000,
       refresh: false as const,
     });
     try {
@@ -403,7 +404,13 @@ if (ONLY.includes("neo4j")) {
         return null;
       };
       const graph = neo4jSearch(
-        { executor: counting, textOf, store, page: 256 } as never,
+        {
+          executor: counting,
+          textOf,
+          store,
+          page: 256,
+          deadlineMs: 60_000,
+        } as never,
       );
       await fill((from) =>
         backfillNeo4j(store, graph, { prefix: ROOT, from, budget: BUDGET })
@@ -422,6 +429,7 @@ if (ONLY.includes("neo4j")) {
           textOf: d.textOf,
           store,
           page: 256,
+          deadlineMs: 60_000,
         });
       for (const d of earlier) {
         const graph = graphOf(d);

@@ -885,6 +885,8 @@ Deno.test({
         // between its pages), so `"wait_for"` made this test take minutes,
         // which looked like a hang. `true` takes a few ms per `_bulk`.
         refresh: true,
+        page: 256,
+        deadlineMs: 30_000,
       };
       const search = elasticsearchSearch(options);
       return {
@@ -931,6 +933,8 @@ Deno.test({
         covers: () => true,
         textOf,
         store,
+        page: 256,
+        deadlineMs: 30_000,
       });
       return {
         store,
