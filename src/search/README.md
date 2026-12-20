@@ -42,7 +42,9 @@ never found, which is not the same as it not being there.
 
 An app can also say what it expects indexed as data, in an index declaration,
 and a reader can name the declaration it expects; see
-[`DECLARATIONS.md`](DECLARATIONS.md).
+[`DECLARATIONS.md`](DECLARATIONS.md). A node takes declarations while it runs,
+as apps are installed: each gets an index of its own, refused while it fills,
+served once its fill completes, refused again once retired.
 
 ## Who answers
 
@@ -568,4 +570,6 @@ repeats its children's text and would match every search).
 - [`DECLARATIONS.md`](DECLARATIONS.md): an app declares as data what it expects
   indexed, and a reader names that index on the search
   (`x-search.index=name@version`) or is refused; several declarations over the
-  same records, sealed records, new versions.
+  same records, sealed records, new versions, declarations added and retired
+  while the node runs, and content hashes that keep a version from being
+  rewritten.
