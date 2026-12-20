@@ -69,22 +69,25 @@
  *
  * ## Finding the page
  *
- * There are two ways to find the matches in a range, and which is cheaper
- * depends on how many records hold the words, which is not known before
- * asking:
+ * FTS5 is quick to say which few records hold a word, and slow to say it
+ * of many in URI order: it hands candidates back in id order, so a page of
+ * twenty in URI order means reading every candidate first. So there are
+ * two ways to find a page:
  *
- *   - ask the engine for every candidate, then look up each one's URI and
- *     words: about two rows per candidate, wherever it is kept, then
- *     sorted by URI here;
- *   - walk the range in URI order, asking the engine about each record:
- *     about two rows per record walked, but it stops at `limit + 1`
- *     matches.
+ *   - ask the engine for its candidates, each with its URI and words,
+ *     then sort them here: about three rows per candidate, wherever in
+ *     the index it is;
+ *   - walk the range in URI order and check each record's words: one row
+ *     per record walked, and it stops at `limit + 1` matches.
  *
- * A word found in most records with `limit=20` reads tens of rows walking
- * and tens of thousands asking the engine; a rare word the other way
- * round. So both are asked for a little, then twice as much, until one
- * of them is done, and the cost stays within a small factor of the
- * cheaper.
+ * Which is cheaper depends on how many records hold the words, which is
+ * not known before asking: a rare word costs a handful of rows from the
+ * engine and the whole range walking; a word most records hold, with
+ * `limit=20`, the other way round. So both are asked for a little, then
+ * twice as much, until one is done, and the cost stays within a small
+ * factor of the cheaper. (Asking the engine about each record walked
+ * reads no fewer rows and costs far more time: each question decodes
+ * the word's whole list again.)
  */
 
 import type {
@@ -154,8 +157,8 @@ export const TOKENIZER = "unicode61 remove_diacritics 2";
  */
 const FIRST_ROUND = 16;
 
-/** Ids looked up by one statement; D1 binds at most 100 values. */
-const IDS_PER_LOOKUP = 90;
+/** Records walked per candidate asked of the engine, in each round. */
+const WALK_RATIO = 3;
 
 /**
  * True when the database compares text by code point, which the walk in
@@ -318,70 +321,56 @@ export function ftsSearch(
     const keep = (uri: string, stored: string) =>
       asked.inScope(uri) && matchesWords(stored.split(" "), asked.search);
 
-    // The engine's side: candidates by id, all of them when it runs out.
-    const candidates: number[] = [];
+    // The engine's side: candidates in id order, each with its URI and
+    // words, all of them once the engine runs out.
+    const candidates: string[] = [];
     let lastId = 0;
-    // The walk's side: the range in URI order, each record asked about.
+    // The walk's side: the range in URI order, every record's words read.
     const found: string[] = [];
     let from = start;
     let strict = after;
 
     let round = Math.max(FIRST_ROUND, Number.isFinite(want) ? want : 0);
     for (;;) {
-      const ids = executor.query(
-        `SELECT rowid AS id FROM "${t.fts}" WHERE "${t.fts}" MATCH ? AND rowid > ? ORDER BY rowid LIMIT ?`,
+      const offered = executor.query(
+        `SELECT "${t.fts}".rowid AS id, d.uri AS uri, d.words AS words FROM "${t.fts}" JOIN "${t.docs}" d ON d.id = "${t.fts}".rowid WHERE "${t.fts}" MATCH ? AND "${t.fts}".rowid > ? ORDER BY "${t.fts}".rowid LIMIT ?`,
         [match, lastId, round],
-      ).rows as { id: number }[];
-      for (const { id } of ids) candidates.push(Number(id));
-      if (ids.length < round) return lookUp(candidates, inRange, keep, want);
-      lastId = candidates[candidates.length - 1];
+      ).rows as { id: number; uri: string; words: string }[];
+      for (const { uri, words: stored } of offered) {
+        if (inRange(uri) && keep(uri, stored)) candidates.push(uri);
+      }
+      if (offered.length < round) {
+        candidates.sort(compareUris);
+        return Number.isFinite(want) ? candidates.slice(0, want) : candidates;
+      }
+      lastId = Number(offered[offered.length - 1].id);
 
-      const args: unknown[] = [match, from];
+      // A record walked costs one row. A candidate costs about three: its
+      // row in the engine, its row here, and the engine reads again every
+      // candidate it handed back before, on its way past them. So the walk
+      // takes three times as many, and both sides spend alike.
+      const args: unknown[] = [from];
       let range = `uri ${strict ? ">" : ">="} ?`;
       if (asked.upper !== null) {
         range += ` AND uri < ?`;
         args.push(asked.upper);
       }
-      args.push(round);
+      args.push(WALK_RATIO * round);
       const walked = executor.query(
-        `SELECT uri, CASE WHEN EXISTS (SELECT 1 FROM "${t.fts}" WHERE "${t.fts}" MATCH ? AND "${t.fts}".rowid = d.id) THEN d.words END AS words FROM "${t.docs}" d WHERE ${range} ORDER BY uri LIMIT ?`,
+        `SELECT uri, words FROM "${t.docs}" WHERE ${range} ORDER BY uri LIMIT ?`,
         args,
-      ).rows as { uri: string; words: string | null }[];
+      ).rows as { uri: string; words: string }[];
       for (const { uri, words: stored } of walked) {
-        if (stored !== null && keep(uri, stored)) {
+        if (keep(uri, stored)) {
           found.push(uri);
           if (found.length >= want) return found;
         }
       }
-      if (walked.length < round) return found;
+      if (walked.length < WALK_RATIO * round) return found;
       from = walked[walked.length - 1].uri;
       strict = true;
       round *= 2;
     }
-  }
-
-  /** Every candidate is known: look each one up, keep the matches, sort. */
-  function lookUp(
-    ids: number[],
-    inRange: (uri: string) => boolean,
-    keep: (uri: string, stored: string) => boolean,
-    want: number,
-  ): string[] {
-    const out: string[] = [];
-    for (let i = 0; i < ids.length; i += IDS_PER_LOOKUP) {
-      const chunk = ids.slice(i, i + IDS_PER_LOOKUP);
-      const rows = executor.query(
-        `SELECT uri, words FROM "${t.docs}" WHERE id IN (${
-          chunk.map(() => "?").join(", ")
-        })`,
-        chunk,
-      ).rows as { uri: string; words: string }[];
-      for (const { uri, words: stored } of rows) {
-        if (inRange(uri) && keep(uri, stored)) out.push(uri);
-      }
-    }
-    out.sort(compareUris);
-    return Number.isFinite(want) ? out.slice(0, want) : out;
   }
 
   async function answer(locator: string): Promise<unknown> {
