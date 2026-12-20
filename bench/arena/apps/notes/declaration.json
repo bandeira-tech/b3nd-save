@@ -1,0 +1,8 @@
+{
+  "name": "arena.notes",
+  "version": 1,
+  "covers": ["mutable://arena/orgs/{org}/{space}/notes/{id}"],
+  "except": ["mutable://arena/orgs/{org}/{space}/notes/_fold"],
+  "text": ["/title", "/body"],
+  "time": ["/updatedAt"]
+}

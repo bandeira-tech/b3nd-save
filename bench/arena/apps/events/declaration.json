@@ -1,0 +1,12 @@
+{
+  "name": "arena.events",
+  "version": 1,
+  "covers": ["mutable://arena/orgs/{org}/{space}/events/{id}"],
+  "except": [
+    "mutable://arena/orgs/{org}/{space}/events/{id}.status",
+    "mutable://arena/orgs/{org}/{space}/events/_fold"
+  ],
+  "decode": "arena/event@1",
+  "text": ["/person", "/date", "/start", "/answers"],
+  "time": ["/date", "/start"]
+}

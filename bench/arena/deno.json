@@ -1,0 +1,19 @@
+{
+  "tasks": {
+    "arena": "deno run -A driver/arena.ts",
+    "check": "deno check driver/arena.ts b/node.ts apps/*/a-service.ts"
+  },
+  "imports": {
+    "@bandeira-tech/b3nd-core": "jsr:@bandeira-tech/b3nd-core@^0.25.0",
+    "@bandeira-tech/b3nd-core/types": "jsr:@bandeira-tech/b3nd-core@^0.25.0/types",
+    "@bandeira-tech/b3nd-move/": "jsr:/@bandeira-tech/b3nd-move@0.21.0/",
+    "@db/sqlite": "jsr:@db/sqlite@0.12",
+    "canonicalize": "npm:canonicalize@2.0.0"
+  },
+  "exclude": ["results/"],
+  "lint": {
+    "rules": {
+      "exclude": ["require-await", "no-import-prefix", "no-unversioned-import"]
+    }
+  }
+}

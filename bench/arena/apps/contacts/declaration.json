@@ -1,0 +1,7 @@
+{
+  "name": "arena.contacts",
+  "version": 1,
+  "covers": ["mutable://arena/orgs/{org}/{space}/contacts/{id}"],
+  "except": ["mutable://arena/orgs/{org}/{space}/contacts/_fold"],
+  "text": ["/name", "/phone", "/email"]
+}

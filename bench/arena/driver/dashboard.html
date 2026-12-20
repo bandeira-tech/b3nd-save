@@ -1,0 +1,824 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Search arena</title>
+    <style>
+    .viz-root {
+      color-scheme: light;
+      --page: #f9f9f9;
+      --surface-1: #ffffff;
+      --text-primary: #191919;
+      --text-secondary: #666666;
+      --grid: #e7e7e7;
+      --axis: #c2c2c2;
+      --border: rgba(11, 11, 11, 0.10);
+      --good: #0aac23;
+      --critical: #dc3c3d;
+      --warning: #fbb315;
+      --series-1: #257de0;
+      --series-2: #f47230;
+      --series-3: #00b894;
+      --series-4: #f2a600;
+      --series-5: #ee7fac;
+      --series-6: #008a17;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root:where(:not([data-theme="light"])) .viz-root {
+        color-scheme: dark;
+        --page: #0b0b0b;
+        --surface-1: #191919;
+        --text-primary: #efefef;
+        --text-secondary: #9c9c9c;
+        --grid: #303030;
+        --axis: #474747;
+        --border: rgba(255, 255, 255, 0.10);
+        --series-1: #338ced;
+        --series-2: #e76624;
+        --series-3: #00a888;
+        --series-4: #d28e05;
+        --series-5: #e24d8b;
+        --series-6: #0aac23;
+      }
+    }
+    :root[data-theme="dark"] .viz-root {
+      color-scheme: dark;
+      --page: #0b0b0b;
+      --surface-1: #191919;
+      --text-primary: #efefef;
+      --text-secondary: #9c9c9c;
+      --grid: #303030;
+      --axis: #474747;
+      --border: rgba(255, 255, 255, 0.10);
+      --series-1: #338ced;
+      --series-2: #e76624;
+      --series-3: #00a888;
+      --series-4: #d28e05;
+      --series-5: #e24d8b;
+      --series-6: #0aac23;
+    }
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+    }
+    .viz-root {
+      font: 13px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+      background: var(--page);
+      color: var(--text-primary);
+      min-height: 100vh;
+      padding: 20px 24px 40px;
+    }
+    header {
+      display: flex;
+      align-items: baseline;
+      gap: 16px;
+      flex-wrap: wrap;
+      margin-bottom: 4px;
+    }
+    h1 {
+      font-size: 20px;
+      margin: 0;
+      font-weight: 600;
+    }
+    h2 {
+      font-size: 14px;
+      margin: 0 0 2px;
+      font-weight: 600;
+    }
+    .sub {
+      color: var(--text-secondary);
+    }
+    .controls {
+      display: flex;
+      gap: 8px;
+      margin: 12px 0 16px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    button {
+      font: inherit;
+      color: var(--text-primary);
+      background: var(--surface-1);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 4px 10px;
+      cursor: pointer;
+    }
+    button[aria-pressed="true"] {
+      font-weight: 600;
+      border-color: var(--axis);
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(460px, 1fr));
+      gap: 16px;
+    }
+    .card {
+      background: var(--surface-1);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px 12px;
+      min-width: 0;
+    }
+    .card .cap {
+      color: var(--text-secondary);
+      margin-bottom: 8px;
+    }
+    .legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px 14px;
+      margin: 2px 0 6px;
+      color: var(--text-secondary);
+    }
+    .legend span {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .legend i {
+      display: inline-block;
+      width: 14px;
+      height: 2px;
+      border-radius: 1px;
+    }
+    .legend i.box {
+      height: 10px;
+      width: 10px;
+      border-radius: 2px;
+    }
+    svg text {
+      fill: var(--text-secondary);
+      font-size: 11px;
+      font-variant-numeric: tabular-nums;
+    }
+    svg .label {
+      fill: var(--text-primary);
+      font-size: 11px;
+    }
+    table {
+      border-collapse: collapse;
+      width: 100%;
+      font-variant-numeric: tabular-nums;
+    }
+    th,
+    td {
+      text-align: right;
+      padding: 3px 8px;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+    th:first-child,
+    td:first-child {
+      text-align: left;
+    }
+    th {
+      color: var(--text-secondary);
+      font-weight: 500;
+    }
+    .status {
+      display: inline-flex;
+      gap: 4px;
+      align-items: center;
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      display: inline-block;
+    }
+    .tip {
+      position: fixed;
+      pointer-events: none;
+      background: var(--surface-1);
+      color: var(--text-primary);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      box-shadow: 0 4px 16px rgba(0,0,0,.12);
+      font-size: 12px;
+      display: none;
+      z-index: 10;
+      min-width: 140px;
+    }
+    .tip .row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .tip .row b {
+      min-width: 64px;
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+    }
+    .tip .row i {
+      width: 12px;
+      height: 2px;
+      display: inline-block;
+    }
+    .tip .title {
+      color: var(--text-secondary);
+      margin-bottom: 4px;
+    }
+    .log {
+      font-family: ui-monospace, monospace;
+      font-size: 12px;
+      max-height: 260px;
+      overflow: auto;
+      color: var(--text-secondary);
+    }
+    .typing {
+      font-family: ui-monospace, monospace;
+      color: var(--text-primary);
+    }
+    .wide {
+      grid-column: 1 / -1;
+    }
+    .hidden {
+      display: none;
+    }
+    .scroll {
+      overflow-x: auto;
+    }
+    </style>
+  </head>
+  <body>
+    <div class="viz-root" id="root">
+      <header>
+        <h1>Search arena</h1>
+        <span class="sub" id="run">connecting…</span>
+      </header>
+      <div
+        class="sub">A: one custom backend per app, one request per (app × place). B: one b3nd node, one read per settled keystroke. B0: one read of unpaged finds, matched in the client.</div>
+      <div class="controls">
+        <button id="view" aria-pressed="false">Table view</button>
+        <button id="theme">Theme: auto</button>
+        <span class="sub" id="phase"></span>
+      </div>
+
+      <div class="grid" id="charts">
+        <section class="card">
+          <h2>End to end, p50 per settled keystroke</h2>
+          <div
+            class="cap">ms, 5 s windows, settled keystrokes that every target answered</div>
+          <div class="legend" data-for="line"></div>
+          <div id="c-p50"></div>
+        </section>
+        <section class="card">
+          <h2>End to end, p95 per settled keystroke</h2>
+          <div
+            class="cap">ms, 5 s windows; the 150 ms line is the proposed end-to-end budget</div>
+          <div class="legend" data-for="line"></div>
+          <div id="c-p95"></div>
+        </section>
+        <section class="card">
+          <h2>HTTP requests per settled keystroke</h2>
+          <div
+            class="cap">mean over the run so far, outside failure windows</div>
+          <div id="c-rpk"></div>
+        </section>
+        <section class="card">
+          <h2>Bytes received per settled keystroke</h2>
+          <div class="cap">mean, log scale: status line, headers and body</div>
+          <div id="c-bytes"></div>
+        </section>
+        <section class="card">
+          <h2>Freshness: write acknowledged → findable</h2>
+          <div
+            class="cap">ms per probe; a probe writes a note with a new word, then searches until it is found</div>
+          <div class="legend" data-for="line"></div>
+          <div id="c-fresh"></div>
+        </section>
+        <section class="card">
+          <h2>Node time per settled keystroke, p95</h2>
+          <div
+            class="cap">ms the slowest server took (server-timing), outside failure windows; 50 ms is the proposed node budget</div>
+          <div id="c-node"></div>
+        </section>
+      </div>
+
+      <div class="grid hidden" id="tables">
+        <section class="card wide scroll">
+          <h2>Per architecture</h2>
+          <div class="cap">outside failure windows</div>
+          <table id="t-totals"></table>
+        </section>
+        <section class="card wide scroll">
+          <h2>p95 over time</h2>
+          <table id="t-series"></table>
+        </section>
+      </div>
+
+      <div class="grid" style="margin-top:16px">
+        <section class="card scroll">
+          <h2>Apps and nodes</h2>
+          <div class="cap">each a process on 127.0.0.1; CPU from ps</div>
+          <table id="t-procs"></table>
+        </section>
+        <section class="card">
+          <h2>Timers</h2>
+          <div class="cap" id="keys"></div>
+          <table id="t-typists"></table>
+          <div style="height:10px"></div>
+          <table id="t-writers"></table>
+          <div style="height:10px"></div>
+          <table id="t-lags"></table>
+        </section>
+        <section class="card wide">
+          <h2>Events</h2>
+          <div class="log" id="log"></div>
+        </section>
+      </div>
+      <div class="tip" id="tip"></div>
+    </div>
+    <script type="module">
+    const ARCH_SLOT = {
+      "A1": 1,
+      "A2": 2,
+      "B0": 3,
+      "B-FTS5": 4,
+      "B-ES": 5,
+      "B-Neo4j": 6,
+    };
+    const color = (a) => `var(--series-${ARCH_SLOT[a]})`;
+    const $ = (id) => document.getElementById(id);
+    const tip = $("tip");
+    const fmtMs = (x) =>
+      x == null ? "–" : x < 10 ? x.toFixed(1) : Math.round(x).toLocaleString();
+    const fmtBytes = (x) =>
+      x == null
+        ? "–"
+        : x >= 1e6
+        ? (x / 1e6).toFixed(1) + " MB"
+        : x >= 1e3
+        ? (x / 1e3).toFixed(1) + " KB"
+        : Math.round(x) + " B";
+    const fmtNum = (x, d = 1) => x == null ? "–" : x.toFixed(d);
+    const NS = "http://www.w3.org/2000/svg";
+    function el(name, attrs = {}, parent) {
+      const e = document.createElementNS(NS, name);
+      for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+      if (parent) parent.appendChild(e);
+      return e;
+    }
+    function text(parent, x, y, s, attrs = {}) {
+      const t = el("text", { x, y, ...attrs }, parent);
+      t.textContent = s;
+      return t;
+    }
+    function niceMax(v) {
+      if (!(v > 0)) return 1;
+      const p = Math.pow(10, Math.floor(Math.log10(v)));
+      for (const m of [1, 2, 2.5, 5, 10]) if (m * p >= v) return m * p;
+      return 10 * p;
+    }
+    function showTip(ev, title, rows) {
+      tip.replaceChildren();
+      const t = document.createElement("div");
+      t.className = "title";
+      t.textContent = title;
+      tip.appendChild(t);
+      for (const [name, value, c] of rows) {
+        const r = document.createElement("div");
+        r.className = "row";
+        const i = document.createElement("i");
+        i.style.background = c;
+        const b = document.createElement("b");
+        b.textContent = value;
+        const s = document.createElement("span");
+        s.textContent = name;
+        r.append(i, b, s);
+        tip.appendChild(r);
+      }
+      tip.style.display = "block";
+      const x = Math.min(ev.clientX + 14, innerWidth - tip.offsetWidth - 8);
+      tip.style.left = x + "px";
+      tip.style.top = ev.clientY + 14 + "px";
+    }
+    const hideTip = () => (tip.style.display = "none");
+
+    function legends(archs) {
+      for (const lg of document.querySelectorAll('.legend[data-for="line"]')) {
+        lg.replaceChildren();
+        for (const a of archs) {
+          const s = document.createElement("span");
+          const i = document.createElement("i");
+          i.style.background = color(a);
+          const t = document.createElement("span");
+          t.textContent = a;
+          s.append(i, t);
+          lg.appendChild(s);
+        }
+      }
+    }
+
+    /** One y axis, x in seconds; a crosshair snaps to the nearest x. */
+    function lineChart(host, archs, get, { budget, windows } = {}) {
+      const W = host.clientWidth || 440, H = 220, L = 44, R = 64, T = 8, B = 24;
+      const svg = el("svg", { width: W, height: H, role: "img" });
+      const xsAll = archs.flatMap((a) => get(a).map((p) => p.x));
+      if (xsAll.length === 0) {
+        host.replaceChildren(svg);
+        text(svg, L, 40, "waiting for data");
+        return;
+      }
+      const x0 = Math.min(...xsAll), x1 = Math.max(...xsAll, x0 + 1);
+      const ymax = niceMax(
+        Math.max(budget ?? 0, ...archs.flatMap((a) => get(a).map((p) => p.y ?? 0))),
+      );
+      const sx = (x) => L + ((x - x0) / (x1 - x0)) * (W - L - R);
+      const sy = (y) => T + (1 - y / ymax) * (H - T - B);
+      for (const w of windows ?? []) {
+        const a = Math.max(x0, w.from),
+          b = Math.min(x1, isFinite(w.to) ? w.to : x1);
+        if (b > a) {
+          el("rect", {
+            x: sx(a),
+            y: T,
+            width: Math.max(1, sx(b) - sx(a)),
+            height: H - T - B,
+            fill: "var(--grid)",
+            opacity: 0.6,
+          }, svg);
+        }
+      }
+      for (let i = 0; i <= 4; i++) {
+        const y = (ymax * i) / 4;
+        el("line", {
+          x1: L,
+          x2: W - R,
+          y1: sy(y),
+          y2: sy(y),
+          stroke: i === 0 ? "var(--axis)" : "var(--grid)",
+          "stroke-width": 1,
+        }, svg);
+        text(svg, L - 6, sy(y) + 4, fmtMs(y), { "text-anchor": "end" });
+      }
+      for (let i = 0; i <= 4; i++) {
+        const x = x0 + ((x1 - x0) * i) / 4;
+        text(svg, sx(x), H - 6, Math.round(x) + " s", { "text-anchor": "middle" });
+      }
+      if (budget && budget <= ymax) {
+        el("line", {
+          x1: L,
+          x2: W - R,
+          y1: sy(budget),
+          y2: sy(budget),
+          stroke: "var(--text-secondary)",
+          "stroke-dasharray": "4 4",
+          "stroke-width": 1,
+        }, svg);
+      }
+      const ends = [];
+      for (const a of archs) {
+        const pts = get(a).filter((p) => p.y != null);
+        if (pts.length === 0) continue;
+        let d = "";
+        let prev = null;
+        for (const p of get(a)) {
+          if (p.y == null) {
+            prev = null;
+            continue;
+          }
+          d += `${prev ? "L" : "M"}${sx(p.x).toFixed(1)},${sy(p.y).toFixed(1)}`;
+          prev = p;
+        }
+        el("path", {
+          d,
+          fill: "none",
+          stroke: color(a),
+          "stroke-width": 2,
+          "stroke-linejoin": "round",
+          "stroke-linecap": "round",
+        }, svg);
+        if (pts.length < 40) {
+          for (const p of pts) {
+            el("circle", {
+              cx: sx(p.x),
+              cy: sy(p.y),
+              r: 2.5,
+              fill: color(a),
+              stroke: "var(--surface-1)",
+              "stroke-width": 1,
+            }, svg);
+          }
+        }
+        const last = pts[pts.length - 1];
+        ends.push({ a, y: sy(last.y) });
+      }
+      // Direct labels at line ends, nudged apart.
+      ends.sort((p, q) => p.y - q.y);
+      for (let i = 1; i < ends.length; i++) {
+        ends[i].y = Math.max(ends[i].y, ends[i - 1].y + 12);
+      }
+      for (const e of ends) text(svg, W - R + 6, e.y + 4, e.a, { class: "label" });
+      const cross = el("line", {
+        y1: T,
+        y2: H - B,
+        stroke: "var(--axis)",
+        "stroke-width": 1,
+        visibility: "hidden",
+      }, svg);
+      const hit = el("rect", {
+        x: L,
+        y: T,
+        width: W - L - R,
+        height: H - T - B,
+        fill: "transparent",
+        tabindex: 0,
+      }, svg);
+      const xs = [...new Set(xsAll)].sort((a, b) => a - b);
+      const move = (ev) => {
+        const r = svg.getBoundingClientRect();
+        const px = ev.clientX - r.left;
+        const x = x0 + ((px - L) / (W - L - R)) * (x1 - x0);
+        let best = xs[0];
+        for (const v of xs) if (Math.abs(v - x) < Math.abs(best - x)) best = v;
+        cross.setAttribute("x1", sx(best));
+        cross.setAttribute("x2", sx(best));
+        cross.setAttribute("visibility", "visible");
+        showTip(
+          ev,
+          `${Math.round(best)} s`,
+          archs.map((a) => {
+            const p = get(a).reduce(
+              (
+                m,
+                q,
+              ) => (Math.abs(q.x - best) < Math.abs((m?.x ?? Infinity) - best)
+                ? q
+                : m),
+              null,
+            );
+            return [a, p && p.y != null ? fmtMs(p.y) + " ms" : "–", color(a)];
+          }),
+        );
+      };
+      hit.addEventListener("pointermove", move);
+      hit.addEventListener("pointerleave", () => {
+        hideTip();
+        cross.setAttribute("visibility", "hidden");
+      });
+      host.replaceChildren(svg);
+    }
+
+    /** One bar per architecture, labelled; log scale when asked. */
+    function barChart(host, rows, fmt, { log = false, budget } = {}) {
+      const W = host.clientWidth || 440, H = 200, L = 70, R = 70, T = 6, B = 6;
+      const svg = el("svg", { width: W, height: H, role: "img" });
+      const vals = rows.map((r) => r.v ?? 0);
+      const max = log
+        ? Math.max(...vals, 10)
+        : niceMax(Math.max(...vals, budget ?? 0));
+      const scale = (v) =>
+        log ? (v <= 1 ? 0 : Math.log10(v) / Math.log10(max)) : v / max;
+      const band = (H - T - B) / Math.max(1, rows.length);
+      const bh = Math.min(18, band - 6);
+      rows.forEach((r, i) => {
+        const y = T + i * band + (band - bh) / 2;
+        text(svg, L - 8, y + bh / 2 + 4, r.k, {
+          "text-anchor": "end",
+          class: "label",
+        });
+        const w = Math.max(r.v ? 2 : 0, scale(r.v ?? 0) * (W - L - R));
+        const bar = el("rect", {
+          x: L,
+          y,
+          width: w,
+          height: bh,
+          rx: 4,
+          fill: color(r.k),
+          tabindex: 0,
+        }, svg);
+        text(svg, L + w + 6, y + bh / 2 + 4, fmt(r.v), { class: "label" });
+        const hit = el("rect", {
+          x: 0,
+          y: T + i * band,
+          width: W,
+          height: band,
+          fill: "transparent",
+        }, svg);
+        const on = (ev) => {
+          bar.setAttribute("opacity", 0.8);
+          showTip(ev, r.k, [[r.label ?? "", fmt(r.v), color(r.k)]]);
+        };
+        hit.addEventListener("pointermove", on);
+        hit.addEventListener("pointerleave", () => {
+          bar.setAttribute("opacity", 1);
+          hideTip();
+        });
+      });
+      el("line", { x1: L, x2: L, y1: T, y2: H - B, stroke: "var(--axis)" }, svg);
+      if (budget && !log) {
+        const x = L + scale(budget) * (W - L - R);
+        el("line", {
+          x1: x,
+          x2: x,
+          y1: T,
+          y2: H - B,
+          stroke: "var(--text-secondary)",
+          "stroke-dasharray": "4 4",
+        }, svg);
+      }
+      host.replaceChildren(svg);
+    }
+
+    function table(id, head, rows) {
+      const t = $(id);
+      t.replaceChildren();
+      const tr = document.createElement("tr");
+      for (const h of head) {
+        const th = document.createElement("th");
+        th.textContent = h;
+        tr.appendChild(th);
+      }
+      t.appendChild(tr);
+      for (const r of rows) {
+        const row = document.createElement("tr");
+        for (const c of r) {
+          const td = document.createElement("td");
+          if (c instanceof Node) td.appendChild(c);
+          else td.textContent = c;
+          row.appendChild(td);
+        }
+        t.appendChild(row);
+      }
+    }
+    function status(up) {
+      const s = document.createElement("span");
+      s.className = "status";
+      const d = document.createElement("span");
+      d.className = "dot";
+      d.style.background = up ? "var(--good)" : "var(--critical)";
+      const t = document.createElement("span");
+      t.textContent = up ? "✓ up" : "✕ down";
+      s.append(d, t);
+      return s;
+    }
+
+    let snap = null;
+    function render() {
+      const s = snap;
+      if (!s || !s.archs) return;
+      $("run").textContent = `${s.run} · scale ${s.knobs.scale} · ${
+        s.apps.join(", ")
+      }`;
+      $("phase").textContent = `phase: ${s.phase} · ${
+        Math.max(0, s.elapsed).toFixed(0)
+      } s live`;
+      legends(s.archs);
+      const ser = (key) => (a) =>
+        (s.series[a] ?? []).map((p) => ({ x: p.t, y: p[key] }));
+      lineChart($("c-p50"), s.archs, ser("p50"), { windows: s.windows });
+      lineChart($("c-p95"), s.archs, ser("p95"), {
+        budget: 150,
+        windows: s.windows,
+      });
+      lineChart(
+        $("c-fresh"),
+        s.archs,
+        (a) => (s.fresh[a] ?? []).map((p) => ({ x: p.t, y: p.found })),
+        { windows: s.windows },
+      );
+      barChart(
+        $("c-rpk"),
+        s.archs.map((a) => ({ k: a, v: s.totals[a].requests, label: "requests" })),
+        (v) => fmtNum(v),
+      );
+      barChart(
+        $("c-bytes"),
+        s.archs.map((a) => ({ k: a, v: s.totals[a].downBytes, label: "received" })),
+        fmtBytes,
+        { log: true },
+      );
+      barChart(
+        $("c-node"),
+        s.archs.map((a) => ({ k: a, v: s.totals[a].nodeP95, label: "node p95" })),
+        (v) => fmtMs(v) + " ms",
+        { budget: 50 },
+      );
+      table(
+        "t-totals",
+        [
+          "architecture",
+          "settled",
+          "failed",
+          "e2e p50",
+          "e2e p95",
+          "node p95",
+          "requests",
+          "rows",
+          "sent",
+          "received",
+          "fresh p50",
+          "fresh p95",
+          "write ack p50",
+        ],
+        s.archs.map((a) => {
+          const t = s.totals[a];
+          return [
+            a,
+            t.settles,
+            t.failed,
+            fmtMs(t.e2eP50),
+            fmtMs(t.e2eP95),
+            fmtMs(t.nodeP95),
+            fmtNum(t.requests),
+            fmtNum(t.rows, 0),
+            fmtBytes(t.upBytes),
+            fmtBytes(t.downBytes),
+            fmtMs(t.fresh_foundP50),
+            fmtMs(t.fresh_foundP95),
+            fmtMs(t.lane.ackP50),
+          ];
+        }),
+      );
+      const times = (s.series[s.archs[0]] ?? []).map((p) => p.t).slice(-12);
+      table(
+        "t-series",
+        ["t", ...s.archs],
+        times.map((t) => [
+          `${Math.round(t)} s`,
+          ...s.archs.map((a) =>
+            fmtMs((s.series[a].find((p) => p.t === t) ?? {}).p95)
+          ),
+        ]),
+      );
+      table("t-procs", ["process", "port", "status", "CPU %", "RSS MB"], [
+        ...s.procs.map((
+          p,
+        ) => [p.name, p.port, status(p.up), fmtNum(p.cpuPct), fmtNum(p.rssMb, 0)]),
+        ...Object.entries(s.containers).map((
+          [n, c],
+        ) => [
+          `container ${n}`,
+          "",
+          status(true),
+          fmtNum(c.cpuPct),
+          fmtNum(c.memMb, 0),
+        ]),
+      ]);
+      $("keys").textContent =
+        `${s.keystrokes.typed} keystrokes typed, ${s.keystrokes.settled} settled (key every ${s.knobs.keyMs} ms, debounce ${s.knobs.debounceMs} ms)`;
+      table(
+        "t-typists",
+        ["typist", "places", "typing"],
+        s.typists.map((t) => {
+          const span = document.createElement("span");
+          span.className = "typing";
+          span.textContent = t.typing + "▏";
+          return [`${t.who} (${t.kind})`, t.places, span];
+        }),
+      );
+      table(
+        "t-writers",
+        ["writer (every " + s.knobs.writeMs + " ms)", "puts", "edits", "deletes"],
+        Object.entries(s.writers).map(([a, w]) => [a, w.puts, w.edits, w.deletes]),
+      );
+      table(
+        "t-lags",
+        ["follower", "pending", "oldest ms", "sweeping", "last error"],
+        Object.entries(s.lags).map((
+          [a, l],
+        ) => [
+          a,
+          l.down ? "node down" : l.pending,
+          l.oldestMs ?? "–",
+          l.sweeping ? "yes" : "no",
+          (l.error ?? "").slice(0, 60),
+        ]),
+      );
+      const log = $("log");
+      log.replaceChildren();
+      for (const l of [...s.log].reverse()) {
+        const d = document.createElement("div");
+        d.textContent = `${l.t.toFixed(1)} s  ${l.text}`;
+        log.appendChild(d);
+      }
+    }
+    const es = new EventSource("/events");
+    es.onmessage = (m) => {
+      snap = JSON.parse(m.data);
+      render();
+    };
+    addEventListener("resize", render);
+    $("view").onclick = () => {
+      const on = $("view").getAttribute("aria-pressed") !== "true";
+      $("view").setAttribute("aria-pressed", String(on));
+      $("tables").classList.toggle("hidden", !on);
+      $("charts").classList.toggle("hidden", on);
+    };
+    const themes = ["auto", "light", "dark"];
+    $("theme").onclick = () => {
+      const cur = document.documentElement.dataset.theme ?? "auto";
+      const next = themes[(themes.indexOf(cur) + 1) % 3];
+      if (next === "auto") delete document.documentElement.dataset.theme;
+      else document.documentElement.dataset.theme = next;
+      $("theme").textContent = `Theme: ${next}`;
+    };
+    </script>
+  </body>
+</html>

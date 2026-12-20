@@ -1,0 +1,7 @@
+{
+  "name": "arena.tasks",
+  "version": 1,
+  "covers": ["mutable://arena/orgs/{org}/{space}/tasks/{id}"],
+  "except": ["mutable://arena/orgs/{org}/{space}/tasks/_fold"],
+  "text": ["/title", "/body", "/due"]
+}
