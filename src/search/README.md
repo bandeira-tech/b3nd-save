@@ -624,9 +624,10 @@ each), and Neo4j, one graph for every declaration, swept all of it again.
 
 Now a fill reads the declaration's reach (`coversReach`): each template from its
 literal prefix, through a glob of its holes, which the SQLite store answers with
-a `LIKE` on the URI column. A URI the index does not cover sends nothing to the
-engine, unless the index held it. Neo4j keeps a space per declaration, so a new
-one fills its own and leaves the others alone.
+a `LIKE` on the URI column (or, for a glob over the 50 bytes a Durable Object's
+`LIKE` takes, with exact tests and a match of its own). A URI the index does not
+cover sends nothing to the engine, unless the index held it. Neo4j keeps a space
+per declaration, so a new one fills its own and leaves the others alone.
 
 `tests/search-fill-measure.ts`: five apps under
 `mutable://app/orgs/{org}/{space}/{app}/{id}`, a fifth of the records each, so

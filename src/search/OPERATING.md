@@ -261,6 +261,12 @@ what the index has and the store lacks.
   among the extensions a Durable Object supports.
 - A statement may bind at most 100 values. The index's statements bind 40
   locators at most; the journal's batches are cut to 100.
+- A `LIKE` or `GLOB` pattern may be at most 50 bytes. No statement here sends an
+  address as a pattern: prefixes are compared exactly and walked as ranges, a
+  search's template is matched in code, and a listing's glob is a `LIKE` only
+  while its body fits. Checked with prefixes of 70, 100 and 120 bytes and a
+  literal segment of 66 characters after a hole
+  ([`../durable/README.md`](../durable/README.md#long-addresses)).
 - `sqlite_version()` and `PRAGMA compile_options` are not authorized there;
   nothing here asks for them.
 - Rows are billed by each statement's cursor (`rowsRead`, `rowsWritten`), writes
@@ -463,8 +469,13 @@ prefix (`literalScope`, cut back to a "/"), through a glob of the rest (`{var}`
 is `*`, the last segment `**`), so `mutable://app/orgs/{org}/{space}/notes/{id}`
 is read as `mutable://app/orgs/` and `*/*/notes/**`. The SQLite store pushes the
 glob down as a `LIKE`, so the other apps' records are skipped there and never
-read into the process. `backfillReach` walks several reaches as one run with one
-mark, so it takes a follower's runs as they are:
+read into the process. A glob whose `LIKE` body is over 50 bytes (one that keeps
+a long literal segment, `*/u-<64 hex>/notes/**`) is never sent as a pattern,
+since a Durable Object refuses one: the store asks for its literal text with
+`instr` and matches the rows itself, and answers the same
+([`../durable/README.md`](../durable/README.md#long-addresses)). `backfillReach`
+walks several reaches as one run with one mark, so it takes a follower's runs as
+they are:
 
 ```ts
 const reach = coversReach(declared.declaration.covers);

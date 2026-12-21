@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+### Fixed — long addresses inside a Durable Object
+
+Durable Object SQLite refuses a `LIKE` or `GLOB` pattern over 50 bytes. See
+`src/durable/README.md#long-addresses`.
+
+- `SqliteStore`: a listing's glob whose `LIKE` body is over 50 bytes is never
+  sent as a pattern (`src/sqlite/like.ts`). The statement asks for the glob's
+  literal text with `instr` and the store matches the rows itself, with the
+  meaning `LIKE` gives the pattern, paging in URI order. Before, a fill over a
+  template with a long literal segment after a hole
+  (`…/{org}/u-<64 hex>/notes/{id}`) was refused there as a pattern too complex.
+  A shorter glob is one `LIKE`, as before. `status()` no longer makes a `LIKE`
+  from the table prefix.
+- `durableSearchNode`: a search asked while the follower sweeps is refused in
+  its slot (`filling`; `engine`, waiting on `the index's fill`, when the sweep
+  is failing) instead of answered from a part-filled index. Before, a sweep
+  whose listing was refused never ended and every search answered `[]`.
+- Checked in `workerd` and, over a stand-in that refuses what a Durable Object
+  refuses, on every run of the unit suite: search conformance in both index
+  modes, the journal, `backfillFts` over a template scope, a declaration's fill
+  and a `backfillReach` listing, with literal prefixes of 70, 100 and 120 bytes
+  and a literal segment of 66 characters after a hole.
+
 ### Added — a b3nd node inside a SQLite-backed Durable Object
 
 New subpath `@bandeira-tech/b3nd-save/durable`. See `src/durable/README.md`.

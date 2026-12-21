@@ -200,6 +200,7 @@ import type { SqliteExecutor } from "../sqlite/mod.ts";
 import { upperBound } from "../template/template.ts";
 import { scopeReach } from "./reach.ts";
 import { answerEach, checkDeadline, type Slots } from "./deadline.ts";
+import type { SearchRefusal } from "./refusal.ts";
 import {
   answerPage,
   askedAfter,
@@ -794,6 +795,23 @@ export function ftsSearch(
   inner: ProtocolInterfaceNode,
   options: FtsSearchOptions,
 ): ProtocolInterfaceNode {
+  return gatedFtsSearch(inner, options, () => null);
+}
+
+/**
+ * `ftsSearch`, for a node that also knows whether its index is whole: one
+ * that composes the index with what fills it (`durableSearchNode`, whose
+ * follower sweeps). `standing` is asked once per read that holds a search,
+ * after every search is checked: the refusal it answers goes in every
+ * search's slot and the index is not asked; null, and the searches are
+ * answered. A search the node could never answer still refuses the whole
+ * read first.
+ */
+export function gatedFtsSearch(
+  inner: ProtocolInterfaceNode,
+  options: FtsSearchOptions,
+  standing: () => SearchRefusal | null,
+): ProtocolInterfaceNode {
   const index = openIndex(options, "ftsSearch");
   const deadlineMs = checkDeadline(options.deadlineMs, "ftsSearch");
   const { executor, scope, t, covers, changeFor, apply, ordersByCodePoint } =
@@ -1334,12 +1352,19 @@ export function ftsSearch(
       // each other search is answered in its own slot, or refused there,
       // within the deadline.
       const asks = locators.filter(isSearch).map(check);
-      const answers = asks.length === 0 ? [] : await answerEach(
-        "ftsSearch",
-        asks.length,
-        deadlineMs,
-        (slots) => answer(asks, slots),
-      );
+      // An index its node knows is not whole answers nothing: every
+      // search is refused, never answered from part of it.
+      const refusal = asks.length === 0 ? null : standing();
+      const answers: unknown[] = asks.length === 0
+        ? []
+        : refusal !== null
+        ? asks.map(() => refusal)
+        : await answerEach(
+          "ftsSearch",
+          asks.length,
+          deadlineMs,
+          (slots) => answer(asks, slots),
+        );
       const through = passed.length > 0 ? await inner.read<T>(passed) : [];
       let p = 0;
       let s = 0;

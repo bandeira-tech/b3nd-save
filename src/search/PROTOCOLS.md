@@ -166,13 +166,13 @@ A search slot holds one of two things:
 locator's slot only: a plain read's slot holds a record, and a record may look
 like anything.
 
-| `code`     | what happened                                                                       | `waitingOn`                                         | a reader                                                   |
-| ---------- | ----------------------------------------------------------------------------------- | --------------------------------------------------- | ---------------------------------------------------------- |
-| `deadline` | the node's `deadlineMs` passed before this search was answered                      | what it was waiting on (`Neo4j`, `FTS5`, the store) | shows the others' answers; may ask again                   |
-| `engine`   | the search engine failed: an error, a refused request, a layer that threw           | the engine (`Elasticsearch (index notes)`)          | shows the others' answers; may ask again later             |
-| `store`    | the node that holds the rows (for postings and scans, the index too) failed         | `the store`, or `the node behind`                   | shows the others' answers; may ask for URIs only meanwhile |
-| `unserved` | the index the search names (`x-search.index`) is not served here: never, or retired | absent                                              | asks under one the message says is served                  |
-| `filling`  | the index the search names is filling; it is never answered part-filled             | absent                                              | asks the version served meanwhile, or again later          |
+| `code`     | what happened                                                                                                                                                 | `waitingOn`                                                       | a reader                                                   |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- | ---------------------------------------------------------- |
+| `deadline` | the node's `deadlineMs` passed before this search was answered                                                                                                | what it was waiting on (`Neo4j`, `FTS5`, the store)               | shows the others' answers; may ask again                   |
+| `engine`   | the search engine failed: an error, a refused request, a layer that threw, a fill that failed                                                                 | the engine (`Elasticsearch (index notes)`), or `the index's fill` | shows the others' answers; may ask again later             |
+| `store`    | the node that holds the rows (for postings and scans, the index too) failed                                                                                   | `the store`, or `the node behind`                                 | shows the others' answers; may ask for URIs only meanwhile |
+| `unserved` | the index the search names (`x-search.index`) is not served here: never, or retired                                                                           | absent                                                            | asks under one the message says is served                  |
+| `filling`  | the index the search is answered from is filling (the one it names; a Durable Object node's own, while its follower sweeps); it is never answered part-filled | absent                                                            | asks the version served meanwhile, or again later          |
 
 `message` is for people: what happened, and, for `unserved` and `filling`, what
 the node does serve and how far the fill stands. Switch on `code`, never on

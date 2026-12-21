@@ -57,6 +57,13 @@
  * the follower has handed it on, moments after `receive` returns (the
  * nudge wakes it in the same object). `follower.caughtUp()` waits for it.
  *
+ * While the follower sweeps (the first time it runs, and whenever the
+ * journal let go of what it had not read), the index is not whole, and a
+ * search is not answered from part of it: it is refused in its slot, with
+ * `filling`, or with `engine` and the failure when the sweep is failing
+ * (`refusal.ts`). Once the sweep ends, a search is answered; what lags
+ * then is only the writes the follower has yet to hand on.
+ *
  * Every knob is the caller's. The records are bytes (`BYTES_ENTITY`): the
  * node stores what it is sent and reads no payload, except through the
  * protocol's `textOf`.
@@ -93,8 +100,10 @@ import {
   backfillFts,
   ftsSearch,
   type FtsSearchOptions,
+  gatedFtsSearch,
   provisionFtsSearch,
 } from "../search/fts5.ts";
+import { type SearchRefusal, searchRefusal } from "../search/refusal.ts";
 import {
   alreadyKept,
   type Follower,
@@ -306,12 +315,34 @@ export async function durableSearchNode(
     table: search.table,
     deadlineMs: search.deadlineMs,
   };
-  const searching = ftsSearch(reader, ftsOptions);
-
   const saved = executor.query(`SELECT position FROM "${positions}"`).rows[0];
   const position: FollowPosition | null = saved === undefined
     ? null
     : JSON.parse(String(saved.position));
+  // Whole from the start: it resumes a journal it has followed, and owes
+  // no sweep. Otherwise a sweep must begin and end first.
+  const resumed = position !== null && position.resume !== null &&
+    !position.sweeping;
+  /** Why the index cannot be searched now; null: it is whole. */
+  const unfilled = (): SearchRefusal | null => {
+    const lag = follower.lag();
+    if (!lag.sweeping && (resumed || lag.sweeps > 0)) return null;
+    if (lag.lastError !== null) {
+      return searchRefusal(
+        "engine",
+        `${who}: the index's fill failed, and it is not answered part-filled: ${lag.lastError}`,
+        "the index's fill",
+      );
+    }
+    return searchRefusal(
+      "filling",
+      `${who}: the index is filling (${lag.sweepRecords} records listed, at ${
+        lag.sweepMark ?? "the head"
+      }); it is answered once its fill completes, never part-filled`,
+    );
+  };
+  const searching = gatedFtsSearch(reader, ftsOptions, unfilled);
+
   const follower = followStore({
     store: reader,
     prefix: follow.prefix,

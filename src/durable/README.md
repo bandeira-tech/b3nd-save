@@ -42,6 +42,147 @@ synchronous, in-process SQLite, and a timer cannot fire while code runs. Whether
 deployed search is never cut by its deadline: it runs to its end, and the
 deadline's refusals measured below are local behaviour only.
 
+## Long addresses
+
+Durable Object SQLite takes a `LIKE` or `GLOB` pattern of at most 50 bytes, and
+refuses a longer one with `LIKE or GLOB pattern too complex`. The `workerd`
+suite asks the engine it runs on (50 for both, 51 refused), so a change of the
+cap shows there. Real addresses are longer: an account root of `u-` and 64 hex
+characters is 70 bytes and more before anything is under it.
+
+Checked in `workerd`, and on every run of the unit suite over a stand-in that
+refuses what a Durable Object refuses (`tests/helpers/durable-limits.ts`), with
+the corpus of `searchConformance` laid out under five shapes
+(`tests/durable/long.ts`): a literal prefix of 70, 100 and 120 bytes; a literal
+segment of 66 characters after the template's two holes
+(`…/{org}/{account}/u-<64 hex>/{id}`); and both at once.
+
+| check                                                               | prefix of 70, 100, 120 bytes | 66 characters after a hole: before | after |
+| ------------------------------------------------------------------- | ---------------------------- | ---------------------------------- | ----- |
+| `searchConformance`, index written in `receive`, `[]` and `[1,2,3]` | pass                         | pass                               | pass  |
+| `searchConformance`, index kept by the follower                     | pass                         | pass                               | pass  |
+| `observeConformance` over the journal (one per org, with the hole)  | pass                         | pass                               | pass  |
+| `backfillFts` over the template scope                               | pass                         | raised                             | pass  |
+| a declaration's fill (`declaredSearch`, `backfillFts`)              | pass                         | raised                             | pass  |
+| a listing by `backfillReach` over `coversReach`                     | pass                         | raised                             | pass  |
+| the follower's first sweep of that scope                            | answered `[]` meanwhile      | never ended; answered `[]`         | pass  |
+
+What was wrong, and what changed:
+
+- **A fill over a template with a long literal after a hole raised.** A fill
+  lists its reach as a prefix and a glob (`mutable://app/orgs/` and
+  `*/*/u-<64 hex>/**`), and `SqliteStore` sent the glob as one `LIKE` of 72
+  bytes. Now a `LIKE` body over 50 bytes is never sent as a pattern
+  (`src/sqlite/like.ts`): the statement keeps the range and the exact prefix
+  test, asks for each literal stretch of the body with
+  `instr(lower(substr(uri, length(?) + 1)), ?) > 0`, which takes text of any
+  length, and the store matches the rows that come back against the whole body
+  with the meaning `LIKE` gives it. A page is read a stretch of the walk at a
+  time until it is whole. The answer is what the `LIKE` answers on an engine
+  that takes it: a test compares the two over 20,000 random patterns.
+- **A search answered `[]` while the index filled.** A search during the
+  follower's sweep was answered from the part of the index filled so far; when
+  the sweep's listing was refused as above, the sweep never ended and every
+  search answered nothing, with the reason only in `follower.lag()`. Now a
+  search is refused in its slot while the index is not whole: `filling` while
+  the sweep runs, `engine` (waiting on `the index's fill`, with the failure in
+  the message) when it is failing. A node woken over a journal it has followed
+  owes no sweep and answers at once.
+- `SqliteStore.status()` found the store's tables with a `LIKE` made from the
+  table prefix, over the cap for a prefix past 41 bytes. It compares exactly
+  now.
+
+The search itself never sent a pattern: a template is matched in code against
+candidates found by `MATCH` and by ranges of URIs, and the index's scope is a
+hashed token.
+
+### Statements
+
+Every statement shape the records, the journal, the index and its fills send, as
+recorded over the checks above. The text is not a contract (`SqliteExecutor`);
+it is listed so that an operator whose executor reads or rewrites statements can
+check this version against it. `{records}` is `<table>_bytes_data`, `{index}`
+the index's table name.
+
+Records (`SqliteStore`):
+
+```sql
+INSERT INTO "{records}" (uri, "payload") VALUES (?, ?) ON CONFLICT(uri) DO UPDATE SET "payload" = excluded."payload", updated_at = datetime('now')
+DELETE FROM "{records}" WHERE uri = ?
+SELECT "payload" FROM "{records}" WHERE uri = ?
+-- A listing (ls, find). `uri >= ?` is `uri > ?` after a cursor; the columns are `uri` alone for format=uris.
+SELECT uri, "payload" FROM "{records}" WHERE uri >= ? AND uri < ? AND substr(uri, 1, length(?)) = ?
+  [AND instr(substr(uri, length(?) + 1), '/') = 0]         -- ls: direct children
+  [AND substr(uri, length(?) + 1) LIKE ? ESCAPE '\']       -- a glob of at most 50 bytes
+  [ORDER BY uri ASC|DESC] [LIMIT ? OFFSET ?]
+-- The same with a glob over 50 bytes: no LIKE; up to four literal stretches; read a stretch at a time.
+SELECT uri, "payload" FROM "{records}" WHERE uri >= ? AND uri < ? AND substr(uri, 1, length(?)) = ?
+  AND instr(lower(substr(uri, length(?) + 1)), ?) > 0 [AND uri > ?] ORDER BY uri ASC|DESC LIMIT ?
+SELECT COUNT(*) AS n FROM "{records}" WHERE …                -- count, the same clauses
+SELECT (char(255) < char(256) AND char(65535) < char(65536)) AS n       -- once per store
+SELECT (lower('ABCDEFGHIJKLMNOPQRSTUVWXYZ') = 'abcdefghijklmnopqrstuvwxyz') AS n  -- once, at the first long glob
+```
+
+Journal (`journalled`, in the write's transaction; tails are listings as above,
+`ls` with a cursor and a limit):
+
+```sql
+SELECT uri FROM "{records}" WHERE uri > ? AND uri <= ? ORDER BY uri DESC LIMIT 1
+INSERT INTO "{records}" (uri, "payload") VALUES (?, ?)[, (?, ?) …]      -- at most 100 values
+DELETE FROM "{records}" WHERE uri IN (?[, ? …])                          -- at retention
+```
+
+Index, written (`ftsSearch` on `receive`, `backfillFts`):
+
+```sql
+SELECT id, words FROM "{index}_docs" WHERE uri = ?
+INSERT INTO "{index}_docs" (uri, words) VALUES (?, ?)
+UPDATE "{index}_docs" SET words = ? WHERE id = ?
+DELETE FROM "{index}_docs" WHERE id = ?
+DELETE FROM "{index}_fts" WHERE rowid = ?
+INSERT INTO "{index}_fts" (rowid, words) SELECT id, ? FROM "{index}_docs" WHERE uri = ?
+SELECT id, uri, words FROM "{index}_docs" WHERE uri >=|> ? AND uri <|<= ?  -- a fill, beside each page it lists
+```
+
+Index, searched (`{q}`, `{id}` and `{n}` are numbers written into the text; one
+`SELECT * FROM (…)` per locator, joined by `UNION ALL`, 40 at most):
+
+```sql
+SELECT term, doc FROM "{index}_vocab" WHERE term >= ? AND term < ? LIMIT ?
+SELECT count(*) AS n FROM (SELECT rowid FROM "{index}_fts" WHERE "{index}_fts" MATCH ? LIMIT ?)
+SELECT rowid FROM "{index}_fts" WHERE "{index}_fts" MATCH ? LIMIT 1
+SELECT * FROM (SELECT {q} AS q, "{index}_fts".rowid AS id, d.uri AS uri, d.words AS words FROM "{index}_fts" JOIN "{index}_docs" d ON d.id = "{index}_fts".rowid WHERE "{index}_fts" MATCH ? AND "{index}_fts".rowid > {id} ORDER BY "{index}_fts".rowid LIMIT {n}) [UNION ALL …]
+SELECT * FROM (SELECT {q} AS q, uri, words FROM "{index}_docs" WHERE uri >=|> ? [AND uri < ?] ORDER BY uri LIMIT {n}) [UNION ALL …]
+-- x-order=relevance, one search at a time:
+SELECT "{index}_fts".rowid AS id, d.uri AS uri, d.words AS words FROM "{index}_fts" JOIN "{index}_docs" d ON d.id = "{index}_fts".rowid WHERE "{index}_fts" MATCH ? AND "{index}_fts".rowid > ? ORDER BY "{index}_fts".rowid LIMIT ?
+```
+
+The value bound to `MATCH` is an FTS5 expression of quoted words and a scope
+token (`"wdent"* AND "s1x2y3"`), never an address.
+
+Made and opened once (`provisionFtsSearch`, `provisionEntity`,
+`durableSearchNode`):
+
+```sql
+CREATE TABLE IF NOT EXISTS "{records}" (uri TEXT PRIMARY KEY, "payload" BLOB, created_at TEXT DEFAULT (datetime('now')), updated_at TEXT DEFAULT (datetime('now')))
+CREATE INDEX IF NOT EXISTS "idx_{records}_uri" ON "{records}" (uri)
+PRAGMA table_info("{records}")
+CREATE TABLE IF NOT EXISTS "{index}_docs" (id INTEGER PRIMARY KEY, uri TEXT NOT NULL UNIQUE, words TEXT NOT NULL)
+CREATE VIRTUAL TABLE IF NOT EXISTS "{index}_fts" USING fts5(words, content='', contentless_delete=1, detail=none[, prefix='2 3 4'], tokenize='unicode61 remove_diacritics 2')
+CREATE VIRTUAL TABLE IF NOT EXISTS "{index}_vocab" USING fts5vocab("{index}_fts", 'row')
+CREATE TABLE IF NOT EXISTS "{index}_layout" (version INTEGER NOT NULL)
+INSERT INTO "{index}_layout" (version) VALUES (?)
+SELECT version FROM "{index}_layout"
+SELECT name FROM sqlite_master WHERE name IN (?, ?)
+SELECT name, sql FROM sqlite_master WHERE name IN (?, ?)
+CREATE TABLE IF NOT EXISTS "{index}_follow" (id INTEGER PRIMARY KEY CHECK (id = 1), position TEXT NOT NULL)
+SELECT position FROM "{index}_follow"
+INSERT INTO "{index}_follow" (id, position) VALUES (1, ?) ON CONFLICT (id) DO UPDATE SET position = excluded.position
+-- status():
+SELECT 1
+SELECT name FROM sqlite_master WHERE type='table' AND substr(name, 1, length(?)) = ?
+```
+
 ## The adapter
 
 ```ts
@@ -78,6 +219,12 @@ Every knob is required: the journal's layout, entry, retention, page and poll;
 the index's scope, table, `textOf`, prefix lists and deadline; the follower's
 prefix, batch and retry.
 
+While the follower sweeps (the first time the node runs, and whenever the
+journal let go of entries it had not read), the index is not whole: a search is
+refused in its slot with `filling`, or with `engine` when the sweep is failing,
+and never answered from the part filled so far. A node woken over a journal it
+has followed owes no sweep and answers at once.
+
 A search finds a write once the follower has handed it on, moments after
 `receive` returns. `follower.caughtUp()` waits for it, but it waits for two idle
 looks of the journal, and with no write to nudge them they come at the poll: a
@@ -95,6 +242,7 @@ keeps the object awake.
 | `observeConformance` over the journal, in the object              | seeds 1–4, retention unbounded and 200  | pass   |
 | `observeConformance` from a Worker, through the object's RPC stub | seeds 1–3                               | pass   |
 | a search, a `status`, over the same stub                          | 3                                       | pass   |
+| the checks of [Long addresses](#long-addresses), five shapes      | 9 per shape                             | pass   |
 
 The first run found that a journalled write of more than about 30 records failed
 in the object ("too many SQL variables"): the journal's batched statements bound

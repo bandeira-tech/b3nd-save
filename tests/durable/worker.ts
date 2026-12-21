@@ -14,6 +14,11 @@
  *   - `/conformance/rpc` `{ seed, rounds, uris }`: the same check from the
  *     Worker, through the object's RPC stub: `receive`, `read` and
  *     `observe` cross the Durable Object boundary.
+ *   - `/long/cap` `{}`: the longest `LIKE` and `GLOB` pattern this SQLite
+ *     takes, found by asking.
+ *   - `/long/search`, `/long/fill`, `/long/journal`: the checks of
+ *     `long.ts` over long addresses, in a Durable Object, each with the
+ *     body that check takes.
  *   - `/bench/<name>/<method>` `[...args]`: a method of the `Bench` object
  *     named `<name>` (see `durable-bench.ts`).
  */
@@ -24,6 +29,7 @@ import { durableSearchNode } from "../../src/durable/mod.ts";
 import { searchConformance } from "../../src/search/conformance.ts";
 import { observeConformance } from "../../src/observe/conformance.ts";
 import { Bench } from "./durable-bench.ts";
+import { longFill, longJournal, longSearch } from "./long.ts";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -158,6 +164,39 @@ export class Conformance extends DurableObject {
       return { ok: false, error: String(e?.stack ?? e) };
     } finally {
       await d?.stop();
+    }
+  }
+
+  /**
+   * The longest pattern `LIKE` and `GLOB` take here, in bytes, and what
+   * the engine says of a longer one.
+   */
+  cap() {
+    const sql = this.ctx.storage.sql;
+    const refused = (op, n) => {
+      try {
+        sql.exec(`SELECT ('x' ${op} ?) AS n`, "a".repeat(n)).toArray();
+        return null;
+      } catch (e) {
+        return String(e?.message ?? e);
+      }
+    };
+    const most = (op) => {
+      let n = 1;
+      while (n < 1000 && refused(op, n + 1) === null) n++;
+      return n;
+    };
+    const like = most("LIKE");
+    return { like, glob: most("GLOB"), refusal: refused("LIKE", like + 1) };
+  }
+
+  /** A check of `long.ts`, over this object's storage. */
+  async long(check, body) {
+    try {
+      const run = { search: longSearch, fill: longFill, journal: longJournal };
+      return { ok: true, ...await run[check](this.ctx.storage, body) };
+    } catch (e) {
+      return { ok: false, error: String(e?.stack ?? e) };
     }
   }
 }
@@ -305,6 +344,12 @@ export default {
         } catch (e) {
           return json({ ok: false, error: String(e?.stack ?? e) });
         }
+      }
+      if (parts[0] === "long") {
+        const id = env.CONFORMANCE.idFromName(`long-${crypto.randomUUID()}`);
+        const stub = env.CONFORMANCE.get(id);
+        if (parts[1] === "cap") return json(await stub.cap());
+        return json(await stub.long(parts[1], body));
       }
       if (parts[0] === "bench" && parts.length === 3) {
         const stub = env.BENCH.get(env.BENCH.idFromName(parts[1]));
