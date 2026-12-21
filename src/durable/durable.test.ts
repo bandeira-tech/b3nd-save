@@ -6,7 +6,8 @@
  *     B3ND_WORKERD=/path/to/workerd deno test -A src/durable/durable.test.ts
  *
  * There it must pass `searchConformance` (each read once the follower is
- * caught up), `observeConformance` over its journal in the object, and
+ * caught up; with a `timeOf`, `x-order=recent` among its orders),
+ * `observeConformance` over its journal in the object, and
  * `observeConformance` from a Worker through the object's RPC stub.
  */
 
@@ -140,6 +141,7 @@ Deno.test("durable - every knob is required; none has a default", async () => {
       },
       search: {
         textOf: () => null,
+        timeOf: null,
         scope: ["mutable://app/"],
         table: "t_search",
         prefixes: [],
@@ -162,6 +164,7 @@ Deno.test("durable - every knob is required; none has a default", async () => {
         ["table"],
         ["journal", "retain"],
         ["journal", "poll"],
+        ["search", "timeOf"],
         ["search", "prefixes"],
         ["search", "deadlineMs"],
         ["follow", "batch"],
@@ -207,14 +210,26 @@ Deno.test({
         );
         return report as Record<string, unknown>;
       };
+      // With the check's timeOf: x-order=recent is answered, from an index
+      // that keeps times.
       for (const prefixes of [[], [1, 2, 3]]) {
         for (const seed of [1, 2, 3, 4, 5, 6]) {
           const { found } = await pass("/conformance/search", {
             seed,
             prefixes,
+            times: true,
           });
           assert((found as number) > 0, `seed ${seed} found something`);
         }
+      }
+      // With none: the index keeps no time, and recent is refused.
+      for (const seed of [1, 2]) {
+        const { found } = await pass("/conformance/search", {
+          seed,
+          prefixes: [],
+          times: false,
+        });
+        assert((found as number) > 0, `seed ${seed} found something`);
       }
       for (const seed of [1, 2, 3, 4]) {
         for (const retain of [1_000_000, 200]) {

@@ -150,7 +150,7 @@ async function measure(n: number) {
 
     // The follower's side: its own connection, the FTS index beside.
     const { executor, rows } = followerSide;
-    provisionFtsSearch(executor, "t_search", { prefixes: [] });
+    provisionFtsSearch(executor, "t_search", { prefixes: [], times: false });
     const reader = new SaveClient(
       mapToBytes,
       BYTES_ENTITY,
@@ -159,6 +159,7 @@ async function measure(n: number) {
     const options = {
       executor,
       textOf: jsonText,
+      timeOf: null,
       scope: [APP],
       table: "t_search",
       deadlineMs: 30_000,

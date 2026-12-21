@@ -10,7 +10,7 @@
  *       unnamed: "refuse",
  *       ledger,                        // where content hashes are kept
  *       layer: (below, d) =>
- *         ftsSearch(below, { executor, textOf: d.textOf, scope, table: tableFor(d.key), deadlineMs: 2_000 }),
+ *         ftsSearch(below, { executor, textOf: d.textOf, timeOf: d.timeOf, scope, table: tableFor(d.key), deadlineMs: 2_000 }),
  *     });
  *
  *     // An app is installed: its declaration gets an index of its own,
@@ -19,7 +19,7 @@
  *     let state;
  *     do {
  *       state = await node.fill(d.key, (from) =>
- *         backfillFts(records, { executor, textOf: d.textOf, scope, table: tableFor(d.key) },
+ *         backfillFts(records, { executor, textOf: d.textOf, timeOf: d.timeOf, scope, table: tableFor(d.key), deadlineMs: 2_000 },
  *           { from, budget: 500 }));
  *     } while (state.state === "filling");
  *

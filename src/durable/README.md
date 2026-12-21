@@ -17,7 +17,8 @@ is found by `sao*`, `coração` by `corac*`), prefix queries and contentless
 deletes work, and `searchConformance` passes in the object (below). Also seen
 there: `sqlite_version()` and `PRAGMA compile_options` are not authorized; a
 statement may bind at most 100 values; a `LIKE` pattern longer than about 50
-bytes is refused.
+bytes is refused; a compound `SELECT` of more than 5 terms is refused (see
+[what is not proven](#what-is-not-proven)).
 
 **In production, Cloudflare's documentation says so, and nothing here has
 checked it.** The SQL storage API page lists "FTS5 module for full-text search
@@ -75,8 +76,18 @@ for a single writer, the object itself:
   records; `status` adds the follower's lag.
 
 Every knob is required: the journal's layout, entry, retention, page and poll;
-the index's scope, table, `textOf`, prefix lists and deadline; the follower's
-prefix, batch and retry.
+the index's scope, table, `textOf`, `timeOf`, prefix lists and deadline; the
+follower's prefix, batch and retry.
+
+`search.timeOf` is the protocol's time of a record, or `null` for none. With
+one, the index is made to keep times and `read` answers `x-order=recent`
+([by order](#by-order)); with `null`, `recent` is refused. An object whose index
+was made before it had a `timeOf` keeps that index as it is: it answers in URI
+order and by `relevance`, refuses `recent`, and says so in `status()`. To have
+`recent` there, drop the index's tables (`{table}_docs`, `_fts`, `_vocab`,
+`_layout`) and the follower's saved position (`{table}_follow`) before the node
+is built; the node makes the index anew and the follower fills it from the
+records.
 
 A search finds a write once the follower has handed it on, moments after
 `receive` returns. `follower.caughtUp()` waits for it, but it waits for two idle
@@ -92,9 +103,13 @@ keeps the object awake.
 | check                                                             | runs                                    | result |
 | ----------------------------------------------------------------- | --------------------------------------- | ------ |
 | `searchConformance`, each read once the follower is caught up     | seeds 1–6, prefix lists `[]`, `[1,2,3]` | pass   |
+| the same with a `timeOf`: `x-order=recent` among its orders       | seeds 1–6, prefix lists `[]`, `[1,2,3]` | pass   |
 | `observeConformance` over the journal, in the object              | seeds 1–4, retention unbounded and 200  | pass   |
 | `observeConformance` from a Worker, through the object's RPC stub | seeds 1–3                               | pass   |
 | a search, a `status`, over the same stub                          | 3                                       | pass   |
+
+The first row is now two seeds without a `timeOf` (`recent` must be refused);
+the twelve runs with prefix lists carry one.
 
 The first run found that a journalled write of more than about 30 records failed
 in the object ("too many SQL variables"): the journal's batched statements bound
@@ -205,6 +220,94 @@ The follower's design costs four rows a write more than indexing in the same
 batch it hands on), and one more once the journal is full and each write deletes
 the oldest entry. Writes are billed at a thousand times reads.
 
+With the time kept (`timeOf`), rows written per record, one `receive` per
+record, against the same index without it (the time is not a word of the text
+either way):
+
+| mode                                          | new     | rewritten, words and time | the time alone | the words alone | deleted |
+| --------------------------------------------- | ------- | ------------------------- | -------------- | --------------- | ------- |
+| records and FTS5 in the same `receive`        | 6 → 7   | 4 → 5                     | 1 → 3          | 4 → 4           | 3 → 3   |
+| journal, follower, FTS5 (`durableSearchNode`) | 10 → 11 | 8 → 9                     | 5 → 7          | 8 → 8           | 7 → 7   |
+
+In batches of 200 a new record costs 9 → 10. The one row is the record's entry
+in the time index; its time is in the row the index already wrote. A rewrite
+that moves only the time writes that row and the entry, and leaves the FTS row;
+one that leaves the time names no time, and costs what it did. The database grew
+from 9.29 to 10.23 MB at 1× and from 45.8 to 50.2 MB at 5× (about 110 bytes a
+record: the scope token and the time, in the row and in the index beside the
+URI).
+
+### By order
+
+`B3ND_WORKERD=<binary> deno run -A tests/durable-measure.ts --phases=orders,timed-writes --places=5,20`.
+Rows only: nothing in this section is timed, so the machine's load does not bear
+on it.
+
+The objects' indexes keep times. A record's time is the day it carries (a note's
+`updated`, a task's `due`, an event's `date`); contacts and bookmarks carry
+none, 30% of the records. `scope` is the places, where the searches start
+(`mutable://app/places/{place}/`). One keystroke is one `read`, one locator per
+place, `limit=5`, `format=records`: in URI order, by `x-order=relevance` and by
+`x-order=recent`. Three words (a name, a word most records hold, a rarer one) at
+their first 1, 2 and 4 letters: `K`, `s`, `h`; `Ko`, `st`, `hu`; `Koun`, `stu`
+(the whole word), `husr`. Every order answered the same number of rows.
+
+Rows read per keystroke, the mean of the three words (the costliest in
+brackets), no prefix lists:
+
+| scale | places | letters | URI order     | relevance        | recent        |
+| ----- | ------ | ------- | ------------- | ---------------- | ------------- |
+| 1×    | 5      | 1       | 451 (451)     | 4,193 (5,412)    | 451 (451)     |
+| 1×    | 5      | 2       | 732 (1,041)   | 2,137 (5,126)    | 556 (627)     |
+| 1×    | 5      | 4       | 218 (451)     | 1,111 (3,131)    | 218 (451)     |
+| 1×    | 20     | 1       | 1,871 (2,191) | 16,772 (21,743)  | 1,711 (1,711) |
+| 1×    | 20     | 2       | 2,976 (3,840) | 8,649 (20,549)   | 2,144 (2,477) |
+| 1×    | 20     | 4       | 828 (1,711)   | 4,399 (12,489)   | 838 (1,711)   |
+| 5×    | 5      | 1       | 504 (611)     | 20,481 (26,418)  | 451 (451)     |
+| 5×    | 5      | 2       | 1,518 (2,211) | 10,818 (24,926)  | 568 (627)     |
+| 5×    | 5      | 4       | 622 (1,383)   | 7,306 (20,914)   | 652 (1,474)   |
+| 5×    | 20     | 1       | 2,084 (2,831) | 81,635 (105,787) | 1,711 (1,711) |
+| 5×    | 20     | 2       | 6,458 (9,231) | 42,912 (99,683)  | 2,474 (3,295) |
+| 5×    | 20     | 4       | 2,446 (5,488) | 29,221 (83,677)  | 2,598 (5,944) |
+
+With prefix lists `[1,2,3]` each figure is 31 rows lower where a vocabulary
+lookup is spared (1,680 for 1,711) and otherwise the same.
+
+`recent` costs what URI order costs, and less on two letters. `relevance` reads
+every candidate, so it grows with the records: 48 times `recent` on one letter
+at 5×. Where one read's rows go, 5×, 20 places (these counts include 16 rows for
+building the reader that was measured):
+
+| keystroke | order     | candidates (MATCH) | walk  | page's records | vocabulary, other | total   |
+| --------- | --------- | ------------------ | ----- | -------------- | ----------------- | ------- |
+| `s`       | URI       | 620                | 960   | 100            | 47                | 1,727   |
+| `s`       | relevance | 105,656            |       | 100            | 47                | 105,803 |
+| `s`       | recent    | 620                | 960   | 100            | 47                | 1,727   |
+| `Ko`      | URI       | 3,628              | 5,472 | 100            | 47                | 9,247   |
+| `Ko`      | relevance | 14,306             |       | 100            | 47                | 14,453  |
+| `Ko`      | recent    | 936                | 1,348 | 100            | 47                | 2,431   |
+| `Koun`    | URI       | 2,502              | 2,880 | 100            | 22                | 5,504   |
+| `Koun`    | relevance | 3,742              |       | 100            | 22                | 3,864   |
+| `Koun`    | recent    | 2,938              | 2,900 | 100            | 22                | 5,960   |
+| `husr`    | any       | 92                 | 0     | 45             | 17                | 154     |
+
+For URI order the walk is `_docs` by URI; for `recent` it is `_docs` through the
+time index, latest first. Either walk counts one row per record walked. On one
+letter both are done in their first round, which asks the engine for 16
+candidates and walks 48 records per place whatever the `limit`: the floor of 86
+rows a place is the same for both, and so is the lever (a first round sized from
+`limit`). A name of four letters (`Koun`) is the case where `relevance` is the
+cheapest: few records hold it, so reading all of them costs less than two sides
+doubling.
+
+**The scope decides what `recent` walks.** The same records with one scope entry
+above every place (`scope: ["mutable://app/places/"]`), where each record's time
+is filed under that one entry: `recent` read 10,617 / 5,836 / 3,715 rows at 1×
+and 11,018 / 18,414 / 6,130 at 5× (20 places; 1, 2, 4 letters), 2 to 7 times the
+figures above. Each place's walk then passes every other place's records, and
+stops only when the engine's side is done. URI order and `relevance` read the
+same either way.
+
 ### Memory and cold wake
 
 The `workerd` process's resident size, a fresh process, one object woken, one
@@ -230,4 +333,13 @@ isolate start and storage open there are not measured.
   process's resident size was measured).
 - Concurrency inside one object beyond four typists, and writes landing while
   typists search.
+- `recent` is measured in rows only. What its statements cost in time and CPU
+  beside URI order was not measured (the machine was shared while this was
+  written). It asks each locator alone, two statements a round.
+- One statement for a whole batch. Durable Object SQLite refused a compound
+  `SELECT` of more than 5 terms here ("too many terms in compound SELECT"), and
+  `ftsSearch` puts up to 40 locators in one (`BATCH_STATEMENT`). When that
+  statement fails each search is asked alone, so answers are right, but a read
+  of more than 5 locators runs a failed statement and then one per locator (20 a
+  side for the 20 places measured above). Not changed here.
 - D1.

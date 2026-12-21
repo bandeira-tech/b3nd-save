@@ -2,6 +2,57 @@
 
 ## Unreleased
 
+### Added — search: `x-order=recent` on FTS5
+
+`ftsSearch` answers `x-order=recent` (latest first by the protocol's `TimeOf`,
+records with no time last, ties by URI; paged with `cursor=<uri>&x-after=<key>`)
+from an index that keeps times. See `src/search/OPERATING.md`, "Latest first".
+
+- **`timeOf` is required** on `FtsSearchOptions` (`ftsSearch`, `backfillFts`):
+  the protocol's `TimeOf`, or `null` for none. **`times` is required** on
+  `FtsSchemaOptions` (`ftsSearchSchema`, `provisionFtsSearch`): `true` makes the
+  index keep each record's time, `false` keeps none. Neither has a default.
+- The time is kept in the record's row of `{table}_docs` (`scope`, `recency`)
+  and in one index over it (`{table}_recent`). A page is found by the engine's
+  candidates or by a walk of that index, whichever is done first, so `recent`
+  reads about what URI order reads: 1,711 rows a keystroke of one letter over 20
+  places at 40,000 records, where `relevance` reads 81,635.
+- Rows written on Durable Object SQLite: one more per new record, one more per
+  rewrite that moves words and time, two per rewrite that moves the time alone,
+  none otherwise.
+- Each record's time is filed under the scope entry it is in. Give `scope` as
+  the prefixes searches start at.
+- An index made before, or with `times: false`, is left as it is: it answers in
+  URI order and by `relevance`, and refuses `recent` (never answers it in
+  another order) until it is dropped, provisioned with `times: true` and filled
+  by `backfillFts`. An index that keeps times is marked `FTS_LAYOUT_TIMES` (3)
+  and refuses a node with no `timeOf`.
+- `durableSearchNode` takes `search.timeOf` (required; `null` for none).
+- `searchConformance` passes with `orders: ["relevance", "recent"]` through
+  `ftsSearch`, through `declaredSearch`, behind a follower, and through
+  `durableSearchNode` in `workerd`.
+
+```ts
+// Before
+provisionFtsSearch(executor, "t_search", { prefixes: [] });
+ftsSearch(records, { executor, textOf, scope, table, deadlineMs });
+
+// After: no time kept, as before
+provisionFtsSearch(executor, "t_search", { prefixes: [], times: false });
+ftsSearch(records, {
+  executor,
+  textOf,
+  timeOf: null,
+  scope,
+  table,
+  deadlineMs,
+});
+
+// After: x-order=recent
+provisionFtsSearch(executor, "t_search", { prefixes: [], times: true });
+ftsSearch(records, { executor, textOf, timeOf, scope, table, deadlineMs });
+```
+
 ### Added — search: the definition and the door, without the stores
 
 Two subpaths that import no store and nothing of Deno or Node, for a client and

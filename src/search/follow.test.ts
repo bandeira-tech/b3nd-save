@@ -61,7 +61,7 @@ import { compareUris, isSearch } from "./locator.ts";
 import { backfillNeo4j, neo4jSearch, provisionNeo4jSearch } from "./neo4j.ts";
 import { postingSearch } from "./posting-search.ts";
 import { backfillPostings, indexing, type PostingLayout } from "./postings.ts";
-import type { TextOf } from "./text.ts";
+import type { TextOf, TimeOf } from "./text.ts";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -787,6 +787,7 @@ function assertBothSides(marks: (string | null)[], touched: string[]) {
 
 type MakeRig = (
   textOf: TextOf,
+  timeOf: TimeOf,
 ) => Promise<Rig & { close?: () => Promise<void> | void }>;
 
 /**
@@ -837,8 +838,8 @@ async function checkStrategy(
     let fleet: Fleet | undefined;
     const { found } = await thenTearDown(
       () =>
-        searchConformance(async (textOf) => {
-          rig = await make(textOf);
+        searchConformance(async (textOf, timeOf) => {
+          rig = await make(textOf, timeOf);
           const f = followed(rig, batch.live);
           fleet = f.fleet;
           return f.subject;
@@ -858,8 +859,8 @@ async function checkStrategy(
     let fleet: Fleet | undefined;
     await thenTearDown(
       () =>
-        searchConformance(async (textOf) => {
-          rig = await make(textOf);
+        searchConformance(async (textOf, timeOf) => {
+          rig = await make(textOf, timeOf);
           const r = restarted(
             rig,
             mode === "sweep" ? batch.sweep : batch.live,
@@ -920,16 +921,17 @@ function executorOf(db: Database): SqliteExecutor {
 
 const APP = "mutable://app/";
 
-const fts5Rig: MakeRig = async (textOf) => {
+const fts5Rig: MakeRig = async (textOf, timeOf) => {
   const db = new Database(":memory:");
   const executor = executorOf(db);
   const sqlite = new SqliteStore("t", executor);
   await sqlite.provisionEntity(sqlite.entitySupport(BYTES_ENTITY));
-  provisionFtsSearch(executor, "t_search", { prefixes: [] });
+  provisionFtsSearch(executor, "t_search", { prefixes: [], times: true });
   const store = new SaveClient(mapToBytes, BYTES_ENTITY, sqlite);
   const options = {
     executor,
     textOf,
+    timeOf,
     scope: [APP],
     table: "t_search",
     deadlineMs: 30_000,
@@ -976,6 +978,7 @@ const postingsRig: MakeRig = async (textOf) => {
 Deno.test("follow - FTS5 kept in step: while writing, and across a stop", async () => {
   await checkStrategy("fts5", fts5Rig, [1, 2, 3], { live: 16, sweep: 5 }, [
     "relevance",
+    "recent",
   ]);
 });
 
@@ -995,12 +998,12 @@ Deno.test("follow - postings kept in step: while writing, and across a stop", as
 const JOURNAL_OF_APP = "mutable://ops/journal/app/";
 
 function fts5JournalRig(retain: number): MakeRig {
-  return async (textOf) => {
+  return async (textOf, timeOf) => {
     const db = new Database(":memory:");
     const executor = executorOf(db);
     const sqlite = new SqliteStore("t", executor);
     await sqlite.provisionEntity(sqlite.entitySupport(BYTES_ENTITY));
-    provisionFtsSearch(executor, "t_search", { prefixes: [] });
+    provisionFtsSearch(executor, "t_search", { prefixes: [], times: true });
     const kept = journalled(sqlite, {
       journals: [{ scope: APP, prefix: JOURNAL_OF_APP }],
       entry: journalEntry,
@@ -1024,6 +1027,7 @@ function fts5JournalRig(retain: number): MakeRig {
     const options = {
       executor,
       textOf,
+      timeOf,
       scope: [APP],
       table: "t_search",
       deadlineMs: 30_000,
@@ -1091,7 +1095,7 @@ Deno.test("follow journal - FTS5 kept in step: two writers, a reader, across sto
     fts5JournalRig(100_000),
     [1, 2, 3],
     { live: 16, sweep: 5 },
-    ["relevance"],
+    ["relevance", "recent"],
     ["drain", "sweep", "tail"],
   );
   await checkStrategy(
@@ -1099,7 +1103,7 @@ Deno.test("follow journal - FTS5 kept in step: two writers, a reader, across sto
     fts5JournalRig(3),
     [],
     { live: 16, sweep: 5 },
-    ["relevance"],
+    ["relevance", "recent"],
     ["compacted"],
     1,
   );

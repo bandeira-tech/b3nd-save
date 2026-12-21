@@ -108,12 +108,15 @@ const executor: SqliteExecutor = {
 const store = new SqliteStore("t", executor);
 await store.provisionEntity(store.entitySupport(BYTES_ENTITY));
 // Once, by whoever owns the db. `prefixes`: search-word lengths kept as
-// prefix lists (see "Short searches" below); `[]` keeps none.
-provisionFtsSearch(executor, "t_search", { prefixes: [1, 2, 3] });
+// prefix lists (see "Short searches" below); `[]` keeps none. `times`:
+// whether the index keeps each record's time (see "Latest first" below).
+provisionFtsSearch(executor, "t_search", { prefixes: [1, 2, 3], times: false });
 
 const options: FtsSearchOptions = {
   executor,
   textOf: jsonText,
+  // The protocol's time of a record, for x-order=recent; null: none.
+  timeOf: null,
   table: "t_search",
   // What is indexed, and what may be searched: prefixes, or templates whose
   // holes are whole segments.
@@ -203,18 +206,84 @@ the fixture a rerun that wrote nothing read about 29,500 rows. Run it again only
 to repair an index you know is out of step (see
 [When the index and the records disagree](#when-the-index-and-the-records-disagree)).
 
+### Latest first
+
+`x-order=recent` orders matches by the protocol's time, latest first.
+`ftsSearch` answers it when two things are so, and refuses it otherwise:
+
+- the node has a `timeOf` (see [`PROTOCOLS.md`](PROTOCOLS.md#a-protocols-time));
+- the index was made with `times: true`, so it holds a time for every record.
+
+```ts
+provisionFtsSearch(executor, "t_search", { prefixes: [1, 2, 3], times: true });
+const node = ftsSearch(records, { ...options, timeOf: noteTime });
+
+await node.read([
+  "mutable://app/orgs/o/u1/notes/{id}?search=de&x-order=recent&limit=5",
+]);
+```
+
+The time is kept in the record's row of `{table}_docs` and in one index over it,
+`{table}_recent`, ordered by scope entry, then latest first, then URI. A page is
+found both ways at once, a round at a time, as a page in URI order is: the
+engine's candidates (cheap for a word few records hold), and a walk of that
+index that checks each record's words and stops at `limit + 1` matches (cheap
+for a word most hold, which is what one or two letters are). So `recent` costs
+about what URI order costs, not what `relevance` costs. Measured in a Durable
+Object: [`../durable/README.md`](../durable/README.md#by-order).
+
+What it costs to keep, in rows written on Durable Object SQLite: one more per
+new record; one more for a rewrite that moves the words and the time; two for a
+rewrite that moves the time alone; none for a rewrite that leaves the time, or
+for a delete.
+
+**Give `scope` as the prefixes searches start at.** Each record's time is filed
+under the scope entry it is in, once, whatever its depth. A search that starts
+at an entry's own prefix (`scope: ["mutable://app/orgs/{org}/{account}/"]`, a
+search under `mutable://app/orgs/o/u1/`) walks that entry's records only. One
+that starts deeper (`…/u1/notes/`) walks the entry's records past those outside
+its folder. With one entry above everything (`scope: ["mutable://app/"]`) every
+`recent` search walks every record of the node, latest first, until it has its
+page or the engine's side is done: 2 to 7 times the rows on the measure above.
+
+**An index made before, or made with `times: false`, holds no time.** Given a
+`timeOf`, the node still answers from it in URI order and by `relevance`, and
+refuses `x-order=recent` (`SearchError`, a 400) instead of answering in an order
+it cannot know; `status()` says so. `times` is asked of a new index only, so
+provisioning again does not change it. To have `recent`:
+
+1. drop `{table}_docs`, `{table}_fts`, `{table}_vocab` and `{table}_layout`;
+2. call `provisionFtsSearch(executor, table, { prefixes, times: true })`;
+3. fill it with `backfillFts`, a budget at a time, with the `timeOf` in its
+   options.
+
+An index that keeps times is marked `FTS_LAYOUT_TIMES` (3), and refuses a node
+with no `timeOf`, which would write records with no time. Code from before times
+were kept refuses it too (it reads layout 2 only), for the same reason. Changing
+a `timeOf` is like changing a `textOf`: records keep the time they were indexed
+with until they are written again, or until `backfillFts` runs over the scope,
+which rewrites each time that differs and nothing else. Changing `scope` is
+another matter: the entry a record is filed under, like its scope tokens, is
+written when the record is first indexed and not again, so an index whose scope
+changed is dropped and filled anew.
+
+A time is any finite number. The index keeps it as text that orders as the
+numbers do (`recencyOf`), since not every SQLite driver binds a large whole
+number as it is: 1e21 is kept exactly.
+
 ### When the layout changes
 
-What the index's rows mean is versioned by `FTS_LAYOUT` (now 2), kept in
-`{table}_layout`. An index written by another layout is refused, not searched:
-both `ftsSearch` and `backfillFts` throw
-`…has layout none, this code reads layout 2; drop its tables, provision again and fill it with backfillFts`.
+What the index's rows mean is versioned, and the version is kept in
+`{table}_layout`: `FTS_LAYOUT` (2), or `FTS_LAYOUT_TIMES` (3) for an index that
+keeps times. An index written by another layout is refused, not searched: both
+`ftsSearch` and `backfillFts` throw
+`…has layout none, this code reads layout 2 and, with times, 3; drop its tables, provision again and fill it with backfillFts`.
 It would otherwise answer "nothing found" for records it holds.
 
 To move an index to a new layout:
 
-1. drop `{table}_docs`, `{table}_fts` and `{table}_layout`;
-2. call `provisionFtsSearch(executor, table, { prefixes })`;
+1. drop `{table}_docs`, `{table}_fts`, `{table}_vocab` and `{table}_layout`;
+2. call `provisionFtsSearch(executor, table, { prefixes, times })`;
 3. fill it with `backfillFts`, a budget at a time.
 
 `provisionFtsSearch` never marks an index it did not make: an older index (docs
@@ -836,7 +905,9 @@ What to know before running one:
   ([README](README.md#every-member-as-large-as-the-tenant)).
 - **A ranked search reads every match in scope.** URI order stops at
   `limit + 1`; `relevance` and `recent` score or sort every match first. A dense
-  word costs what its matches cost, whatever the `limit`.
+  word costs what its matches cost, whatever the `limit`. (FTS5's `recent` is
+  the exception: it walks an index kept in that order; see
+  [Latest first](#latest-first).)
 - **`page` and `deadlineMs` are required.** `page` is how many hits a search
   asks the engine for per round (the measures here ran 256; Elasticsearch takes
   at most 10,000). `deadlineMs` bounds a read; see below.
@@ -1021,7 +1092,9 @@ wants a miss and a wall to read alike maps its own refusals to an empty answer.
 
 - Ranked orders beyond `relevance` and `recent`: "nearest in time to a moment"
   for events is not built (see [`README.md`](README.md#another-order-later)).
-- `recent` on FTS5: the index keeps no time, so `ftsSearch` refuses it.
+- `recent` from an FTS5 index made without times: refused until the index is
+  dropped, made again with `times: true` and filled (see
+  [Latest first](#latest-first)).
 - `recent` on postings, and `relevance`: refused; postings are read in URI order
   and keep no key.
 - A ranked search cannot stop early: every node reads every match in scope

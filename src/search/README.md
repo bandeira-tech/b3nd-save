@@ -146,7 +146,9 @@ Each of these answers searches and nothing else, all held to the same check
   SQLite seam is synchronous: a statement running is not stopped, none starts
   past it). `backfillFts` fills an index from what the node already holds, a
   budget at a time, reading only what its scope's templates can name. An index
-  made by another layout is refused, not searched.
+  made by another layout is refused, not searched. Made with `times: true`, it
+  also keeps each record's time (`timeOf`) and answers `x-order=recent` by
+  walking an index kept latest first.
 - **postings** (`indexing` + `postingSearch`, `postings.ts`,
   `posting-search.ts`): an index kept as plain outputs under a root of its own,
   read by seeking through posting lists over ordered keys. It runs on any store
@@ -238,13 +240,13 @@ A key is a function of the row's own record and the search, and of nothing else.
 
 ### What each node computes
 
-| node                  | relevance                                                                                                                    | recent                                                            | reads per ranked page                                         |
-| --------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- | ------------------------------------------------------------- |
-| `searchable` (scan)   | `relevance` over `words(textOf(…))`: the reference                                                                           | `timeOf` of each row read, with `timeOf` given                    | the whole region, even behind `ordered: true`                 |
-| `ftsSearch`           | `relevance` over the words its side table keeps, scored here; FTS5's `bm25()` is not used                                    | refused: the index keeps no time                                  | every candidate FTS5 hands back for the words and scope token |
-| `elasticsearchSearch` | the same number in the engine: a `constant_score` of 4096 per whole word, plus a `brevity` field kept at write time; no BM25 | a `time` field (double) kept from `timeOf`, then docs without one | every doc matching the scope filter and word prefixes         |
-| `neo4jSearch`         | the same number in Cypher, from the doc's `words` list                                                                       | a `time` property kept from `timeOf`, then docs without one       | every match, from the rarest word or a walk of the range      |
-| `postingSearch`       | refused                                                                                                                      | refused                                                           | (postings are read in URI order only)                         |
+| node                  | relevance                                                                                                                    | recent                                                            | reads per ranked page                                             |
+| --------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- | ----------------------------------------------------------------- |
+| `searchable` (scan)   | `relevance` over `words(textOf(…))`: the reference                                                                           | `timeOf` of each row read, with `timeOf` given                    | the whole region, even behind `ordered: true`                     |
+| `ftsSearch`           | `relevance` over the words its side table keeps, scored here; FTS5's `bm25()` is not used                                    | the time kept from `timeOf` in an index made with `times: true`   | relevance: every candidate; recent: a walk that stops at the page |
+| `elasticsearchSearch` | the same number in the engine: a `constant_score` of 4096 per whole word, plus a `brevity` field kept at write time; no BM25 | a `time` field (double) kept from `timeOf`, then docs without one | every doc matching the scope filter and word prefixes             |
+| `neo4jSearch`         | the same number in Cypher, from the doc's `words` list                                                                       | a `time` property kept from `timeOf`, then docs without one       | every match, from the rarest word or a walk of the range          |
+| `postingSearch`       | refused                                                                                                                      | refused                                                           | (postings are read in URI order only)                             |
 
 No engine's own relevance is used, because none is a function of the record
 alone. BM25 (Elasticsearch, FTS5's `bm25()`) weighs a word by how many records
@@ -428,6 +430,16 @@ order.
 
 Wall times are a local container on one virtual machine; compare rows within a
 table, not across them.
+
+FTS5 was measured inside a Durable Object, in rows read
+([`../durable/README.md`](../durable/README.md#by-order)): 40,000 records in 20
+places, one read with a locator per place, `limit=5`. A keystroke of one letter
+read 2,084 rows in URI order, 81,635 by `relevance` and 1,711 by `recent`; of
+two letters, 6,458, 42,912 and 2,474. `relevance` reads every candidate, as on
+the other engines. `recent` does not: the index keeps each record's time in an
+index of its own, latest first under each scope entry, and a page is found by
+walking it until it is full, or by the engine when few records hold the word.
+Keeping the time costs one row written per new record.
 
 ### Omnibar
 

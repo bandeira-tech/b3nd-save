@@ -74,7 +74,12 @@ know would be keeping a different contract from the one written.
 - `textOf`, the `TextOf` every strategy already takes;
 - `timeOf`, the `TimeOf` (`(uri, payload) => number | null`) the ranking seam
   takes, or `null` when the declaration names no `time`. A null `timeOf` makes
-  the operator choose, instead of getting a function that always answers null;
+  the operator choose, instead of getting a function that always answers null.
+  `ftsSearch` takes it as it is (`timeOf: d.timeOf`), and its index is made to
+  keep times when there is one
+  (`provisionFtsSearch(…, { prefixes, times: d.timeOf !== null })`): a
+  declaration that names a `time` answers `x-order=recent`, one that names none
+  refuses it;
 - `covers(uri)`.
 
 Uncovered URIs, excluded siblings, and payloads that fail to decode have no text
@@ -289,7 +294,7 @@ written at a new URI. The old version is left in place.
    keeps answering exactly as before. New writes reach both indexes from then
    on.
 2. The operator fills v2 from what the store holds, a run at a time:
-   `await node.fill("app-a.notes@2", (from) => backfillFts(records, { …, textOf: v2.textOf, table: … }, { from, budget: 500 }))`,
+   `await node.fill("app-a.notes@2", (from) => backfillFts(records, { …, textOf: v2.textOf, timeOf: v2.timeOf, table: … }, { from, budget: 500 }))`,
    until a run answers `mark: null`. Then v2 is served.
 3. Readers move to `x-search.index=app-a.notes@2` at their own pace. Old and new
    are served side by side, and each answers under its own contract.

@@ -13,6 +13,10 @@
  *   - `follow`: `durableSearchNode`: records, journal, and a follower that
  *     keeps the FTS5 index.
  *
+ * A configuration also names what a record says (`text`), its time or
+ * none (`time`: with one the index keeps times and answers
+ * `x-order=recent`), and the index's `scope`.
+ *
  * Bundled with `worker.ts`; not type-checked by Deno.
  */
 
@@ -41,11 +45,43 @@ const decoder = new TextDecoder();
 const JOURNAL = "mutable://ops/journal/bench/";
 const journals = (root) => [{ scope: root, prefix: JOURNAL }];
 
+const valueOf = (payload) => {
+  if (!(payload instanceof Uint8Array)) return payload;
+  try {
+    return JSON.parse(decoder.decode(payload));
+  } catch {
+    return undefined;
+  }
+};
+
+/** JSON text, a write test's time (`at`) left out: a time is not text. */
+const prose = (uri, payload) => {
+  const value = valueOf(payload);
+  if (value === null || typeof value !== "object") return jsonText(uri, value);
+  const { at: _at, ...rest } = value;
+  return jsonText(uri, rest);
+};
+
 /**
  * What a record says, by the name a configuration gives (`config.text`).
  * A Worker that bundles this object may add its own.
  */
-export const TEXTS = { json: jsonText };
+export const TEXTS = { json: jsonText, prose };
+
+/**
+ * A record's time, by the name a configuration gives (`config.time`; null:
+ * none): a write test's `at`, else the day a fixture record carries
+ * (`updated`, `due`, `date`). Contacts and bookmarks carry none.
+ */
+export const TIMES = {
+  dated: (_uri, payload) => {
+    const value = valueOf(payload);
+    if (typeof value?.at === "number") return value.at;
+    const day = value?.updated ?? value?.due ?? value?.date;
+    const time = typeof day === "string" ? Date.parse(day) : NaN;
+    return Number.isFinite(time) ? time : null;
+  },
+};
 const journalEntry = (change) => ({
   payload: encoder.encode(JSON.stringify({ uri: change.uri, op: change.op })),
 });
@@ -121,7 +157,8 @@ export class Bench extends DurableObject {
         },
         search: {
           textOf: TEXTS[c.text],
-          scope: [this.#config.root],
+          timeOf: this.#timeOf(),
+          scope: c.scope,
           table: SEARCH_TABLE,
           prefixes: c.prefixes,
           deadlineMs: 2_000,
@@ -148,16 +185,30 @@ export class Bench extends DurableObject {
     const client = new SaveClient(mapToBytes, BYTES_ENTITY, store);
     let node = client;
     if (c.mode === "inline") {
-      provisionFtsSearch(executor, SEARCH_TABLE, { prefixes: c.prefixes });
-      node = ftsSearch(client, {
-        executor,
-        textOf: TEXTS[this.#config.text],
-        scope: [this.#config.root],
-        table: SEARCH_TABLE,
-        deadlineMs: 2_000,
+      provisionFtsSearch(executor, SEARCH_TABLE, {
+        prefixes: c.prefixes,
+        times: c.time !== null,
       });
+      node = ftsSearch(client, this.#searchOptions(executor, 2_000));
     }
     this.#built = { node, executor, follower: null };
+  }
+
+  /** The configuration's `TimeOf`, or none. */
+  #timeOf() {
+    return this.#config.time === null ? null : TIMES[this.#config.time];
+  }
+
+  /** What `ftsSearch` takes, over `executor`, as this object is set up. */
+  #searchOptions(executor, deadlineMs) {
+    return {
+      executor,
+      textOf: TEXTS[this.#config.text],
+      timeOf: this.#timeOf(),
+      scope: this.#config.scope,
+      table: SEARCH_TABLE,
+      deadlineMs,
+    };
   }
 
   /** A reader of the index with its own deadline, over the same tables. */
@@ -170,13 +221,7 @@ export class Bench extends DurableObject {
         BYTES_ENTITY,
         new SqliteStore(TABLE, executor),
       );
-      r = ftsSearch(records, {
-        executor,
-        textOf: TEXTS[this.#config.text],
-        scope: [this.#config.root],
-        table: SEARCH_TABLE,
-        deadlineMs,
-      });
+      r = ftsSearch(records, this.#searchOptions(executor, deadlineMs));
       this.#readers.set(deadlineMs, r);
     }
     return r;
@@ -215,6 +260,12 @@ export class Bench extends DurableObject {
   async open(config) {
     if (typeof TEXTS[config?.text] !== "function") {
       throw new Error(`open: config.text names no TextOf: ${config?.text}`);
+    }
+    if (config.time !== null && typeof TIMES[config.time] !== "function") {
+      throw new Error(`open: config.time names no TimeOf: ${config.time}`);
+    }
+    if (!Array.isArray(config.scope)) {
+      throw new Error("open: config.scope is the index's scope");
     }
     if (this.#config === null) {
       this.ctx.storage.sql.exec(
@@ -271,8 +322,12 @@ export class Bench extends DurableObject {
    * Rows per record write: `n` new records, then each rewritten with new
    * words, then each deleted, one `receive` per record. Behind a follower
    * each write is followed until the index holds it, and that work counts.
+   *
+   * With `timed`, each record carries a time (`at`), the rewrite moves
+   * both its words and its time, and two more phases follow it: the time
+   * moved alone (`retime`), then the words alone (`reword`).
    */
-  async writeCost({ n }) {
+  async writeCost({ n, timed }) {
     const place = `${this.#config.root}w${
       crypto.randomUUID().slice(0, 8)
     }/notes/`;
@@ -294,14 +349,21 @@ export class Bench extends DurableObject {
         statements: c.statements / n,
       };
     };
-    const text = (i, k) => ({
+    const text = (i, k, t) => ({
       title: `write test ${k} ${i}`,
       body: `alpha${k}x${i} bravo${k} charlie${i % 7}`,
+      ...(timed ? { at: 1_000_000 + t * 1_000 + i } : {}),
     });
-    const create = await phase((i) => one(`${place}${i}`, text(i, 1)));
-    const rewrite = await phase((i) => one(`${place}${i}`, text(i, 2)));
+    const create = await phase((i) => one(`${place}${i}`, text(i, 1, 1)));
+    const rewrite = await phase((i) => one(`${place}${i}`, text(i, 2, 2)));
+    const more = timed
+      ? {
+        retime: await phase((i) => one(`${place}${i}`, text(i, 2, 3))),
+        reword: await phase((i) => one(`${place}${i}`, text(i, 3, 3))),
+      }
+      : {};
     const remove = await phase((i) => one(`${place}${i}`, null));
-    return { create, rewrite, remove };
+    return { create, rewrite, ...more, remove };
   }
 
   /** One keystroke's read: every locator of `locators` in one `read`. */
@@ -398,6 +460,8 @@ export class Bench extends DurableObject {
           ? "fts5: candidates (MATCH)"
           : /_vocab"/.test(sql)
           ? "fts5: vocabulary"
+          : / INDEXED BY /.test(sql)
+          ? "walk: _docs by the time index"
           : /_docs"/.test(sql)
           ? "walk: _docs in URI order"
           : /_bytes_data"/.test(sql)
@@ -413,13 +477,7 @@ export class Bench extends DurableObject {
         BYTES_ENTITY,
         new SqliteStore(TABLE, labelled),
       ),
-      {
-        executor: labelled,
-        textOf: TEXTS[this.#config.text],
-        scope: [this.#config.root],
-        table: SEARCH_TABLE,
-        deadlineMs: 10_000,
-      },
+      this.#searchOptions(labelled, 10_000),
     );
     const answers = await reader.read(locators);
     let rows = 0;
@@ -438,11 +496,22 @@ export class Bench extends DurableObject {
         return null;
       }
     };
+    const bytes = (t, column) => {
+      try {
+        return sql.exec(`SELECT sum(length(${column})) AS n FROM "${t}"`)
+          .one().n;
+      } catch {
+        return null;
+      }
+    };
     return {
       config: this.#config,
       databaseSize: sql.databaseSize,
       records: count(`${TABLE}_bytes_data`),
       indexed: count(`${SEARCH_TABLE}_docs`),
+      vocabulary: count(`${SEARCH_TABLE}_vocab`),
+      ftsBytes: bytes(`${SEARCH_TABLE}_fts_data`, "block"),
+      wordsBytes: bytes(`${SEARCH_TABLE}_docs`, "words"),
       wake: this.#wake,
       lag: this.#built?.follower?.lag() ?? null,
     };

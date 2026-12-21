@@ -6,9 +6,11 @@
  *
  * Routes (POST, JSON in and out):
  *
- *   - `/conformance/search` `{ seed, prefixes }`: `searchConformance` in a
- *     Durable Object, over the node's `receive` and `read`, each read once
- *     the follower is caught up.
+ *   - `/conformance/search` `{ seed, prefixes, times }`: `searchConformance`
+ *     in a Durable Object, over the node's `receive` and `read`, each read
+ *     once the follower is caught up. With `times` the node is given the
+ *     check's `timeOf` and must answer `x-order=recent`; without, it has
+ *     none and must refuse it.
  *   - `/conformance/observe` `{ seed, rounds, uris, retain }`:
  *     `observeConformance` over the node's journal, in the object.
  *   - `/conformance/rpc` `{ seed, rounds, uris }`: the same check from the
@@ -43,7 +45,7 @@ const changeOf = ([, payload]) => JSON.parse(decoder.decode(payload)).uri;
 let made = 0;
 
 /** A node over fresh tables of this object's database. */
-function fresh(ctx, textOf, prefixes, poll) {
+function fresh(ctx, textOf, timeOf, prefixes, poll) {
   const n = ++made;
   return durableSearchNode({
     storage: ctx.storage,
@@ -59,6 +61,7 @@ function fresh(ctx, textOf, prefixes, poll) {
     },
     search: {
       textOf,
+      timeOf,
       scope: [APP],
       table: `c${n}_search`,
       prefixes,
@@ -80,11 +83,17 @@ async function put(node, changes) {
 
 /** Runs the checks inside one object, over its own database. */
 export class Conformance extends DurableObject {
-  async search({ seed, prefixes }) {
+  async search({ seed, prefixes, times }) {
     const nodes = [];
     try {
-      const report = await searchConformance(async (textOf) => {
-        const d = await fresh(this.ctx, textOf, prefixes, 5);
+      const report = await searchConformance(async (textOf, timeOf) => {
+        const d = await fresh(
+          this.ctx,
+          textOf,
+          times ? timeOf : null,
+          prefixes,
+          5,
+        );
         nodes.push(d);
         return {
           // The node keeps bytes: values are written as JSON, as the
@@ -106,7 +115,11 @@ export class Conformance extends DurableObject {
             return d.node.read(locators);
           },
         };
-      }, { seed, globs: true, orders: ["relevance"] });
+      }, {
+        seed,
+        globs: true,
+        orders: times ? ["relevance", "recent"] : ["relevance"],
+      });
       return { ok: true, ...report };
     } catch (e) {
       return { ok: false, error: String(e?.stack ?? e) };
@@ -135,6 +148,7 @@ export class Conformance extends DurableObject {
           },
           search: {
             textOf: (_uri, payload) => text(payload),
+            timeOf: null,
             scope: [APP],
             table: `o${n}_search`,
             prefixes: [],
@@ -200,6 +214,7 @@ export class Node extends DurableObject {
       },
       search: {
         textOf: (_uri, payload) => text(payload),
+        timeOf: null,
         scope: [APP],
         table: "n_search",
         prefixes: [],

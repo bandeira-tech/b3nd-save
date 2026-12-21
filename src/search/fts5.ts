@@ -4,10 +4,11 @@
  * Durable Object SQLite carry. It is a node in front of the node that keeps
  * the records:
  *
- *     provisionFtsSearch(executor, "notes_search", { prefixes: [1, 2, 3] });
+ *     provisionFtsSearch(executor, "notes_search", { prefixes: [1, 2, 3], times: false });
  *     const node = ftsSearch(inner, {
  *       executor,
  *       textOf: jsonText,
+ *       timeOf: null,
  *       scope: ["mutable://app/orgs/"],
  *       table: "notes_search",
  *       deadlineMs: 2_000,
@@ -52,6 +53,55 @@
  * them, so every rewrite and every delete read the whole index (10,000 rows
  * for 10,000 records, measured on Durable Object SQLite). The side table
  * costs one more row written per record and makes those lookups one row.
+ *
+ * ## Times
+ *
+ * An index made with `times: true` also keeps each record's time, the
+ * protocol's `timeOf`, which `x-order=recent` orders by. It is kept in the
+ * record's row of `{table}_docs`, in two more columns, and in one index
+ * over them, `{table}_recent (scope, recency, uri)`:
+ *
+ *   - `scope`: the token of the scope entry the record is under (`base`);
+ *   - `recency`: the time as sixteen hex digits that order as minus the
+ *     time does, so that ascending is latest first; `z`, which comes after
+ *     them all, for a record with no time (`recencyOf`).
+ *
+ * So the index, read forward under one scope entry, is that entry's
+ * records in the order `recent` answers in: latest first, then those with
+ * no time, ties by URI. A cursor is a place in it, found by one seek.
+ *
+ * The time is text, not a number, so that it is kept exactly whatever the
+ * driver: a time is any finite number, and a driver that binds a whole
+ * number as a 64-bit integer keeps 1e21 as another number altogether
+ * (`@db/sqlite` does), where text is bound as it is everywhere.
+ *
+ * A column in the row, not a table of its own: the engine's side reads the
+ * row of each candidate anyway, and has its time with it for no row more.
+ * An index, not the column alone: without one, a page of `recent` means
+ * reading every candidate (what `x-order=relevance` costs), where the walk
+ * of the index stops at the page. Measured on Durable Object SQLite: one
+ * more row written per new record (3 where it was 2, with the row and its
+ * `uri` index); one more for a rewrite that moves the words and the time;
+ * two for one that moves the time alone (the row, which was not written
+ * before, and its entry in the index; the FTS row is left); none for a
+ * rewrite that leaves the time or for a delete. A row walked through the
+ * index counts as one row read, as a row walked by URI does.
+ *
+ * One entry per record, under the scope entry it is in, not one per
+ * folder above it: a write costs one row whatever the depth. A search
+ * that starts at a scope entry's own prefix walks only its records. One
+ * that starts deeper walks the entry's records past those outside its
+ * range, and still stops when the engine's side is done first. So give
+ * `scope` as the prefixes searches start at
+ * (`mutable://app/orgs/{org}/{account}/`), not one prefix above them all.
+ *
+ * `times` is asked of a new index only, as `prefixes` is. An index made
+ * without it holds no time for any record: a node given a `timeOf` still
+ * answers from it in URI order and by relevance, and refuses
+ * `x-order=recent` rather than answer it in an order it cannot know. To
+ * have `recent` from it, drop its tables, provision again with
+ * `times: true` and fill it with `backfillFts`. An index that keeps times
+ * refuses a node with no `timeOf`, which would write records with none.
  *
  * ## One transaction
  *
@@ -149,7 +199,18 @@
  * with FTS5's `bm25()`, whose weights move with every write to the index.
  * Every candidate the engine hands back is read and scored, so a ranked
  * search costs what the engine's side costs above, all of it, whatever
- * the `limit`. `x-order=recent` is refused: the index keeps no time.
+ * the `limit`.
+ *
+ * `x-order=recent` is answered when the node has a `timeOf` and the index
+ * keeps times (see "Times"), and refused otherwise. A page of it is found
+ * both ways, a round at a time, as a page in URI order is: the engine's
+ * candidates, each with its time, sorted here once the engine has handed
+ * back all of them; and a walk of the time index, latest first, checking
+ * each record's words, which stops at `limit + 1` matches. A word few
+ * records hold is done by the engine in a handful of rows; a word most
+ * hold, which is what one or two letters are, by the walk in about as many
+ * rows as the page is long. Without a `limit` every match is wanted, and
+ * the engine is asked for all of them.
  *
  * ## Rows the node behind no longer holds
  *
@@ -207,18 +268,21 @@ import {
   isSearch,
   parseSearchLocator,
   type SearchLocator,
+  type SearchOrder,
 } from "./locator.ts";
 import {
   compareRanked,
   rankedAfterCursor,
   refuseOrder,
   relevance,
+  timeKey,
 } from "./rank.ts";
 import {
   matchesWords,
   MAX_WORD,
   SearchError,
   type TextOf,
+  type TimeOf,
   words,
 } from "./text.ts";
 
@@ -308,6 +372,8 @@ interface Tables {
   fts: string;
   layout: string;
   vocab: string;
+  /** The index over the times, in an index that keeps them. */
+  recent: string;
 }
 
 function tables(table: string): Tables {
@@ -321,6 +387,7 @@ function tables(table: string): Tables {
     fts: `${table}_fts`,
     layout: `${table}_layout`,
     vocab: `${table}_vocab`,
+    recent: `${table}_recent`,
   };
 }
 
@@ -331,6 +398,14 @@ function tables(table: string): Tables {
  * "nothing found" for records it holds.
  */
 export const FTS_LAYOUT = 2;
+
+/**
+ * The layout of an index that also keeps each record's time (`times:
+ * true`): layout 2, and the time in every row of `{table}_docs`. A mark of
+ * its own, so that code from before times were kept refuses to write to
+ * such an index, where it would leave rows with no time.
+ */
+export const FTS_LAYOUT_TIMES = 3;
 
 /** How the index's tables are made. */
 export interface FtsSchemaOptions {
@@ -353,6 +428,16 @@ export interface FtsSchemaOptions {
    * with `backfillFts`.
    */
   prefixes: number[];
+  /**
+   * Whether the index keeps each record's time (the node's `timeOf`), which
+   * `x-order=recent` orders by. Required: `false` keeps none, and `recent`
+   * is then refused. `true` costs one more row written per new record,
+   * and one or two per rewrite that moves the time (see "Times"), and the
+   * node that writes the index must be given a `timeOf`.
+   *
+   * Asked of a new index only, as `prefixes` is.
+   */
+  times: boolean;
 }
 
 /** FTS5's `prefix` option: each word is indexed with `WORD_MARK` in front. */
@@ -373,17 +458,42 @@ function prefixOption(options: FtsSchemaOptions, who: string): string {
   return sizes.length === 0 ? "" : `, prefix='${sizes.join(" ")}'`;
 }
 
-/** The statements that make the index's two tables, if they are not there. */
+/** Whether the index keeps times: `times`, which has no default. */
+function timesOption(options: FtsSchemaOptions, who: string): boolean {
+  const times = options?.times;
+  if (typeof times !== "boolean") {
+    throw new Error(
+      `${who}: times must be true (the index keeps each record's time, for x-order=recent) or false; got ${
+        JSON.stringify(times)
+      }`,
+    );
+  }
+  return times;
+}
+
+/**
+ * The statements that make the index's tables, if they are not there: the
+ * two tables and the vocabulary, and with `times` the index over the
+ * times, last.
+ */
 export function ftsSearchSchema(
   table: string,
   options: FtsSchemaOptions,
 ): string[] {
   const t = tables(table);
   const prefix = prefixOption(options, "ftsSearchSchema");
+  const times = timesOption(options, "ftsSearchSchema");
   return [
-    `CREATE TABLE IF NOT EXISTS "${t.docs}" (id INTEGER PRIMARY KEY, uri TEXT NOT NULL UNIQUE, words TEXT NOT NULL)`,
+    `CREATE TABLE IF NOT EXISTS "${t.docs}" (id INTEGER PRIMARY KEY, uri TEXT NOT NULL UNIQUE, words TEXT NOT NULL${
+      times ? ", scope TEXT NOT NULL, recency TEXT NOT NULL" : ""
+    })`,
     `CREATE VIRTUAL TABLE IF NOT EXISTS "${t.fts}" USING fts5(words, content='', contentless_delete=1, detail=none${prefix}, tokenize='${TOKENIZER}')`,
     `CREATE VIRTUAL TABLE IF NOT EXISTS "${t.vocab}" USING fts5vocab("${t.fts}", 'row')`,
+    ...(times
+      ? [
+        `CREATE INDEX IF NOT EXISTS "${t.recent}" ON "${t.docs}" (scope, recency, uri)`,
+      ]
+      : []),
   ];
 }
 
@@ -392,6 +502,10 @@ export function ftsSearchSchema(
  * An index made by an older layout is left as it is, unmarked, so it is
  * refused until its tables are dropped and it is filled again by
  * `backfillFts`.
+ *
+ * An index already there is left as it was made, with times or without:
+ * `times` does not change it (its rows hold no time to order by, or hold
+ * one a node must go on keeping).
  */
 export function provisionFtsSearch(
   executor: SqliteExecutor,
@@ -400,26 +514,42 @@ export function provisionFtsSearch(
 ): void {
   const t = tables(table);
   const schema = ftsSearchSchema(table, options);
+  const times = timesOption(options, "provisionFtsSearch");
   const had = executor.query(
     `SELECT name FROM sqlite_master WHERE name IN (?, ?)`,
     [t.docs, t.layout],
   ).rows.map((row) => (row as { name: string }).name);
-  const older = had.includes(t.docs) && !had.includes(t.layout);
-  for (const sql of schema) executor.query(sql);
+  const fresh = !had.includes(t.docs);
+  const older = !fresh && !had.includes(t.layout);
+  // The index over the times is made with the table it is over, never
+  // added to one made without them.
+  for (const sql of fresh || !times ? schema : schema.slice(0, -1)) {
+    executor.query(sql);
+  }
   if (older) return;
   executor.query(
     `CREATE TABLE IF NOT EXISTS "${t.layout}" (version INTEGER NOT NULL)`,
   );
+  // A new index is marked as it was just made, whatever mark tables
+  // dropped before it left behind.
+  if (fresh) executor.query(`DELETE FROM "${t.layout}"`);
   const marked = executor.query(`SELECT version FROM "${t.layout}"`).rows;
   if (marked.length === 0) {
     executor.query(`INSERT INTO "${t.layout}" (version) VALUES (?)`, [
-      FTS_LAYOUT,
+      fresh && times ? FTS_LAYOUT_TIMES : FTS_LAYOUT,
     ]);
   }
 }
 
-/** Refuse an index whose rows mean something else than this code writes. */
-function checkLayout(executor: SqliteExecutor, t: Tables, who: string): void {
+/**
+ * Refuse an index whose rows mean something else than this code writes.
+ * True when the index keeps each record's time (`FTS_LAYOUT_TIMES`).
+ */
+function checkLayout(
+  executor: SqliteExecutor,
+  t: Tables,
+  who: string,
+): boolean {
   let version: unknown;
   try {
     version = (executor.query(`SELECT version FROM "${t.layout}"`).rows[0] as
@@ -428,13 +558,16 @@ function checkLayout(executor: SqliteExecutor, t: Tables, who: string): void {
   } catch {
     version = undefined;
   }
-  if (Number(version) !== FTS_LAYOUT) {
+  if (
+    Number(version) !== FTS_LAYOUT && Number(version) !== FTS_LAYOUT_TIMES
+  ) {
     throw new Error(
       `${who}: the index in "${t.docs}" has layout ${
         version ?? "none"
-      }, this code reads layout ${FTS_LAYOUT}; drop its tables, provision again and fill it with backfillFts`,
+      }, this code reads layout ${FTS_LAYOUT} and, with times, ${FTS_LAYOUT_TIMES}; drop its tables, provision again and fill it with backfillFts`,
     );
   }
+  return Number(version) === FTS_LAYOUT_TIMES;
 }
 
 /**
@@ -563,6 +696,14 @@ export interface FtsSearchOptions {
   /** What a record says, as its protocol reads it. */
   textOf: TextOf;
   /**
+   * A record's time, as its protocol reads it, which `x-order=recent`
+   * orders by. Required: `null` is no time, and `recent` is refused. With
+   * one, `recent` is answered from an index that keeps times
+   * (`FtsSchemaOptions.times`) and refused from one that does not; an
+   * index that keeps times refuses a node with none.
+   */
+  timeOf: TimeOf | null;
+  /**
    * What the index covers: URI prefixes, or templates whose holes are whole
    * segments (`mutable://app/orgs/{org}/{account}/notes/`). Records under
    * them are indexed. A search is answered only when its literal prefix is
@@ -587,12 +728,57 @@ export interface FtsSearchOptions {
 interface Change {
   uri: string;
   words: string[] | null;
+  /** The record's time, in an index that keeps times; none without. */
+  time?: number | null;
 }
 
 /** A record as the index holds it. */
 interface Held {
   id: number;
   words: string;
+  /** In an index that keeps times: the time, as `recencyOf` writes it. */
+  recency?: string;
+}
+
+/** The `recency` of a record with no time: after every hex digit. */
+const NO_TIME = "z";
+
+const bits = new DataView(new ArrayBuffer(8));
+
+/**
+ * A time as the index keeps it: text that orders, code point by code
+ * point, as the records do in `x-order=recent`. For a time, the 64 bits
+ * of minus the time, turned so that they order as the numbers do (the
+ * sign bit set for a number above zero, every bit inverted for one below)
+ * and written as sixteen hex digits; for none, `NO_TIME`.
+ */
+export function recencyOf(time: number | null): string {
+  if (time === null) return NO_TIME;
+  // One zero: minus zero is zero, in the row and in a cursor alike.
+  bits.setFloat64(0, time === 0 ? 0 : -time);
+  let high = bits.getUint32(0);
+  let low = bits.getUint32(4);
+  if (high >= 0x80000000) {
+    high = ~high >>> 0;
+    low = ~low >>> 0;
+  } else high = (high | 0x80000000) >>> 0;
+  return high.toString(16).padStart(8, "0") + low.toString(16).padStart(8, "0");
+}
+
+/** The time `recencyOf` wrote: the key of a row in `x-order=recent`. */
+export function timeOfRecency(recency: string): number | null {
+  if (recency === NO_TIME) return null;
+  let high = parseInt(recency.slice(0, 8), 16);
+  let low = parseInt(recency.slice(8), 16);
+  if (high >= 0x80000000) high = (high & 0x7fffffff) >>> 0;
+  else {
+    high = ~high >>> 0;
+    low = ~low >>> 0;
+  }
+  bits.setUint32(0, high);
+  bits.setUint32(4, low);
+  const minus = bits.getFloat64(0);
+  return minus === 0 ? 0 : -minus;
 }
 
 /**
@@ -601,16 +787,30 @@ interface Held {
  */
 function openIndex(options: FtsSearchOptions, who: string) {
   const { executor, textOf, scope } = options;
+  const timeOf = options.timeOf;
   if (!executor) throw new Error(`${who}: executor is required`);
   if (typeof textOf !== "function") {
     throw new Error(`${who}: textOf is required`);
+  }
+  if (timeOf !== null && typeof timeOf !== "function") {
+    throw new Error(
+      `${who}: timeOf is required: the protocol's time of a record, or null for none`,
+    );
   }
   if (!Array.isArray(scope) || scope.length === 0) {
     throw new Error(`${who}: scope must name at least one URI prefix`);
   }
   const t = tables(options.table);
   const roots = scope.map((entry) => root(entry, who));
-  checkLayout(executor, t, who);
+  // True when the index keeps times; then this node has a `timeOf`.
+  const timed = checkLayout(executor, t, who);
+  if (timed && timeOf === null) {
+    throw new Error(
+      `${who}: the index in "${t.docs}" keeps each record's time (it was made with times: true) and this node has no timeOf; it would index records with no time, and x-order=recent would answer them out of order`,
+    );
+  }
+  /** What is read of a row to know what the index holds for it. */
+  const held = timed ? "id, uri, words, recency" : "id, uri, words";
 
   /**
    * The prefix of the scope a URI is under, cut back to a "/": the
@@ -651,7 +851,9 @@ function openIndex(options: FtsSearchOptions, who: string) {
   function changeFor(uri: string, payload: unknown): Change {
     const text = payload === null ? null : textOf(uri, payload);
     const said = text === null ? [] : words(text);
-    return { uri, words: said.length === 0 ? null : said };
+    if (said.length === 0) return { uri, words: null };
+    if (!timed) return { uri, words: said };
+    return { uri, words: said, time: timeKey(timeOf!, uri, payload) };
   }
 
   /**
@@ -659,26 +861,53 @@ function openIndex(options: FtsSearchOptions, who: string) {
    * as they were writes nothing. `held` says what the index already holds
    * for some of the URIs (absent from it: ask; `null`: nothing).
    */
-  function apply(changes: Change[], held?: Map<string, Held | null>): void {
+  function apply(changes: Change[], known?: Map<string, Held | null>): void {
     executor.transaction((tx) => {
-      for (const { uri, words: next } of changes) {
-        const found = held?.has(uri)
-          ? held.get(uri) ?? undefined
-          : (tx.query(`SELECT id, words FROM "${t.docs}" WHERE uri = ?`, [uri])
+      for (const { uri, words: next, time } of changes) {
+        const found = known?.has(uri)
+          ? known.get(uri) ?? undefined
+          : (tx.query(`SELECT ${held} FROM "${t.docs}" WHERE uri = ?`, [uri])
             .rows as unknown as Held[])[0];
         const joined = next === null ? null : next.join(" ");
         if (found === undefined && joined === null) continue;
-        if (found !== undefined && found.words === joined) continue;
+        // The time, where the index keeps it, and whether it moved. The
+        // column of the time is named in a statement only when it did:
+        // naming it rewrites the row's entry in the time index, moved or
+        // not.
+        const at = timed && joined !== null ? recencyOf(time ?? null) : null;
+        const moved = at !== null && found !== undefined &&
+          found.recency !== at;
+        if (found !== undefined && found.words === joined) {
+          // The words stand, so the FTS row does. A time that moved is
+          // written alone.
+          if (moved) {
+            tx.query(`UPDATE "${t.docs}" SET recency = ? WHERE id = ?`, [
+              at,
+              found.id,
+            ]);
+          }
+          continue;
+        }
         if (found !== undefined) {
           tx.query(`DELETE FROM "${t.fts}" WHERE rowid = ?`, [found.id]);
           if (joined === null) {
             tx.query(`DELETE FROM "${t.docs}" WHERE id = ?`, [found.id]);
+          } else if (moved) {
+            tx.query(
+              `UPDATE "${t.docs}" SET words = ?, recency = ? WHERE id = ?`,
+              [joined, at, found.id],
+            );
           } else {
             tx.query(`UPDATE "${t.docs}" SET words = ? WHERE id = ?`, [
               joined,
               found.id,
             ]);
           }
+        } else if (at !== null) {
+          tx.query(
+            `INSERT INTO "${t.docs}" (uri, words, scope, recency) VALUES (?, ?, ?, ?)`,
+            [uri, joined, scopeToken(base(uri) ?? ""), at],
+          );
         } else {
           tx.query(`INSERT INTO "${t.docs}" (uri, words) VALUES (?, ?)`, [
             uri,
@@ -721,6 +950,8 @@ function openIndex(options: FtsSearchOptions, who: string) {
     scope,
     roots,
     t,
+    timed,
+    held,
     covers: (uri: string) => base(uri) !== null,
     base,
     changeFor,
@@ -799,6 +1030,10 @@ export function ftsSearch(
   const { executor, scope, t, covers, changeFor, apply, ordersByCodePoint } =
     index;
   const { prefixSizes } = readVocabulary(executor, t, "ftsSearch");
+  /** The ranked orders answered: `recent` from an index that keeps times. */
+  const orders: SearchOrder[] = index.timed
+    ? ["relevance", "recent"]
+    : ["relevance"];
 
   /**
    * What each search word of a batch is asked as, looked up once for the
@@ -1104,10 +1339,103 @@ export function ftsSearch(
     return kept;
   }
 
+  /**
+   * The matches of a search in `x-order=recent` after its cursor, latest
+   * first, each with its time: `limit + 1` of them when there is a limit.
+   * Found both ways, a round at a time (see "Ranked"): the engine's
+   * candidates, sorted here once it has handed back all of them, and a
+   * walk of the time index under the search's scope entry, which is done
+   * at `limit + 1` matches. A record walked costs one row and a candidate
+   * about three, as in URI order, so the walk takes three times as many.
+   */
+  function recent(
+    asked: SearchLocator,
+    match: string | null,
+    tick: Tick,
+  ): Hit[] {
+    if (match === null) return [];
+    const want = asked.limit === undefined ? Infinity : asked.limit + 1;
+    const inRange = (uri: string) =>
+      compareUris(uri, asked.lower) >= 0 &&
+      (asked.upper === null || compareUris(uri, asked.upper) < 0);
+    const keep = (uri: string, stored: string) =>
+      inRange(uri) && asked.inScope(uri) &&
+      matchesWords(stored.split(" "), asked.search);
+    type Row = { id: number; uri: string; words: string; recency: string };
+    // The engine's side: the candidates after the cursor, the best
+    // `limit + 1` of them once there are twice as many, and the last id.
+    let candidates: Hit[] = [];
+    const cut = () => {
+      candidates.sort((a, b) => compareRanked(a.key, a.uri, b.key, b.uri));
+      if (candidates.length > want) candidates = candidates.slice(0, want);
+    };
+    let lastId = 0;
+    // The walk's side: matches in order, and the place the walk stands at,
+    // which starts as the cursor's. Every record in the search's range is
+    // under the scope entry its prefix is under.
+    const found: Hit[] = [];
+    const under = scopeToken(index.base(asked.lower) ?? "");
+    let at = asked.cursor === undefined
+      ? null
+      : { recency: recencyOf(asked.after ?? null), uri: asked.cursor };
+    for (
+      let round = Math.max(FIRST_ROUND, Number.isFinite(want) ? want : 0);;
+      round = Math.max(round, Math.min(round * 2, 4096))
+    ) {
+      tick();
+      const offered = executor.query(
+        `SELECT "${t.fts}".rowid AS id, d.uri AS uri, d.words AS words, d.recency AS recency FROM "${t.fts}" JOIN "${t.docs}" d ON d.id = "${t.fts}".rowid WHERE "${t.fts}" MATCH ? AND "${t.fts}".rowid > ? ORDER BY "${t.fts}".rowid LIMIT ?`,
+        [match, lastId, round],
+      ).rows as unknown as Row[];
+      for (const row of offered) {
+        if (!keep(row.uri, row.words)) continue;
+        const key = timeOfRecency(row.recency);
+        if (rankedAfterCursor(asked, key, row.uri)) {
+          candidates.push({ uri: row.uri, key });
+        }
+      }
+      if (offered.length < round) {
+        cut();
+        return candidates;
+      }
+      if (candidates.length >= 2 * want) cut();
+      lastId = Math.trunc(Number(offered[offered.length - 1].id));
+      // Every match is wanted: no walk is done before the engine is.
+      if (!Number.isFinite(want)) continue;
+
+      // The range is checked here, not in the statement: a statement that
+      // skipped the rows outside it would read them all the same, with no
+      // bound on how many a round reads.
+      tick();
+      const size = WALK_RATIO * round;
+      const walked = executor.query(
+        `SELECT uri, words, recency FROM "${t.docs}" INDEXED BY "${t.recent}" WHERE scope = ?${
+          at === null ? "" : " AND (recency, uri) > (?, ?)"
+        } ORDER BY recency, uri LIMIT ?`,
+        at === null ? [under, size] : [under, at.recency, at.uri, size],
+      ).rows as unknown as Row[];
+      for (const row of walked) {
+        if (!keep(row.uri, row.words)) continue;
+        found.push({ uri: row.uri, key: timeOfRecency(row.recency) });
+        if (found.length >= want) return found;
+      }
+      if (walked.length < size) return found;
+      const last = walked[walked.length - 1];
+      at = { recency: last.recency, uri: last.uri };
+    }
+  }
+
   /** A search as asked, or the throw that refuses the whole read. */
   function check(locator: string): SearchLocator {
     const asked = parseSearchLocator(locator);
-    refuseOrder(asked, ["relevance"], "ftsSearch");
+    if (
+      asked.order === "recent" && !index.timed && options.timeOf !== null
+    ) {
+      throw new SearchError(
+        "ftsSearch does not answer x-order=recent here: this index keeps no time for its records (it was made without times), so it cannot say which is latest; it answers in URI order or x-order=relevance",
+      );
+    }
+    refuseOrder(asked, orders, "ftsSearch");
     if (index.base(asked.lower) === null) {
       throw new SearchError(
         `This index covers ${
@@ -1146,7 +1474,9 @@ export function ftsSearch(
       else if (asked.order === null) plain.push(i);
       else {
         try {
-          out[i] = ranked(asked, match, tick);
+          out[i] = asked.order === "recent"
+            ? recent(asked, match, tick)
+            : ranked(asked, match, tick);
         } catch (e) {
           out[i] = e instanceof Overdue ? LATE : new Failed(e);
         }
@@ -1357,7 +1687,13 @@ export function ftsSearch(
           ...(status.details ?? {}),
           search: `read takes ?search= under ${
             scope.join(", ")
-          }, answered from an FTS5 index, in URI order or x-order=relevance`,
+          }, answered from an FTS5 index, in URI order or x-order=${
+            orders.join(" or x-order=")
+          }${
+            options.timeOf !== null && !index.timed
+              ? "; x-order=recent is refused, since the index was made without times: drop its tables, provision again with times: true and fill it with backfillFts"
+              : ""
+          }`,
         },
       };
     },
@@ -1479,11 +1815,11 @@ export async function backfillFts(
         args.push(end);
       }
       const heldRows = executor.query(
-        `SELECT id, uri, words FROM "${t.docs}" WHERE ${range}`,
+        `SELECT ${index.held} FROM "${t.docs}" WHERE ${range}`,
         args,
       ).rows as unknown as (Held & { uri: string })[];
       const held = new Map<string, Held | null>();
-      for (const { id, uri, words } of heldRows) held.set(uri, { id, words });
+      for (const row of heldRows) held.set(row.uri, row);
 
       const changes: Change[] = [];
       const listed = new Set<string>();

@@ -13,7 +13,7 @@
  *           meter: null,
  *           table: "t",
  *           journal: { journals, entry, changeOf, retain: 10_000, limit: 500, poll: 60_000 },
- *           search: { textOf, scope: ["mutable://app/"], table: "t_search", prefixes: [], deadlineMs: 500 },
+ *           search: { textOf, timeOf: null, scope: ["mutable://app/"], table: "t_search", prefixes: [], deadlineMs: 500 },
  *           follow: { prefix: "mutable://app/", batch: 200, retry: 1_000 },
  *         });
  *       }
@@ -101,7 +101,7 @@ import {
   type FollowPosition,
   followStore,
 } from "../search/follow.ts";
-import type { TextOf } from "../search/text.ts";
+import type { TextOf, TimeOf } from "../search/text.ts";
 
 /** A statement's cursor, as much of it as the executor reads. */
 export interface DurableSqlCursor {
@@ -192,6 +192,14 @@ export interface DurableJournalOptions {
 /** The FTS5 index, as `provisionFtsSearch` and `ftsSearch` take it. */
 export interface DurableSearchOptions {
   textOf: TextOf;
+  /**
+   * A record's time, which `x-order=recent` orders by; null: none, and
+   * `recent` is refused. With one, a new index is made to keep times (one
+   * more row written per record). An index made before, without them, is
+   * left as it is and refuses `recent` until it is dropped and filled
+   * again (see `README.md`).
+   */
+  timeOf: TimeOf | null;
   scope: string[];
   table: string;
   /** FTS5 prefix lists, in letters; `[]` keeps none. */
@@ -264,7 +272,14 @@ export async function durableSearchNode(
     ] as const
   ) required(who, `journal.${key}`, journal[key]);
   for (
-    const key of ["textOf", "scope", "table", "prefixes", "deadlineMs"] as const
+    const key of [
+      "textOf",
+      "timeOf",
+      "scope",
+      "table",
+      "prefixes",
+      "deadlineMs",
+    ] as const
   ) required(who, `search.${key}`, search[key]);
   for (const key of ["prefix", "batch", "retry"] as const) {
     required(who, `follow.${key}`, follow[key]);
@@ -272,7 +287,10 @@ export async function durableSearchNode(
 
   const sqlite = new SqliteStore(o.table, executor);
   await sqlite.provisionEntity(sqlite.entitySupport(BYTES_ENTITY));
-  provisionFtsSearch(executor, search.table, { prefixes: search.prefixes });
+  provisionFtsSearch(executor, search.table, {
+    prefixes: search.prefixes,
+    times: search.timeOf !== null,
+  });
   const positions = `${search.table}_follow`;
   executor.query(
     `CREATE TABLE IF NOT EXISTS "${positions}" (id INTEGER PRIMARY KEY CHECK (id = 1), position TEXT NOT NULL)`,
@@ -302,6 +320,7 @@ export async function durableSearchNode(
   const ftsOptions: FtsSearchOptions = {
     executor,
     textOf: search.textOf,
+    timeOf: search.timeOf,
     scope: search.scope,
     table: search.table,
     deadlineMs: search.deadlineMs,

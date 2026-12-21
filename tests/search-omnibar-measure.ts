@@ -507,10 +507,14 @@ for (
   ] as const
 ) {
   if (!ONLY.includes(only)) continue;
-  provisionFtsSearch(main.executor, table, { prefixes: [...prefixes] });
+  provisionFtsSearch(main.executor, table, {
+    prefixes: [...prefixes],
+    times: false,
+  });
   const node = ftsSearch(client, {
     executor: main.executor,
     textOf,
+    timeOf: null,
     scope: [ORG],
     table,
     deadlineMs: 60_000,
