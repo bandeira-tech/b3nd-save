@@ -39,9 +39,14 @@ function hits(plan: PlanNode | undefined): number {
 export function neo4jHttp(url: string, database = "neo4j"): Neo4jHttp {
   const endpoint = `${url.replace(/\/+$/, "")}/db/${database}/query/v2`;
 
-  async function post(cypher: string, params: Record<string, unknown>) {
+  async function post(
+    cypher: string,
+    params: Record<string, unknown>,
+    signal?: AbortSignal,
+  ) {
     const res = await fetch(endpoint, {
       method: "POST",
+      signal,
       headers: {
         "Content-Type": "application/json",
         "Accept": "application/json",
@@ -65,8 +70,8 @@ export function neo4jHttp(url: string, database = "neo4j"): Neo4jHttp {
   }
 
   return {
-    async run(cypher, params = {}) {
-      return (await post(cypher, params)).rows;
+    async run(cypher, params = {}, options = {}) {
+      return (await post(cypher, params, options.signal)).rows;
     },
     async profile(cypher, params = {}) {
       const { rows, plan } = await post(`PROFILE ${cypher}`, params);

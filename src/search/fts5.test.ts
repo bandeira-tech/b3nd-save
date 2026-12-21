@@ -1,6 +1,7 @@
 /// <reference lib="deno.ns" />
 
-import { assertEquals, assertRejects, assertThrows } from "@std/assert";
+import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
+import { isSearchRefusal } from "./refusal.ts";
 import { type BindValue, Database } from "@db/sqlite";
 import type { Output } from "@bandeira-tech/b3nd-core/types";
 import { SaveClient, type SaveMapper } from "../clients/mod.ts";
@@ -16,6 +17,7 @@ import {
   ftsSearchSchema,
   matchExpression,
   provisionFtsSearch,
+  scopeToken,
 } from "./fts5.ts";
 import { jsonText, SearchError, type TextOf, words } from "./text.ts";
 
@@ -80,6 +82,7 @@ async function setup(
     textOf,
     scope,
     table: "t_search",
+    deadlineMs: 30_000,
   };
   const node = ftsSearch(inner, options);
   return { db, executor, inner, options, node };
@@ -394,6 +397,57 @@ Deno.test("fts5 - records come back as records, other locators pass through", as
   }
 });
 
+Deno.test("fts5 - a row the index names and the node behind no longer holds is skipped, and the page still fills", async () => {
+  const { db, inner, node } = await setup(jsonText);
+  const pages = async (first: string) => {
+    const out: string[][] = [];
+    for (let at: string | null = first; at !== null;) {
+      const [[, answer]] = await node.read([at]);
+      const rows = answer as unknown[];
+      const [again, { next }] = rows[rows.length - 1] as [
+        string,
+        { next: string | null },
+      ];
+      out.push(rows.slice(0, -1).map((row) => (row as Output)[0]));
+      at = next === null ? null : again;
+      if (out.length > 20) throw new Error("the paging does not end");
+    }
+    return out;
+  };
+  try {
+    const uris = [1, 2, 3, 4, 5, 6].map((i) => `mutable://app/notes/${i}`);
+    await node.receive(uris.map((uri) => [uri, { title: "Ana dentist" }]));
+    // The node behind takes deletes the index has not followed yet.
+    const deleted = await inner.receive([[uris[2], null], [uris[3], null]]);
+    assertEquals(deleted.map((r) => r.accepted), [true, true]);
+    for (const order of ["", "&x-order=relevance"]) {
+      assertEquals(
+        await pages(
+          `mutable://app/notes/{id}?search=dent&format=records&limit=2${order}`,
+        ),
+        [[uris[0], uris[1]], [uris[4], uris[5]]],
+        order,
+      );
+    }
+    const [[, all]] = await node.read([
+      "mutable://app/notes/{id}?search=dent&format=records",
+    ]);
+    assertEquals((all as Output[]).map(([uri]) => uri), [
+      uris[0],
+      uris[1],
+      uris[4],
+      uris[5],
+    ]);
+    // URIs only: the index alone answers, and still names them.
+    const [[, named]] = await node.read([
+      "mutable://app/notes/{id}?search=dent",
+    ]);
+    assertEquals(named, uris);
+  } finally {
+    db.close();
+  }
+});
+
 Deno.test("fts5 - a search outside the index's scope is refused, and what is outside is not indexed", async () => {
   const { db, node } = await setup(jsonText, ["mutable://app/in/"]);
   try {
@@ -586,7 +640,8 @@ Deno.test("fts5 - the engine is asked only about records under the search's own 
   const executor: SqliteExecutor = {
     query(sql, args) {
       const result = plain.query(sql, args);
-      if (sql.includes(" MATCH ")) {
+      // A candidate is a row with its URI (a word's lookup reads none).
+      if (sql.includes(" MATCH ") && sql.includes("d.uri")) {
         for (const row of result.rows) offered.push(row.uri as string);
       }
       return result;
@@ -614,6 +669,7 @@ Deno.test("fts5 - the engine is asked only about records under the search's own 
     textOf: jsonText,
     scope: ["mutable://app/"],
     table: "t_search",
+    deadlineMs: 30_000,
   });
   try {
     const records: Output[] = [];
@@ -694,6 +750,7 @@ Deno.test("fts5 - one transaction around receive takes back the records when the
       textOf,
       scope: ["mutable://app/"],
       table: "t_search",
+      deadlineMs: 30_000,
     });
     const kept = async (uri: string) => (await inner.read([uri]))[0][1];
 
@@ -758,4 +815,264 @@ Deno.test("ftsSearch - an index of an older layout is refused, not searched", as
     "mutable://app/n/{id}?search=dent",
   ]);
   assertEquals(found, ["mutable://app/n/1"]);
+});
+
+/** Hold the thread for `ms`, as a slow statement does: no timer fires. */
+function block(ms: number): void {
+  const end = performance.now() + ms;
+  while (performance.now() < end) {
+    // a statement still running
+  }
+}
+
+/** An executor whose statements matching `slow` each take `ms`, counted. */
+function slowed(
+  executor: SqliteExecutor,
+  slow: (sql: string) => boolean,
+  ms: number,
+): SqliteExecutor & { slow: number } {
+  const out = {
+    ...executor,
+    slow: 0,
+    query(sql: string, args?: unknown[]) {
+      if (slow(sql)) {
+        out.slow++;
+        block(ms);
+      }
+      return executor.query(sql, args);
+    },
+  };
+  return out;
+}
+
+Deno.test("fts5 - deadlineMs is required, with no default; backfillFts does not read it", async () => {
+  const { db, inner, options } = await setup(jsonText);
+  try {
+    for (const deadlineMs of [undefined, 0, -1, NaN, Infinity, "1000"]) {
+      assertThrows(
+        () =>
+          ftsSearch(
+            inner,
+            { ...options, deadlineMs } as unknown as FtsSearchOptions,
+          ),
+        Error,
+        "ftsSearch: deadlineMs is required",
+        String(deadlineMs),
+      );
+    }
+    ftsSearch(inner, { ...options, deadlineMs: 1 });
+    const { mark } = await backfillFts(
+      inner,
+      { ...options, deadlineMs: undefined } as unknown as FtsSearchOptions,
+    );
+    assertEquals(mark, null);
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("fts5 - past the deadline no statement starts: the searches answered keep their answers, the rest are refused naming FTS5", async () => {
+  // Prefix lists hold "ana", so the batch asks no vocabulary first: each
+  // ranked search is one statement of the engine's.
+  const { db, executor, inner, options } = await setup(
+    jsonText,
+    ["mutable://app/"],
+    [1, 2, 3],
+  );
+  try {
+    const folders = ["a", "b", "c", "d"];
+    await ftsSearch(inner, options).receive(
+      folders.map((f) => [`mutable://app/${f}/1`, { title: "Ana dentist" }]),
+    );
+    const engine = slowed(executor, (sql) => sql.includes(" MATCH "), 70);
+    const node = ftsSearch(inner, {
+      ...options,
+      executor: engine,
+      deadlineMs: 100,
+    });
+    const locators = folders.map((f) =>
+      `mutable://app/${f}/{id}?search=ana&x-order=relevance`
+    );
+    const began = performance.now();
+    const answers = await node.read(locators);
+    const took = performance.now() - began;
+    // The second statement started at about 70 ms and ran to about 140;
+    // none started after.
+    assertEquals(engine.slow, 2);
+    assert(took >= 100 && took < 600, `answered after ${took} ms`);
+    assertEquals(answers.map(([l]) => l), locators);
+    assertEquals((answers[0][1] as unknown[])[0], "mutable://app/a/1");
+    assertEquals((answers[1][1] as unknown[])[0], "mutable://app/b/1");
+    for (const [, payload] of answers.slice(2)) {
+      assert(isSearchRefusal(payload), JSON.stringify(payload));
+      assertEquals(payload.refused.code, "deadline");
+      assertEquals(payload.refused.waitingOn, "FTS5");
+      assert(
+        payload.refused.message.includes(
+          "ftsSearch: FTS5 did not answer within the deadline of 100 ms",
+        ),
+        payload.refused.message,
+      );
+    }
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("fts5 - a search found in the batch's first round keeps its answer when a dense one is cut at the deadline", async () => {
+  const { db, executor, inner, options } = await setup(
+    jsonText,
+    ["mutable://app/"],
+    [1, 2, 3],
+  );
+  try {
+    const records: Output[] = Array.from({ length: 300 }, (_, i) => [
+      `mutable://app/n/${String(i).padStart(3, "0")}`,
+      { title: i === 7 ? "Ana zed" : "Ana dentist" },
+    ]);
+    await ftsSearch(inner, options).receive(records);
+    // Every statement that reads the index takes 60 ms: the first round's
+    // two (the engine's side, then the walk's) start at 0 and 60, the next
+    // would start at 120.
+    const engine = slowed(
+      executor,
+      (sql) => sql.startsWith("SELECT") && sql.includes('"t_search_docs"'),
+      60,
+    );
+    const node = ftsSearch(inner, {
+      ...options,
+      executor: engine,
+      deadlineMs: 100,
+    });
+    const [[, rare], [, dense]] = await node.read([
+      "mutable://app/n/{id}?search=zed",
+      "mutable://app/n/{id}?search=ana",
+    ]);
+    assertEquals(rare, ["mutable://app/n/007"]);
+    assert(isSearchRefusal(dense), JSON.stringify(dense).slice(0, 200));
+    assertEquals(dense.refused.code, "deadline");
+    assertEquals(dense.refused.waitingOn, "FTS5");
+    assertEquals(engine.slow, 2);
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("fts5 - a node behind that stalls for rows refuses the searches for rows at the deadline; the searches for URIs answer", async () => {
+  const { db, inner, options } = await setup(jsonText);
+  try {
+    await ftsSearch(inner, options).receive([
+      ["mutable://app/notes/1", { title: "Ana dentist" }],
+    ]);
+    const stalled = Object.create(inner) as typeof inner;
+    stalled.read = () => new Promise(() => {});
+    const node = ftsSearch(stalled, { ...options, deadlineMs: 100 });
+    const began = performance.now();
+    const [[, uris], [, rows]] = await node.read([
+      "mutable://app/notes/{id}?search=dent",
+      "mutable://app/notes/{id}?search=dent&format=records",
+    ]);
+    const took = performance.now() - began;
+    assert(took >= 90 && took < 2_000, `answered after ${took} ms`);
+    assertEquals(uris, ["mutable://app/notes/1"]);
+    assert(isSearchRefusal(rows), JSON.stringify(rows));
+    assertEquals(rows.refused.code, "deadline");
+    assertEquals(rows.refused.waitingOn, "the node behind");
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("fts5 - a search the node behind or the engine fails is refused in its own slot; the others answer", async () => {
+  const { db, executor, inner, options } = await setup(jsonText);
+  try {
+    await ftsSearch(inner, options).receive([
+      ["mutable://app/notes/1", { title: "Ana dentist" }],
+    ]);
+    // The node behind fails to give rows; the engine fails a word.
+    const failing = Object.create(inner) as typeof inner;
+    failing.read = (locators) =>
+      locators.some((l) => l.startsWith("mutable://app/notes/"))
+        ? Promise.reject(new Error("disk I/O error"))
+        : inner.read(locators);
+    const engine: SqliteExecutor = {
+      ...executor,
+      query(sql, args) {
+        if ((args ?? []).some((a) => String(a).includes("zebra"))) {
+          throw new Error("fts5: syntax error");
+        }
+        return executor.query(sql, args);
+      },
+    };
+    const node = ftsSearch(failing, { ...options, executor: engine });
+    const answers = await node.read([
+      "mutable://app/notes/{id}?search=dent&format=records",
+      "mutable://app/notes/{id}?search=dent",
+      "mutable://app/notes/{id}?search=zebra",
+    ]);
+    const rows = answers[0][1];
+    assert(isSearchRefusal(rows), JSON.stringify(rows));
+    assertEquals(rows.refused.code, "store");
+    assert(rows.refused.message.includes("disk I/O error"));
+    assertEquals(answers[1][1], ["mutable://app/notes/1"]);
+    const words = answers[2][1];
+    assert(isSearchRefusal(words), JSON.stringify(words));
+    assertEquals(words.refused.code, "engine");
+    assertEquals(words.refused.waitingOn, "FTS5");
+    // A search it could never answer still throws the whole read.
+    await assertRejects(
+      () =>
+        node.read([
+          "mutable://app/notes/{id}?search=dent",
+          "mutable://elsewhere/{id}?search=dent",
+        ]),
+      SearchError,
+    );
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("fts5 - a batch's shared statement that fails is asked again per search, and refuses only the search whose own statement fails", async () => {
+  const { db, executor, inner, options } = await setup(jsonText);
+  try {
+    await ftsSearch(inner, options).receive([
+      ["mutable://app/a/1", { title: "Ana dentist" }],
+      ["mutable://app/b/1", { title: "Ana dentist" }],
+      ["mutable://app/c/1", { title: "Ana dentist" }],
+    ]);
+    const statements: string[] = [];
+    // Every statement of more than one search fails, and so does any
+    // statement that asks about the folder b.
+    const b = scopeToken("mutable://app/b/");
+    const engine: SqliteExecutor = {
+      ...executor,
+      query(sql, args) {
+        statements.push(sql);
+        if (
+          sql.includes("UNION ALL") ||
+          (args ?? []).some((a) => String(a).includes(b))
+        ) {
+          throw new Error("fts5: out of memory");
+        }
+        return executor.query(sql, args);
+      },
+    };
+    const node = ftsSearch(inner, { ...options, executor: engine });
+    const answers = await node.read([
+      "mutable://app/a/{id}?search=dent",
+      "mutable://app/b/{id}?search=dent",
+      "mutable://app/c/{id}?search=dent&format=records&limit=1",
+    ]);
+    assertEquals(answers[0][1], ["mutable://app/a/1"]);
+    const refused = answers[1][1];
+    assert(isSearchRefusal(refused), JSON.stringify(refused));
+    assertEquals(refused.refused.code, "engine");
+    assert(refused.refused.message.includes("out of memory"));
+    assertEquals((answers[2][1] as Output[])[0][0], "mutable://app/c/1");
+    // The shared statement was tried first.
+    assert(statements.some((sql) => sql.includes("UNION ALL")));
+  } finally {
+    db.close();
+  }
 });

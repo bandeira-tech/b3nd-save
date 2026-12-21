@@ -1,4 +1,5 @@
 import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
+import { isSearchRefusal } from "./refusal.ts";
 import { type BindValue, Database } from "@db/sqlite";
 import type {
   Output,
@@ -120,7 +121,7 @@ function subject(
   keys: (node: ProtocolInterfaceNode) => OrderedKeys,
 ) {
   const writer = indexing(inner, { ...layout, textOf });
-  const reader = postingSearch(inner, { ...layout, keys });
+  const reader = postingSearch(inner, { ...layout, keys, page: 256 });
   return {
     writer,
     reader,
@@ -245,6 +246,39 @@ Deno.test("postings - a term finds every word it starts, and only those", async 
   }
 });
 
+Deno.test("postings - a row the postings name and the node no longer holds is skipped, and the page still fills", async () => {
+  const t = await small();
+  const pages = async (first: string) => {
+    const out: string[][] = [];
+    for (let at: string | null = first; at !== null;) {
+      const [[, answer]] = await t.read([at]);
+      const rows = answer as unknown[];
+      const [again, { next }] = rows[rows.length - 1] as [
+        string,
+        { next: string | null },
+      ];
+      out.push(rows.slice(0, -1).map((row) => (row as Output)[0]));
+      at = next === null ? null : again;
+      if (out.length > 20) throw new Error("the paging does not end");
+    }
+    return out;
+  };
+  try {
+    const uris = [1, 2, 3, 4, 5, 6].map((i) => `${NOTES}${i}`);
+    await t.write(uris.map((uri) => [uri, { title: "Ana dentist" }]));
+    // Deletes made past `indexing`: the postings still name 3 and 4.
+    await t.node.receive([[uris[2], null], [uris[3], null]]);
+    assertEquals(
+      await pages(`${SEARCH}dent&format=records&limit=2`),
+      [[uris[0], uris[1]], [uris[4], uris[5]]],
+    );
+    // URIs only: the postings alone answer, and still name them.
+    assertEquals(await t.find("dent"), uris);
+  } finally {
+    t.close();
+  }
+});
+
 Deno.test("postings - what a record no longer says stops finding it", async () => {
   const t = await small();
   try {
@@ -342,10 +376,15 @@ Deno.test("postings - blinded: found by the key holder, unreadable by the node",
       ...layout,
       blind: keyed("guess"),
       keys: nodeKeys,
+      page: 256,
     });
     const [[, none]] = await other.read([SEARCH + "dent"]);
     assertEquals(none, []);
-    const clear = postingSearch(t.node, { ...BY_ACCOUNT, keys: nodeKeys });
+    const clear = postingSearch(t.node, {
+      ...BY_ACCOUNT,
+      keys: nodeKeys,
+      page: 256,
+    });
     const [[, nothing]] = await clear.read([SEARCH + "dent"]);
     assertEquals(nothing, []);
     // A leaf of the other kind is refused, not read as no words.
@@ -538,12 +577,31 @@ Deno.test("postings - a scope with no scheme, routed by its first segment", asyn
   }
 });
 
+Deno.test("postings - postingSearch takes page, with no default", async () => {
+  const inner = await memoryNode();
+  for (const page of [undefined, 0, -1, 1.5, NaN, Infinity, "256"]) {
+    assertThrows(
+      () =>
+        postingSearch(
+          inner,
+          { ...BY_ACCOUNT, keys: nodeKeys, page } as unknown as Parameters<
+            typeof postingSearch
+          >[1],
+        ),
+      Error,
+      "postingSearch: page is required",
+      String(page),
+    );
+  }
+  postingSearch(inner, { ...BY_ACCOUNT, keys: nodeKeys, page: 1 });
+});
+
 Deno.test("postings - backfillPostings indexes what was written past it, and takes out the deleted", async () => {
   const store = await memoryNode();
   const textOf = jsonText;
   const layout = BY_ACCOUNT;
   const writer = indexing(store, { ...layout, textOf });
-  const reader = postingSearch(store, { ...layout, keys: nodeKeys });
+  const reader = postingSearch(store, { ...layout, keys: nodeKeys, page: 256 });
   const notes = "mutable://app/orgs/acme/u1/notes/";
   const find = async (words: string) => {
     const [[, uris]] = await reader.read([
@@ -611,4 +669,31 @@ Deno.test("postings - backfillPostings refuses a prefix wider than one index", a
     Error,
     "does not lie inside one index",
   );
+});
+
+Deno.test("postings - the node behind failing the searches' read refuses each search in its slot; a plain read beside them answers", async () => {
+  const t = await small();
+  try {
+    await t.write([[`${NOTES}1`, { title: "Ana dentist" }]]);
+    // The node behind fails every read of the index. The searches of a
+    // read go to it together, as one read, so they fail together.
+    const read = t.node.read.bind(t.node);
+    t.node.read = (locators) =>
+      locators.some((l) => l.includes("/.search/"))
+        ? Promise.reject(new Error("connection reset"))
+        : read(locators);
+    const answers = await t.read([
+      `${SEARCH}dent`,
+      `${SEARCH}ana&limit=1`,
+      `${NOTES}1`,
+    ]);
+    for (const [, payload] of answers.slice(0, 2)) {
+      assert(isSearchRefusal(payload), JSON.stringify(payload));
+      assertEquals(payload.refused.code, "store");
+      assert(payload.refused.message.includes("connection reset"));
+    }
+    assert(answers[2][1] instanceof Uint8Array);
+  } finally {
+    t.close();
+  }
 });

@@ -224,8 +224,11 @@ async function measure(sorted: boolean) {
     index,
     store: client,
     textOf: jsonText,
+    covers: () => true,
     timeOf,
     refresh: "wait_for",
+    page: 256,
+    deadlineMs: 60_000,
   });
 
   // ── writes ──
@@ -243,8 +246,11 @@ async function measure(sorted: boolean) {
     executor,
     index,
     textOf: jsonText,
+    covers: () => true,
     timeOf,
     refresh: false,
+    page: 256,
+    deadlineMs: 60_000,
   });
   let t = performance.now();
   for (let i = 0; i < corpus.length; i += batch) {

@@ -1,10 +1,11 @@
 /// <reference lib="deno.ns" />
 /**
- * `searchable(node, { textOf: jsonText })`: `?search=` answered by scanning, over the memory
+ * `searchable(node, { textOf: jsonText, page: 256 })`: `?search=` answered by scanning, over the memory
  * store and the SQLite store, through the four operations and nothing else.
  */
 
-import { assert, assertEquals, assertRejects } from "@std/assert";
+import { isSearchRefusal } from "./refusal.ts";
+import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { type BindValue, Database } from "@db/sqlite";
 import type {
   Output,
@@ -70,9 +71,9 @@ async function memoryNode() {
 function subject(
   inner: ProtocolInterfaceNode,
   textOf: TextOf,
-  options: Omit<SearchableOptions, "textOf"> = {},
+  options: Partial<Omit<SearchableOptions, "textOf">> = {},
 ): SearchSubject {
-  const node = searchable(inner, { ...options, textOf });
+  const node = searchable(inner, { page: 256, ...options, textOf });
   return {
     write: async (outputs) => {
       const results = await node.receive(asBytes(outputs));
@@ -153,6 +154,7 @@ Deno.test("searchable: a node that does not list in code-point order is refused,
   const node = searchable(swapping(await memoryNode()), {
     ordered: true,
     textOf: jsonText,
+    page: 256,
   });
   await node.receive(asBytes([
     ["mutable://m/u1/a", { t: "ana" }],
@@ -191,7 +193,7 @@ function recording(inner: ProtocolInterfaceNode) {
   return { node, rounds };
 }
 
-Deno.test("searchable: plain locators pass through, in one read per round with the searches", async () => {
+Deno.test("searchable: plain locators pass through, in a read of their own beside the searches' first round", async () => {
   const { node: inner, rounds } = recording(await memoryNode());
   const node = searchable(inner, { page: 2, textOf: jsonText });
   await node.receive(asBytes([
@@ -237,10 +239,11 @@ Deno.test("searchable: plain locators pass through, in one read per round with t
     ],
   ]);
   assertEquals(answers[4][1], undefined);
-  // The plain locators went out untouched, all in the first round, with
-  // the first page of each search; later rounds carry searches only.
-  assertEquals(rounds[0].filter((l) => plain.includes(l)), plain);
-  assertEquals(rounds[0].length, plain.length + 2);
+  // The plain locators went out untouched, in one read of their own, at
+  // the same time as the first page of each search (so a failure of one
+  // read is not the other's); later rounds carry searches only.
+  assertEquals(rounds[0], plain);
+  assertEquals(rounds[1].length, 2);
   for (const round of rounds.slice(1)) {
     assert(round.every((l) => !plain.includes(l)), JSON.stringify(round));
     assert(round.length <= 2);
@@ -249,7 +252,7 @@ Deno.test("searchable: plain locators pass through, in one read per round with t
 });
 
 Deno.test("searchable: a template answers rows with format=records, a listing URIs with format=uris", async () => {
-  const node = searchable(await memoryNode(), { textOf: jsonText });
+  const node = searchable(await memoryNode(), { textOf: jsonText, page: 256 });
   await node.receive(asBytes([
     ["mutable://m/a/1", { t: "dentist" }],
     ["mutable://m/a/2", { t: "café" }],
@@ -273,7 +276,7 @@ Deno.test("searchable: a template answers rows with format=records, a listing UR
 Deno.test("searchable: sealed records are never found", async () => {
   const sealed: TextOf = (uri, payload) =>
     uri.includes("/sealed/") ? null : payload === undefined ? null : "open";
-  const node = searchable(await memoryNode(), { textOf: sealed });
+  const node = searchable(await memoryNode(), { textOf: sealed, page: 256 });
   await node.receive(asBytes([
     ["mutable://m/sealed/1", { t: "open" }],
     ["mutable://m/open/1", { t: "open" }],
@@ -285,7 +288,7 @@ Deno.test("searchable: sealed records are never found", async () => {
 });
 
 Deno.test("searchable: a refused search rejects the read", async () => {
-  const node = searchable(await memoryNode(), { textOf: jsonText });
+  const node = searchable(await memoryNode(), { textOf: jsonText, page: 256 });
   for (
     const locator of [
       "mutable://m/{id}?search=",
@@ -299,8 +302,28 @@ Deno.test("searchable: a refused search rejects the read", async () => {
   }
 });
 
+Deno.test("searchable: page is required, with no default", async () => {
+  const inner = await memoryNode();
+  for (const page of [undefined, 0, -1, 1.5, NaN, Infinity, "256"]) {
+    assertThrows(
+      () =>
+        searchable(
+          inner,
+          { textOf: jsonText, page } as unknown as SearchableOptions,
+        ),
+      Error,
+      "searchable: page is required",
+      String(page),
+    );
+  }
+  searchable(inner, { textOf: jsonText, page: 1 });
+});
+
 Deno.test("searchable: status says it answers searches", async () => {
-  const status = await searchable(await memoryNode(), { textOf: jsonText })
+  const status = await searchable(await memoryNode(), {
+    textOf: jsonText,
+    page: 256,
+  })
     .status();
   assert(typeof status.details?.search === "string");
 });
@@ -314,7 +337,11 @@ Deno.test("searchable: a page of a dense search reads far less than its region",
       `mutable://m/notes/${String(i).padStart(5, "0")}`,
       { t: i % 3 === 0 ? "nothing here" : "Ana dentist" },
     ]);
-    const node = searchable(inner, { ordered: true, textOf: jsonText });
+    const node = searchable(inner, {
+      ordered: true,
+      textOf: jsonText,
+      page: 256,
+    });
     await node.receive(asBytes(records));
     await node.read(["mutable://m/notes/x"]); // the store's own questions
     const page = async (locator: string) => {
@@ -342,7 +369,7 @@ Deno.test("searchable: a page of a dense search reads far less than its region",
     assert(second.rows < 50, `read ${second.rows} rows for the second page`);
 
     // For scale: in any order, nothing can be ruled out unread.
-    const anyOrder = searchable(inner, { textOf: jsonText });
+    const anyOrder = searchable(inner, { textOf: jsonText, page: 256 });
     meter.rows = 0;
     await anyOrder.read(["mutable://m/notes/{id}?search=dent&limit=5"]);
     assert(meter.rows >= 5000, `read ${meter.rows}`);
@@ -352,7 +379,7 @@ Deno.test("searchable: a page of a dense search reads far less than its region",
 });
 
 Deno.test("searchable: relevance puts whole words first, then fewer words", async () => {
-  const node = searchable(await memoryNode(), { textOf: jsonText });
+  const node = searchable(await memoryNode(), { textOf: jsonText, page: 256 });
   await node.receive(asBytes([
     ["mutable://m/n/a", { t: "dentist on tuesday" }],
     ["mutable://m/n/b", { t: "dent" }],
@@ -378,7 +405,7 @@ Deno.test("searchable: relevance puts whole words first, then fewer words", asyn
 
 Deno.test("searchable: recent needs a timeOf, and puts records with no time last", async () => {
   const inner = await memoryNode();
-  const plain = searchable(inner, { textOf: jsonText });
+  const plain = searchable(inner, { textOf: jsonText, page: 256 });
   await assertRejects(
     () => plain.read(["mutable://m/n/{id}?search=ana&x-order=recent"]),
     Error,
@@ -386,6 +413,7 @@ Deno.test("searchable: recent needs a timeOf, and puts records with no time last
   );
   const node = searchable(inner, {
     textOf: jsonText,
+    page: 256,
     timeOf: (_uri, payload) => {
       const value = JSON.parse(new TextDecoder().decode(payload as Uint8Array));
       return typeof value.updatedAt === "number" ? value.updatedAt : null;
@@ -406,4 +434,38 @@ Deno.test("searchable: recent needs a timeOf, and puts records with no time last
     "mutable://m/n/d",
     "mutable://m/n/b",
   ]);
+});
+
+Deno.test("searchable: the node behind failing the searches refuses them in their slots; a plain read's failure throws", async () => {
+  const inner: ProtocolInterfaceNode = await memoryNode();
+  await inner.receive(asBytes([["mutable://m/n/a", { t: "ana" }]]));
+  let failSearches = true;
+  const flaky: ProtocolInterfaceNode = {
+    receive: (outputs) => inner.receive(outputs),
+    read: <T = unknown>(locators: string[]) =>
+      locators.some((l) => l.includes("fn=") || l.includes("sortBy="))
+        ? (failSearches
+          ? Promise.reject(new Error("timeout reading region"))
+          : inner.read<T>(locators))
+        : (failSearches
+          ? inner.read<T>(locators)
+          : Promise.reject(new Error("record read failed"))),
+    observe: (locators, signal) => inner.observe(locators, signal),
+    status: () => inner.status(),
+  };
+  const node = searchable(flaky, { textOf: jsonText, page: 256 });
+  const answers = await node.read([
+    "mutable://m/n/{id}?search=ana",
+    "mutable://m/n/a",
+  ]);
+  const refused = answers[0][1];
+  assert(isSearchRefusal(refused), JSON.stringify(refused));
+  assertEquals(refused.refused.code, "store");
+  assert(answers[1][1] instanceof Uint8Array);
+  failSearches = false;
+  await assertRejects(
+    () => node.read(["mutable://m/n/{id}?search=ana", "mutable://m/n/a"]),
+    Error,
+    "record read failed",
+  );
 });

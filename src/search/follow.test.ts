@@ -927,7 +927,13 @@ const fts5Rig: MakeRig = async (textOf) => {
   await sqlite.provisionEntity(sqlite.entitySupport(BYTES_ENTITY));
   provisionFtsSearch(executor, "t_search", { prefixes: [] });
   const store = new SaveClient(mapToBytes, BYTES_ENTITY, sqlite);
-  const options = { executor, textOf, scope: [APP], table: "t_search" };
+  const options = {
+    executor,
+    textOf,
+    scope: [APP],
+    table: "t_search",
+    deadlineMs: 30_000,
+  };
   return {
     store,
     search: ftsSearch(store, options),
@@ -955,7 +961,7 @@ const postingsRig: MakeRig = async (textOf) => {
   const options = { ...BY_ORG, textOf };
   return {
     store,
-    search: postingSearch(store, { ...BY_ORG, keys: nodeKeys }),
+    search: postingSearch(store, { ...BY_ORG, keys: nodeKeys, page: 256 }),
     lanes: ["acme", "beta", "c"].map((org) => {
       const prefix = `mutable://app/orgs/${org}/`;
       return {
@@ -1015,7 +1021,13 @@ function fts5JournalRig(retain: number): MakeRig {
         nudge: null,
       }),
     );
-    const options = { executor, textOf, scope: [APP], table: "t_search" };
+    const options = {
+      executor,
+      textOf,
+      scope: [APP],
+      table: "t_search",
+      deadlineMs: 30_000,
+    };
     return {
       store: writers[0],
       search: ftsSearch(reader, options),
@@ -1059,7 +1071,7 @@ function postingsJournalRig(retain: number): MakeRig {
     const options = { ...BY_ORG, textOf };
     return {
       store: writers[0],
-      search: postingSearch(reader, { ...BY_ORG, keys: nodeKeys }),
+      search: postingSearch(reader, { ...BY_ORG, keys: nodeKeys, page: 256 }),
       lanes: ["acme", "beta", "c"].map((org) => {
         const prefix = `mutable://app/orgs/${org}/`;
         return {
@@ -1140,6 +1152,7 @@ Deno.test({
         executor,
         index,
         textOf,
+        covers: () => true,
         store,
         // A search right after a catch-up must see what was handed on, so
         // each `_bulk` refreshes before it answers. `"wait_for"` would also
@@ -1149,6 +1162,8 @@ Deno.test({
         // between its pages), so `"wait_for"` made this test take minutes,
         // which looked like a hang. `true` takes a few ms per `_bulk`.
         refresh: true,
+        page: 256,
+        deadlineMs: 30_000,
       };
       const search = elasticsearchSearch(options);
       return {
@@ -1189,7 +1204,15 @@ Deno.test({
     const neo4jRig: MakeRig = async (textOf) => {
       await executor.wipe();
       const store = await memoryStore();
-      const search = neo4jSearch({ executor, textOf, store });
+      const search = neo4jSearch({
+        executor,
+        space: "follow",
+        covers: () => true,
+        textOf,
+        store,
+        page: 256,
+        deadlineMs: 30_000,
+      });
       return {
         store,
         search,

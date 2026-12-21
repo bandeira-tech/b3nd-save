@@ -7,7 +7,15 @@
  *     (:Doc {uri, key, words, time?})-[:SAYS]->(:Word {w})
  *
  *     await provisionNeo4jSearch(executor);
- *     const search = neo4jSearch({ executor, textOf: jsonText, store });
+ *     const search = neo4jSearch({
+ *       executor,
+ *       space: "app.notes@1", // its own part of the graph
+ *       covers: () => true,   // the URIs it holds
+ *       textOf: jsonText,
+ *       store,
+ *       page: 256,
+ *       deadlineMs: 2_000,
+ *     });
  *     await store.receive(outputs);
  *     await search.receive(outputs);
  *     await search.read([
@@ -55,8 +63,12 @@
  *   - few edges (at most `page`): start from those words and keep the
  *     docs inside the locator's range that say every word;
  *   - many: walk the range in order and check each doc's words, which a
- *     dense word with a small `limit` ends early; if `page` docs pass
- *     without filling the page, go on from the words instead.
+ *     dense word with a small `limit` ends early. A walk that passes its
+ *     docs without filling the page walks twice as far the round after,
+ *     until the docs it has walked and would walk are as many as the
+ *     word's edges: then it goes on from the words. When the docs left in
+ *     its range are fewer than the word's edges (and at most `REST`
+ *     pages), it walks all of them instead.
  *
  * A template's holes are checked by `inScope` here, a page of candidates
  * at a time, until the limit is filled; the cursor is the last URI.
@@ -88,6 +100,35 @@
  * This node knows which URIs match. A search that asks for rows
  * (`format=records` on a template, a glob listing without `format=uris`)
  * reads them from `store`; without a store it is refused.
+ *
+ * A URI the graph names and the store no longer holds is a delete the
+ * graph has not followed yet (a follower behind, a writer between its two
+ * writes). Its row is skipped, and the graph is asked again after it, so
+ * the page still holds `limit` rows when that many follow. A search for
+ * URIs reads no rows, so it can still name such a URI until the graph
+ * takes the delete.
+ *
+ * ## Failures and the deadline
+ *
+ * Each locator is answered in its own slot, or refused there with a
+ * refusal payload (`refusal.ts`); a failure touches only the slots it
+ * reached. Plain and ranked searches are separate statements, so one may
+ * fail and the other answer. A round's statement holds every search still
+ * going, the shared read of each word with them, and Neo4j does not say
+ * whose part failed; so when it fails, each of those searches goes on
+ * alone, and is refused (`code: "engine"`) only when its own statement
+ * fails too. That costs a statement per search on a failure, inside the
+ * same deadline. A store read that fails refuses
+ * the searches that wanted rows (`code: "store"`); searches for URIs are
+ * answered.
+ *
+ * A read takes at most `deadlineMs`, its rounds and its rows together. At
+ * the deadline every search already answered keeps its answer, every other
+ * is refused with `code: "deadline"`, naming what the read waited on
+ * (Neo4j, or the store), and the statement in flight is handed an aborted
+ * signal. A locator this node could never answer (not a search, no words,
+ * an order it does not declare, rows with no store) still throws, before
+ * anything is asked.
  */
 
 import type {
@@ -98,6 +139,7 @@ import type {
 import { upperBound } from "../template/template.ts";
 import {
   answerPage,
+  askedAfter,
   compareUris,
   isSearch,
   parseSearchLocator,
@@ -111,12 +153,19 @@ import {
   timeKey,
 } from "./rank.ts";
 import { SearchError, type TextOf, type TimeOf, words } from "./text.ts";
+import { answerEach, checkDeadline, type Slots, within } from "./deadline.ts";
 
 /** Runs one Cypher statement and hands back its rows as objects. */
 export interface Neo4jExecutor {
+  /**
+   * A search's statements come with `signal`, which fires at the read's
+   * deadline: an executor that passes it on (to `fetch`) stops the request
+   * there. One that ignores it is not waited for past the deadline.
+   */
   run(
     cypher: string,
     params?: Record<string, unknown>,
+    options?: { signal?: AbortSignal },
   ): Promise<Record<string, unknown>[]>;
 }
 
@@ -127,15 +176,39 @@ export interface Neo4jRecordSource {
 
 export interface Neo4jSearchOptions {
   executor: Neo4jExecutor;
+  /**
+   * The index's own part of the graph: every doc, word and folder it
+   * writes carries `space`, and it reads nothing else. Required. One per
+   * index (a declaration's `name@version`), so two indexes over the same
+   * records keep their own words and answer apart, and filling one reads
+   * and writes nothing of another's. A graph holds any number of spaces.
+   */
+  space: string;
+  /**
+   * The URIs this index holds. A write to any other URI is accepted and
+   * sends nothing to the graph, and a backfill takes none of them in.
+   * Required: a declaration's `covers`, or `() => true` for every URI the
+   * node is given.
+   */
+  covers: (uri: string) => boolean;
   /** What a record says, as its protocol reads it. Required. */
   textOf: TextOf;
   /** Where rows are read from when a search asks for rows. */
   store?: Neo4jRecordSource;
   /**
    * The most candidates asked for per locator per round, and the most
-   * docs a walk passes before it goes on from the words. Default 256.
+   * docs a walk passes before it goes on from the words. Required, a whole
+   * number from 1: the measures here ran 256.
    */
-  page?: number;
+  page: number;
+  /**
+   * The most milliseconds a read may take, rounds and rows together.
+   * Required. Past it each search not yet answered is refused in its slot
+   * (`code: "deadline"`, `waitingOn` Neo4j or the store), and the statement
+   * in flight is aborted (see `Neo4jExecutor.run`). It bounds `status()`
+   * too: a graph that does not answer its probe in time is `unhealthy`.
+   */
+  deadlineMs: number;
   /**
    * A record's time, as its protocol reads it. Given, each doc keeps it and
    * the node answers `x-order=recent`; without it, that order is refused.
@@ -144,24 +217,67 @@ export interface Neo4jSearchOptions {
   timeOf?: TimeOf;
 }
 
-/** The statements that make the graph's constraints and indexes. */
+/**
+ * The statements that make the graph's constraints and indexes. Every one
+ * leads with `space`, so a seek stays inside one index's part of the
+ * graph: a word's seek is `space = $space AND w STARTS WITH $start`, a
+ * walk `space = $space AND key >= $from AND key < $to`.
+ */
 export const NEO4J_SEARCH_SCHEMA = [
-  "CREATE CONSTRAINT b3nd_folder_path IF NOT EXISTS FOR (f:Folder) REQUIRE f.path IS UNIQUE",
-  "CREATE CONSTRAINT b3nd_doc_uri IF NOT EXISTS FOR (d:Doc) REQUIRE d.uri IS UNIQUE",
-  "CREATE CONSTRAINT b3nd_word_w IF NOT EXISTS FOR (w:Word) REQUIRE w.w IS UNIQUE",
-  "CREATE RANGE INDEX b3nd_doc_key IF NOT EXISTS FOR (d:Doc) ON (d.key)",
+  // Made before spaces: one graph for every index. Their uniqueness would
+  // refuse a second space's doc of the same URI.
+  "DROP CONSTRAINT b3nd_folder_path IF EXISTS",
+  "DROP CONSTRAINT b3nd_doc_uri IF EXISTS",
+  "DROP CONSTRAINT b3nd_word_w IF EXISTS",
+  "DROP INDEX b3nd_doc_key IF EXISTS",
+  "CREATE CONSTRAINT b3nd_search_folder IF NOT EXISTS FOR (f:Folder) REQUIRE (f.space, f.path) IS UNIQUE",
+  "CREATE CONSTRAINT b3nd_search_doc IF NOT EXISTS FOR (d:Doc) REQUIRE (d.space, d.uri) IS UNIQUE",
+  "CREATE CONSTRAINT b3nd_search_word IF NOT EXISTS FOR (w:Word) REQUIRE (w.space, w.w) IS UNIQUE",
+  "CREATE RANGE INDEX b3nd_search_doc_key IF NOT EXISTS FOR (d:Doc) ON (d.space, d.key)",
 ];
 
 /**
  * Make the constraints and indexes, and wait for them to be online. Asked
- * for once, by whoever owns the database. Each unique constraint is backed
- * by a range index, which `STARTS WITH` seeks through.
+ * for once, by whoever owns the database; every space shares them. Each
+ * unique constraint is backed by a range index, which `STARTS WITH` seeks
+ * through. A graph written before spaces holds docs with no `space`,
+ * which no search reads: wipe it and fill each index again.
  */
 export async function provisionNeo4jSearch(
   executor: Neo4jExecutor,
 ): Promise<void> {
   for (const cypher of NEO4J_SEARCH_SCHEMA) await executor.run(cypher);
   await executor.run("CALL db.awaitIndexes(300)");
+}
+
+/**
+ * Take one space out of the graph: its docs, words and folders, `batch`
+ * nodes per statement. For an index retired, once nothing reads it.
+ */
+export async function dropNeo4jSpace(
+  executor: Neo4jExecutor,
+  space: string,
+  batch: number,
+): Promise<void> {
+  checkSpace(space, "dropNeo4jSpace");
+  if (!Number.isInteger(batch) || batch < 1) {
+    throw new Error(`dropNeo4jSpace: batch must be a whole number above 0`);
+  }
+  for (const label of ["Doc", "Word", "Folder"]) {
+    for (;;) {
+      const [row] = await executor.run(
+        `MATCH (n:${label}) WHERE n.space = $space WITH n LIMIT $batch DETACH DELETE n RETURN count(*) AS n`,
+        { space, batch },
+      );
+      if (Number(row?.n ?? 0) === 0) break;
+    }
+  }
+}
+
+function checkSpace(space: unknown, who: string): asserts space is string {
+  if (typeof space !== "string" || space.length === 0) {
+    throw new Error(`${who}: space is required, a non-empty string`);
+  }
 }
 
 /** The first code unit `orderKey` spells another way. */
@@ -212,10 +328,17 @@ export function foldersOf(uri: string): string[] {
   return out;
 }
 
+/** The text up to and with its last "/", or "" when it holds none. */
+function directory(uri: string): string {
+  return uri.slice(0, uri.lastIndexOf("/") + 1);
+}
+
 /** One record as the graph is told it: new words, or none (take it out). */
 interface Row {
   uri: string;
   key: string;
+  /** `orderKey` of its directory: what a batch's shared read sorts by. */
+  dir: string;
   words: string[] | null;
   /** Its time, or null for none (and the property is taken out). */
   time: number | null;
@@ -225,62 +348,99 @@ interface Row {
 const RECEIVE_CYPHER = `
 UNWIND $rows AS row
 CALL (row) {
-  MATCH (:Doc {uri: row.uri})-[s:SAYS]->(w:Word)
+  MATCH (:Doc {space: $space, uri: row.uri})-[s:SAYS]->(w:Word)
   WHERE row.words IS NULL OR NOT w.w IN row.words
   DELETE s
 }
 CALL (row) {
   WITH row WHERE row.words IS NULL
-  MATCH (d:Doc {uri: row.uri})
+  MATCH (d:Doc {space: $space, uri: row.uri})
   DETACH DELETE d
 }
 CALL (row) {
   WITH row WHERE row.words IS NOT NULL
-  OPTIONAL MATCH (had:Doc {uri: row.uri})
+  OPTIONAL MATCH (had:Doc {space: $space, uri: row.uri})
   WITH row, had IS NULL AS fresh
-  MERGE (d:Doc {uri: row.uri})
-  SET d.key = row.key, d.words = row.words, d.time = row.time
+  MERGE (d:Doc {space: $space, uri: row.uri})
+  SET d.key = row.key, d.dir = row.dir, d.words = row.words, d.time = row.time
   WITH row, d, fresh
   CALL (row, d, fresh) {
     WITH row, d WHERE fresh AND size(row.folders) > 0
     CALL (row) {
       UNWIND row.folders AS path
-      MERGE (:Folder {path: path})
+      MERGE (:Folder {space: $space, path: path})
     }
     CALL (row) {
       UNWIND range(1, size(row.folders) - 1) AS i
-      MATCH (up:Folder {path: row.folders[i - 1]})
-      MATCH (down:Folder {path: row.folders[i]})
+      MATCH (up:Folder {space: $space, path: row.folders[i - 1]})
+      MATCH (down:Folder {space: $space, path: row.folders[i]})
       MERGE (up)-[:HOLDS]->(down)
     }
-    MATCH (parent:Folder {path: row.folders[size(row.folders) - 1]})
+    MATCH (parent:Folder {space: $space, path: row.folders[size(row.folders) - 1]})
     CREATE (parent)-[:HOLDS]->(d)
   }
   CALL (row, d) {
     UNWIND row.words AS word
-    MERGE (w:Word {w: word})
+    MERGE (w:Word {space: $space, w: word})
     MERGE (d)-[:SAYS]->(w)
   }
 }`;
 
 /**
  * One round for a batch of searches. Per locator (`ask`): the rarest term
- * and its edge count, then one of three ways (see the module comment). A
- * walk that passes `$budget` docs without filling `$take` says how far it
- * got (`scanned`, `last`), so the next round goes on from the words.
+ * and its edge count, then one of four ways (see the module comment). A
+ * walk that passes `$budget` docs (`page` times 2 to the round) without
+ * filling `$take` says how far it got (`scanned`, `last`), and the
+ * locator says how many docs it has walked so far (`ask.walked`).
  *
  * A way not taken must cost nothing, and a `WHERE mode = …` in front of a
  * subquery does not see to it: the planner puts that filter after the
  * index seek, so every way would read its range. So the way chosen is
- * written into each seek's own bounds instead: a way not taken seeks the
- * words that start with null, or the empty range `[from, from)`. For the
- * same reason the docs reached from the words carry no label: with one,
- * the planner seeks the whole range on `Doc.key` too and joins the two.
- * Only a doc says a word, so nothing else is reached.
+ * written into each seek's own bounds instead: a walk not taken seeks the
+ * empty range `[from, from)`. For the same reason the docs reached from
+ * the words carry no label: with one, the planner seeks the whole range on
+ * `Doc.key` too and joins the two. Only a doc says a word, so nothing else
+ * is reached.
  *
  * Each term's edge count is read once per round (`$terms`, every term of
  * the batch once), not once per locator: an omnibar asks the same words
  * under every root, and a one-letter term starts hundreds of words.
+ *
+ * Which way is cheaper for a locator whose walk gave way depends on the
+ * word's edges and on how many locators share them: a read of the edges
+ * is paid once for every locator that goes from that word this round, so
+ * each pays its `share` (the edges over their number). Only a locator of
+ * one folder shares: one that spans folders (a glob) checks every doc the
+ * word reaches, and pays for all of them. A word of at most `$most` edges
+ * is read from its words at once, as before. Past that, the docs left in
+ * its range are counted, at most `$most`: when they are fewer than the
+ * share, the rest
+ * of the range is walked (`rest`), and otherwise it goes from the words.
+ * A range longer than that walks twice as many docs each round, until the
+ * docs walked and to walk reach the share. So a small folder that lacks
+ * a word dense elsewhere (the shared folder of the omnibar measure, with
+ * no date in it, and `2026`) walks the 46 docs it has left, where it read
+ * every edge of the word.
+ *
+ * So are the edges themselves. Every locator going from the words this
+ * round is grouped by the term it starts from, and each such term's edges
+ * are read once for its group (`byWords`). Each doc reached is handed to
+ * the locators that can hold it: those whose template names the docs of
+ * one folder are found by the doc's `dir` in `$byDir`, the others
+ * (`$wide`: globs, holes that span folders) are each asked. Before, a
+ * word rare under one folder and dense elsewhere was read whole once per
+ * locator whose folder lacked it: 2,184,204 db hits for 50 locators on
+ * the omnibar measure's typical org.
+ *
+ * The docs of a shared read are handed out, and the matches of each
+ * locator collected, before they are sorted: sorted first, the planner
+ * read every doc's key, words and URI to sort all 40,047 docs that say
+ * `quorvex` (201,267 db hits for one locator, where 80,879 had done).
+ *
+ * Every walk orders by `space` and then `key`, the order of the index it
+ * seeks: ordered by `key` alone, the planner did not see that the index
+ * hands docs back in that order, and read the whole range to sort it
+ * (2,001 db hits for a page of the tenant's notes, where it took 17).
  *
  * The seeks say `USING INDEX SEEK`, not `USING INDEX`: the plan is cached
  * per size of `$asks`, and for a batch of one the planner met the plain
@@ -289,7 +449,8 @@ CALL (row) {
 const SEARCH_CYPHER = `
 UNWIND $terms AS t
 CALL (t) {
-  MATCH (w:Word) WHERE w.w STARTS WITH t
+  MATCH (w:Word) USING INDEX SEEK w:Word(space, w)
+  WHERE w.space = $space AND w.w STARTS WITH t
   RETURN sum(COUNT { (w)<-[:SAYS]-() }) AS df
 }
 WITH collect({ t: t, df: df }) AS counts
@@ -300,40 +461,98 @@ CALL (ask, counts) {
   WITH c.t AS t, c.df AS df ORDER BY df ASC LIMIT 1
   RETURN t AS rarest, df AS rare
 }
-WITH ask, rarest, rare, CASE
-  WHEN rare = 0 THEN 'none'
-  WHEN ask.words OR rare <= $budget THEN 'words'
-  ELSE 'walk' END AS mode
-WITH ask, mode,
-  CASE mode WHEN 'words' THEN rarest END AS start,
-  CASE mode WHEN 'walk' THEN ask.to ELSE ask.from END AS walkTo
-CALL (ask, start) {
-  MATCH (w:Word) USING INDEX SEEK w:Word(w) WHERE w.w STARTS WITH start
+CALL (ask, rare) {
+  WITH CASE WHEN ask.walked > 0 AND NOT ask.long AND rare > $most
+    THEN ask.to ELSE ask.from END AS countTo
+  MATCH (d:Doc) USING INDEX SEEK d:Doc(space, key)
+  WHERE d.space = $space AND d.key >= ask.from AND d.key < countTo
+  WITH d LIMIT $most
+  RETURN count(d) AS left
+}
+ORDER BY ask.i
+WITH collect({ ask: ask, rarest: rarest, rare: rare, left: left }) AS pre
+WITH [p IN pre | p {
+  .*,
+  share: CASE WHEN p.ask.flat
+    THEN p.rare / (1 + size([q IN pre WHERE q.ask.i <> p.ask.i
+      AND q.ask.flat AND q.ask.walked > 0 AND q.rarest = p.rarest]))
+    ELSE p.rare END
+}] AS pre
+WITH [p IN pre | p {
+  .*,
+  mode: CASE
+    WHEN p.rare = 0 THEN 'none'
+    WHEN p.rare <= $page THEN 'words'
+    WHEN p.ask.walked > 0 AND p.rare <= $most THEN 'words'
+    WHEN p.ask.walked > 0 AND NOT p.ask.long AND p.left < $most THEN
+      CASE WHEN p.left < p.share THEN 'rest' ELSE 'words' END
+    WHEN p.ask.walked > 0 AND p.ask.walked + $budget >= p.share THEN 'words'
+    ELSE 'walk' END
+}] AS pre
+WITH [p IN pre | p {
+  .*, start: CASE p.mode WHEN 'words' THEN p.rarest END
+}] AS plans
+CALL (plans) {
+  UNWIND plans AS p
+  WITH DISTINCT p.start AS start WHERE start IS NOT NULL
+  MATCH (w:Word) USING INDEX SEEK w:Word(space, w)
+  WHERE w.space = $space AND w.w STARTS WITH start
   MATCH (w)<-[:SAYS]-(d)
-  WITH DISTINCT d
+  WITH DISTINCT start, d
+  WITH start, d,
+    [i IN coalesce($byDir[d.dir], []) + $wide WHERE plans[i].start = start]
+    AS mine
+  WHERE size(mine) > 0
+  UNWIND mine AS i
+  WITH i, plans[i].ask AS ask, d
   WHERE d.key >= ask.from AND d.key < ask.to
     AND all(t IN ask.terms WHERE any(v IN d.words WHERE v STARTS WITH t))
-  WITH d.key AS key, d.uri AS uri
-  ORDER BY key LIMIT $take
-  RETURN collect(uri) AS byWords
+  WITH i, collect([d.key, d.uri]) AS found
+  UNWIND found AS f
+  WITH i, f ORDER BY f[0]
+  WITH i, collect(f[1])[0..$take] AS uris
+  RETURN collect([i, uris]) AS byWords
+}
+UNWIND plans AS p
+WITH p.ask AS ask, p.mode AS mode, p.left AS left, byWords,
+  CASE p.mode WHEN 'walk' THEN p.ask.to ELSE p.ask.from END AS walkTo,
+  CASE p.mode WHEN 'rest' THEN p.ask.to ELSE p.ask.from END AS restTo
+CALL (ask, restTo) {
+  MATCH (d:Doc) USING INDEX SEEK d:Doc(space, key)
+  WHERE d.space = $space AND d.key >= ask.from AND d.key < restTo
+  WITH d ORDER BY d.space ASC, d.key ASC
+  WITH d WHERE all(t IN ask.terms WHERE any(v IN d.words WHERE v STARTS WITH t))
+  WITH d LIMIT $take
+  RETURN collect(d.uri) AS byRest
 }
 CALL (ask, walkTo) {
-  MATCH (d:Doc) USING INDEX SEEK d:Doc(key)
-  WHERE d.key >= ask.from AND d.key < walkTo
-  WITH d ORDER BY d.key ASC LIMIT $budget
+  MATCH (d:Doc) USING INDEX SEEK d:Doc(space, key)
+  WHERE d.space = $space AND d.key >= ask.from AND d.key < walkTo
+  WITH d ORDER BY d.space ASC, d.key ASC LIMIT $budget
   WITH d WHERE all(t IN ask.terms WHERE any(v IN d.words WHERE v STARTS WITH t))
   WITH d LIMIT $take
   RETURN collect(d.uri) AS byWalk
 }
-WITH ask, mode, byWords, byWalk,
+WITH ask, mode, left, byWords, byRest + byWalk AS byWalk,
   CASE WHEN size(byWalk) < $take THEN walkTo ELSE ask.from END AS scanTo
 CALL (ask, scanTo) {
-  MATCH (d:Doc) USING INDEX SEEK d:Doc(key)
-  WHERE d.key >= ask.from AND d.key < scanTo
-  WITH d.key AS key ORDER BY key ASC LIMIT $budget
-  RETURN count(key) AS scanned, max(key) AS last
+  MATCH (d:Doc) USING INDEX SEEK d:Doc(space, key)
+  WHERE d.space = $space AND d.key >= ask.from AND d.key < scanTo
+  WITH d ORDER BY d.space ASC, d.key ASC LIMIT $budget
+  RETURN count(d) AS scanned, max(d.key) AS last
 }
-RETURN ask.i AS i, mode, byWords + byWalk AS hits, scanned, last`;
+RETURN ask.i AS i, mode, left,
+  coalesce(head([x IN byWords WHERE x[0] = ask.i | x[1]]), []) + byWalk AS hits,
+  scanned, last`;
+
+/**
+ * After a walk gave way, the most docs left in a locator's range that are
+ * counted, and walked rather than read from the words, in `page`s.
+ */
+const REST = 16;
+
+/** A walk's budget doubles each round, up to `page` times 2 to this. */
+const WALK_DOUBLINGS = 6;
 
 /**
  * One round of ranked searches. Per locator, the candidates (from the
@@ -347,7 +566,7 @@ UNWIND $asks AS ask
 CALL (ask) {
   UNWIND ask.terms AS t
   CALL (t) {
-    MATCH (w:Word) WHERE w.w STARTS WITH t
+    MATCH (w:Word) WHERE w.space = $space AND w.w STARTS WITH t
     RETURN sum(COUNT { (w)<-[:SAYS]-() }) AS df
   }
   WITH t, df ORDER BY df ASC LIMIT 1
@@ -357,15 +576,16 @@ WITH ask, rare,
   CASE WHEN rare > 0 AND rare <= $budget THEN rarest END AS start,
   CASE WHEN rare > $budget THEN ask.to ELSE ask.from END AS walkTo
 CALL (ask, start) {
-  MATCH (w:Word) USING INDEX w:Word(w) WHERE w.w STARTS WITH start
+  MATCH (w:Word) USING INDEX w:Word(space, w)
+  WHERE w.space = $space AND w.w STARTS WITH start
   MATCH (w)<-[:SAYS]-(d)
   WITH DISTINCT d
   WHERE d.key >= ask.from AND d.key < ask.to
   RETURN collect(d) AS byWords
 }
 CALL (ask, walkTo) {
-  MATCH (d:Doc) USING INDEX d:Doc(key)
-  WHERE d.key >= ask.from AND d.key < walkTo
+  MATCH (d:Doc) USING INDEX d:Doc(space, key)
+  WHERE d.space = $space AND d.key >= ask.from AND d.key < walkTo
   RETURN collect(d) AS byWalk
 }
 UNWIND byWords + byWalk AS d
@@ -397,9 +617,11 @@ interface RankedPending {
   kept: { uri: string; key: RankKey }[];
   need: number;
   done: boolean;
+  /** The slot of the read it answers. */
+  slot: number;
 }
 
-function rankedPending(asked: SearchLocator): RankedPending {
+function rankedPending(asked: SearchLocator, slot: number): RankedPending {
   const from = orderKey(asked.lower);
   const to = asked.upper === null ? TOP : orderKey(asked.upper);
   return {
@@ -411,6 +633,7 @@ function rankedPending(asked: SearchLocator): RankedPending {
     kept: [],
     need: asked.limit === undefined ? Infinity : asked.limit + 1,
     done: from >= to,
+    slot,
   };
 }
 
@@ -421,14 +644,44 @@ interface Pending {
   from: string;
   to: string;
   /** Go on from the words, after a walk that did not fill its page. */
-  words: boolean;
+  /** Docs its walks have passed so far without filling the page. */
+  walked: number;
+  /** True once its range was counted at `REST` pages or more: not again. */
+  long: boolean;
+  /**
+   * `orderKey` of the one folder every URI in scope is directly in, when
+   * the locator is a template that names one folder's docs; null: any.
+   */
+  dir: string | null;
   /** Matches in scope so far, in order; at most `need`. */
   kept: string[];
   need: number;
   done: boolean;
+  /** The slot of the read it answers. */
+  slot: number;
 }
 
-function pending(asked: SearchLocator): Pending {
+/** A template's literal text and simple holes, with no "/" after its prefix. */
+const ONE_FOLDER = /^(?:[^/{}]|\{[A-Za-z0-9_]+\})*$/;
+
+/**
+ * The folder a search's URIs are all directly in: a template whose text
+ * after its literal prefix has no "/" and only `{var}` holes, which match
+ * no "/". Null for any other locator.
+ */
+function oneFolder(asked: SearchLocator): string | null {
+  if (asked.plan === null) return null;
+  const mark = asked.locator.indexOf("?");
+  const path = mark < 0 ? asked.locator : asked.locator.slice(0, mark);
+  if (!path.startsWith(asked.lower)) return null;
+  if (asked.plan.tail.some((piece) => piece.kind === "hole" && piece.many)) {
+    return null;
+  }
+  if (!ONE_FOLDER.test(path.slice(asked.lower.length))) return null;
+  return orderKey(directory(asked.lower));
+}
+
+function pending(asked: SearchLocator, slot: number): Pending {
   const strict = asked.cursor !== undefined &&
     compareUris(asked.cursor, asked.lower) >= 0;
   const from = strict ? after(orderKey(asked.cursor!)) : orderKey(asked.lower);
@@ -437,16 +690,24 @@ function pending(asked: SearchLocator): Pending {
     asked,
     from,
     to,
-    words: false,
+    walked: 0,
+    long: false,
+    dir: oneFolder(asked),
     kept: [],
     need: asked.limit === undefined ? Infinity : asked.limit + 1,
     done: from >= to,
+    slot,
   };
 }
 
 /** What `neo4jSearch` keeps for `backfillNeo4j`. */
 interface Inner {
   executor: Neo4jExecutor;
+  space: string;
+  covers: (uri: string) => boolean;
+  rowOf(uri: string, payload: unknown): Row;
+  /** Write rows to the graph; throws when it does not take them. */
+  write(rows: Row[]): Promise<void>;
 }
 const inners = new WeakMap<ProtocolInterfaceNode, Inner>();
 
@@ -454,15 +715,29 @@ const inners = new WeakMap<ProtocolInterfaceNode, Inner>();
 export function neo4jSearch(
   options: Neo4jSearchOptions,
 ): ProtocolInterfaceNode {
-  const { executor, store } = options;
+  const { executor, store, space, covers } = options;
   if (!executor || typeof executor.run !== "function") {
     throw new Error("neo4jSearch: executor is required");
+  }
+  checkSpace(space, "neo4jSearch");
+  if (typeof covers !== "function") {
+    throw new Error(
+      "neo4jSearch: covers is required, the URIs this index holds (() => true for all)",
+    );
   }
   const textOf = options.textOf;
   if (typeof textOf !== "function") {
     throw new Error("neo4jSearch: textOf is required");
   }
-  const page = Math.max(1, Math.floor(options.page ?? 256));
+  const page = options.page;
+  if (!Number.isInteger(page) || page < 1) {
+    throw new Error(
+      `neo4jSearch: page is required, a whole number from 1; got ${
+        String(page)
+      }`,
+    );
+  }
+  const deadlineMs = checkDeadline(options.deadlineMs, "neo4jSearch");
   const timeOf = options.timeOf;
   if (timeOf !== undefined && typeof timeOf !== "function") {
     throw new Error("neo4jSearch: timeOf, when given, must be a function");
@@ -471,8 +746,11 @@ export function neo4jSearch(
     ? ["relevance"] as const
     : ["relevance", "recent"] as const;
 
-  /** Run every ranked search to its page, one statement per round. */
-  async function rank(all: RankedPending[]): Promise<void> {
+  /**
+   * Run every ranked search to its page, one statement per round. A
+   * statement that fails refuses the slots it was asked for.
+   */
+  async function rank(all: RankedPending[], slots: Slots): Promise<void> {
     for (let round = 0;; round++) {
       const live = all.filter((p) => !p.done);
       if (live.length === 0) return;
@@ -481,21 +759,39 @@ export function neo4jSearch(
         page * 2 ** round,
         Math.max(...live.map((p) => p.need - p.kept.length)),
       );
-      const rows = await executor.run(RANKED_CYPHER, {
-        asks: live.map((p, i) => ({
-          i,
-          terms: p.asked.search.terms,
-          from: p.from,
-          to: p.to,
-          order: p.asked.order,
-          after: p.after,
-          afterKey: p.afterKey,
-        })),
-        take: Number.isFinite(take) ? take : 2 ** 31 - 1,
-        budget: page,
-        whole: RELEVANCE_WHOLE,
-        most: RELEVANCE_WORDS,
-      });
+      let rows: Record<string, unknown>[];
+      try {
+        rows = await slots.wait(
+          "Neo4j",
+          (signal) =>
+            executor.run(RANKED_CYPHER, {
+              space,
+              asks: live.map((p, i) => ({
+                i,
+                terms: p.asked.search.terms,
+                from: p.from,
+                to: p.to,
+                order: p.asked.order,
+                after: p.after,
+                afterKey: p.afterKey,
+              })),
+              take: Number.isFinite(take) ? take : 2 ** 31 - 1,
+              budget: page,
+              whole: RELEVANCE_WHOLE,
+              most: RELEVANCE_WORDS,
+            }, { signal }),
+        );
+      } catch (e) {
+        // One statement asked for them all, and Neo4j does not say whose
+        // part failed: each goes on alone, refused only where it fails.
+        if (live.length > 1) {
+          for (const p of live) await rank([p], slots);
+          return;
+        }
+        slots.fail(live.map((p) => p.slot), "engine", "Neo4j", e);
+        for (const p of live) p.done = true;
+        return;
+      }
       const got = new Map(rows.map((row) => [Number(row.i), row]));
       live.forEach((p, i) => {
         const hits = (got.get(i)?.hits ?? []) as [string, RankKey, string][];
@@ -517,33 +813,82 @@ export function neo4jSearch(
     }
   }
 
-  /** Run every pending search to its page, one statement per round. */
-  async function find(all: Pending[]): Promise<void> {
-    for (;;) {
+  /**
+   * Run every pending search to its page, one statement per round for all
+   * of them. A statement that fails is asked again for each search alone,
+   * so the failure refuses only the searches whose own statement fails; a
+   * row missing from its answer refuses that slot alone.
+   */
+  async function find(all: Pending[], slots: Slots): Promise<void> {
+    for (let round = 0;; round++) {
       const live = all.filter((p) => !p.done);
       if (live.length === 0) return;
+      // Docs a walk passes this round: twice as many as the round before.
+      const budget = page * 2 ** Math.min(round, WALK_DOUBLINGS);
       const take = Math.min(
         page,
         Math.max(...live.map((p) => p.need - p.kept.length)),
       );
-      const rows = await executor.run(SEARCH_CYPHER, {
-        terms: [...new Set(live.flatMap((p) => p.asked.search.terms))],
-        asks: live.map((p, i) => ({
-          i,
-          terms: p.asked.search.terms,
-          from: p.from,
-          to: p.to,
-          words: p.words,
-        })),
-        take,
-        budget: page,
+      // The folder each locator's docs are in, when it names one folder:
+      // a doc read from the words is handed only to the locators of its
+      // own folder, and to those that name no one folder.
+      const byDir: Record<string, number[]> = {};
+      const wide: number[] = [];
+      live.forEach((p, i) => {
+        if (p.dir === null) wide.push(i);
+        else (byDir[p.dir] ??= []).push(i);
       });
+      let rows: Record<string, unknown>[];
+      try {
+        rows = await slots.wait(
+          "Neo4j",
+          (signal) =>
+            executor.run(SEARCH_CYPHER, {
+              space,
+              byDir,
+              wide,
+              terms: [...new Set(live.flatMap((p) => p.asked.search.terms))],
+              asks: live.map((p, i) => ({
+                i,
+                terms: p.asked.search.terms,
+                from: p.from,
+                to: p.to,
+                walked: p.walked,
+                long: p.long,
+                flat: p.dir !== null,
+              })),
+              take,
+              page,
+              budget,
+              most: REST * page,
+            }, { signal }),
+        );
+      } catch (e) {
+        // The shared read of a word, and every locator's way, are one
+        // statement, and Neo4j does not say whose part failed: each goes
+        // on alone, refused only where its own statement fails.
+        if (live.length > 1) {
+          for (const p of live) await find([p], slots);
+          return;
+        }
+        slots.fail(live.map((p) => p.slot), "engine", "Neo4j", e);
+        for (const p of live) p.done = true;
+        return;
+      }
       const got = new Map(rows.map((row) => [Number(row.i), row]));
       live.forEach((p, i) => {
         const row = got.get(i);
         if (row === undefined) {
-          throw new Error(`neo4jSearch: no answer for ${p.asked.locator}`);
+          slots.fail(
+            [p.slot],
+            "engine",
+            "Neo4j",
+            "its answer has no row for this search",
+          );
+          p.done = true;
+          return;
         }
+        if (Number(row.left) >= REST * page) p.long = true;
         const hits = (row.hits as string[]).slice().sort(compareUris);
         for (const uri of hits) {
           if (!p.asked.inScope(uri)) continue;
@@ -556,60 +901,145 @@ export function neo4jSearch(
         if (row.mode === "none") p.done = true;
         else if (hits.length >= take) {
           p.from = after(orderKey(hits[hits.length - 1]));
-        } else if (row.mode === "words") p.done = true;
-        else if (Number(row.scanned) < page) p.done = true;
+        } else if (row.mode === "words" || row.mode === "rest") p.done = true;
+        else if (Number(row.scanned) < budget) p.done = true;
         else {
           p.from = after(row.last as string);
-          p.words = true;
+          p.walked += Number(row.scanned);
         }
         if (p.from >= p.to) p.done = true;
       });
     }
   }
 
-  async function answer(asks: SearchLocator[]): Promise<unknown[]> {
-    const plain = asks.map((asked) =>
-      asked.order === null ? pending(asked) : null
-    );
-    const ranked = asks.map((asked) =>
-      asked.order === null ? null : rankedPending(asked)
-    );
+  /** One search being answered: where it stands and what it has. */
+  interface Answering {
+    slot: number;
+    asked: SearchLocator;
+    /** The search as it is asked now: after the rows skipped so far. */
+    at: SearchLocator;
+    rows: (string | Output)[];
+    keys: RankKey[];
+  }
+
+  /**
+   * Answer a batch, each locator in its own slot. Plain and ranked
+   * searches go on apart (separate statements), and each slot is answered
+   * as soon as its own page is whole: a search for URIs once the graph has
+   * answered it, a search for rows once its rows are read. So a failure,
+   * or the deadline, takes from a slot only what that slot was waiting on.
+   */
+  async function answer(asks: SearchLocator[], slots: Slots): Promise<void> {
+    const all = asks.map((asked, slot): Answering => ({
+      slot,
+      asked,
+      at: asked,
+      rows: [],
+      keys: [],
+    }));
     await Promise.all([
-      find(plain.filter((p) => p !== null)),
-      rank(ranked.filter((p) => p !== null)),
+      settle(
+        all.filter((a) => a.asked.order === null),
+        async (live) => {
+          const ps = live.map((a) => pending(a.at, a.slot));
+          await find(ps, slots);
+          return ps.map((p) => p.kept.map((uri) => ({ uri, key: null })));
+        },
+        slots,
+      ),
+      settle(
+        all.filter((a) => a.asked.order !== null),
+        async (live) => {
+          const ps = live.map((a) => rankedPending(a.at, a.slot));
+          await rank(ps, slots);
+          return ps.map((p) => p.kept);
+        },
+        slots,
+      ),
     ]);
-    const pages = asks.map((_, i) => {
-      const kept = plain[i]?.kept.map((uri) => ({ uri, key: null })) ??
-        ranked[i]!.kept;
-      const limit = asks[i].limit ?? kept.length;
-      const shown = kept.slice(0, limit);
-      return {
-        uris: shown.map((k) => k.uri),
-        keys: shown.map((k) => k.key),
-        more: kept.length > limit,
-      };
-    });
-    const wanted = pages.flatMap((pg, i) =>
-      asks[i].rows === "records" ? pg.uris : []
-    );
-    const records = new Map<string, unknown>();
-    if (wanted.length > 0) {
-      for (const [uri, payload] of await store!.read([...new Set(wanted)])) {
-        if (payload === undefined || payload === null) {
-          throw new SearchError(
-            `${uri} is in the search graph and not in the store; the graph is out of step (backfillNeo4j repairs it)`,
-          );
+  }
+
+  /**
+   * Take searches from the graph's matches to their answers: `engine`
+   * finds each one's matches after its cursor, the rows are read from the
+   * store, and a search whose rows the store no longer holds (a delete the
+   * graph has not followed yet) asks the graph again after them, for as
+   * many rows as were skipped, so a page holds `limit` rows whenever that
+   * many follow and its cursor is its last row.
+   */
+  async function settle(
+    searches: Answering[],
+    engine: (
+      live: Answering[],
+    ) => Promise<{ uri: string; key: RankKey }[][]>,
+    slots: Slots,
+  ): Promise<void> {
+    let live = searches;
+    while (live.length > 0) {
+      const found = await engine(live);
+      const pages = live.map((a, i) => {
+        const limit = a.at.limit ?? found[i].length;
+        return {
+          shown: found[i].slice(0, limit),
+          more: found[i].length > limit,
+        };
+      });
+      // URIs need no rows: answered now.
+      live.forEach((a, i) => {
+        if (a.at.rows !== "uris" || !slots.open(a.slot)) return;
+        for (const { uri, key } of pages[i].shown) {
+          a.rows.push(uri);
+          a.keys.push(key);
         }
-        records.set(uri, payload);
+        slots.answer(
+          a.slot,
+          answerPage(a.asked, a.rows, pages[i].more, a.keys),
+        );
+      });
+      const reading = live.filter((a) => slots.open(a.slot));
+      if (reading.length === 0) return;
+      const wanted = new Set<string>();
+      live.forEach((a, i) => {
+        if (slots.open(a.slot)) {
+          for (const { uri } of pages[i].shown) wanted.add(uri);
+        }
+      });
+      const records = new Map<string, unknown>();
+      if (wanted.size > 0) {
+        try {
+          const read = await slots.wait(
+            "the store",
+            () => store!.read([...wanted]),
+          );
+          for (const [uri, payload] of read) records.set(uri, payload);
+        } catch (e) {
+          slots.fail(reading.map((a) => a.slot), "store", "the store", e);
+          return;
+        }
       }
+      const again: Answering[] = [];
+      live.forEach((a, i) => {
+        if (!slots.open(a.slot)) return;
+        const { shown, more } = pages[i];
+        let skipped = 0;
+        for (const { uri, key } of shown) {
+          const payload = records.get(uri);
+          if (payload === undefined || payload === null) {
+            skipped++;
+            continue;
+          }
+          a.rows.push([uri, payload]);
+          a.keys.push(key);
+        }
+        if (skipped === 0 || !more) {
+          slots.answer(a.slot, answerPage(a.asked, a.rows, more, a.keys));
+        } else {
+          a.at = askedAfter(a.at, shown[shown.length - 1], skipped);
+          again.push(a);
+        }
+      });
+      live = again;
     }
-    return asks.map((asked, i) => {
-      const { uris, keys, more } = pages[i];
-      const rows: (string | Output)[] = asked.rows === "uris"
-        ? uris
-        : uris.map((uri): Output => [uri, records.get(uri)]);
-      return answerPage(asked, rows, more, keys);
-    });
   }
 
   function rowOf(uri: string, payload: unknown): Row {
@@ -623,10 +1053,15 @@ export function neo4jSearch(
     return {
       uri,
       key: orderKey(uri),
+      dir: orderKey(directory(uri)),
       words: said.length === 0 ? null : said,
       time,
       folders: foldersOf(uri),
     };
+  }
+
+  async function write(rows: Row[]): Promise<void> {
+    await executor.run(RECEIVE_CYPHER, { space, rows });
   }
 
   const node: ProtocolInterfaceNode = {
@@ -638,6 +1073,12 @@ export function neo4jSearch(
         const [uri, payload] = Array.isArray(output) ? output : [];
         if (typeof uri !== "string" || uri.length === 0) {
           results.push({ accepted: false, error: "uri must be a string" });
+          continue;
+        }
+        // Not this index's: nothing to write, nothing it held to take out.
+        if (!covers(uri)) {
+          last.delete(uri);
+          results.push({ accepted: true });
           continue;
         }
         let row: Row;
@@ -653,7 +1094,7 @@ export function neo4jSearch(
       }
       if (last.size === 0) return results;
       try {
-        await executor.run(RECEIVE_CYPHER, { rows: [...last.values()] });
+        await write([...last.values()]);
       } catch (e) {
         const error = `the search graph did not take this write: ${
           (e as Error).message
@@ -681,7 +1122,12 @@ export function neo4jSearch(
         return asked;
       });
       if (asks.length === 0) return [];
-      const answers = await answer(asks);
+      const answers = await answerEach(
+        "neo4jSearch",
+        asks.length,
+        deadlineMs,
+        (slots) => answer(asks, slots),
+      );
       return locators.map((locator, i): Output<T> => [
         locator,
         answers[i] as T,
@@ -699,9 +1145,21 @@ export function neo4jSearch(
       };
     },
 
+    // A stalled graph holds a status no longer than it holds a read: past
+    // the deadline the probe is aborted and the node is said unhealthy.
     async status() {
       try {
-        await executor.run("RETURN 1 AS up");
+        const probe = await within(
+          deadlineMs,
+          (signal) => executor.run("RETURN 1 AS up", {}, { signal }),
+        );
+        if (probe.late) {
+          return {
+            status: "unhealthy" as const,
+            message:
+              `Neo4j did not answer within the deadline of ${deadlineMs} ms`,
+          };
+        }
       } catch (e) {
         return {
           status: "unhealthy" as const,
@@ -719,13 +1177,21 @@ export function neo4jSearch(
       };
     },
   };
-  inners.set(node, { executor });
+  inners.set(node, { executor, space, covers, rowOf, write });
   return node;
 }
 
 export interface BackfillNeo4jRun {
-  /** The literal prefix to replay, listed as `<prefix>**`. */
+  /** The literal prefix to replay, listed as `<prefix><glob>`. */
   prefix: string;
+  /**
+   * Below `prefix`, the URIs to list: a glob of `src/url.ts`. Absent: `**`,
+   * every URI under it. The graph is brought in step over each stretch
+   * listed, docs the listing leaves out taken out with the rest, so a glob
+   * must match every URI the index covers under `prefix`: the reach of its
+   * declaration (`coversReach`) does.
+   */
+  glob?: string;
   /**
    * Stop at the first page boundary after this many records have been
    * listed. Without it, the run goes to the end of `prefix`.
@@ -761,11 +1227,14 @@ const BACKFILL_PAGE = 200;
  *       }));
  *     } while (mark !== null);
  *
- * It lists `<prefix>**` from the store a page at a time, in code-point order
- * (the order a store's listing and cursor use), and gives each page to
- * the node's `receive`, which writes the same words a live write would.
- * Over the same stretch of URIs it reads what the graph holds, and takes
- * out docs the store did not list. `node` must come from `neo4jSearch`.
+ * It lists `<prefix><glob>` from the store a page at a time, in code-point
+ * order (the order a store's listing and cursor use), and reads what the
+ * node's space of the graph holds over the same stretch of URIs. Then it
+ * writes what changed, as a live write would: a record the index covers
+ * whose words or time differ from what the graph holds, and the docs the
+ * graph holds that the store did not list, or that hold no words now. A
+ * record the index does not cover, or that says no words and was not
+ * held, sends nothing. `node` must come from `neo4jSearch`.
  */
 export async function backfillNeo4j(
   store: Neo4jRecordSource,
@@ -781,6 +1250,10 @@ export async function backfillNeo4j(
     throw new Error(
       `backfillNeo4j: prefix must be literal, with no wildcard: ${head}`,
     );
+  }
+  const glob = run.glob ?? "**";
+  if (typeof glob !== "string" || glob === "" || /[?#]/.test(glob)) {
+    throw new Error(`backfillNeo4j: glob must be a glob below the prefix`);
   }
   const budget = run.budget ?? Infinity;
   if (budget !== Infinity && (!Number.isInteger(budget) || budget < 1)) {
@@ -802,7 +1275,7 @@ export async function backfillNeo4j(
       limit: String(Math.min(BACKFILL_PAGE, budget - records)),
     });
     if (mark !== null) params.set("cursor", mark);
-    const listing = `${head}**?${params}`;
+    const listing = `${head}${glob}?${params}`;
     const [[, answer]] = await store.read([listing]);
     if (!Array.isArray(answer) || answer.length === 0) {
       throw new Error(`backfillNeo4j: ${listing} was not answered with a page`);
@@ -818,23 +1291,55 @@ export async function backfillNeo4j(
     const to = done
       ? (end === null ? TOP : orderKey(end))
       : after(orderKey(rows[rows.length - 1][0]));
-    const held = await inner.executor.run(
-      "MATCH (d:Doc) WHERE d.key >= $from AND d.key < $to RETURN d.uri AS uri",
-      { from, to },
-    );
-    const listed = new Set(rows.map(([uri]) => uri));
-    const gone: Output[] = held
-      .map((row) => row.uri as string)
-      .filter((uri) => !listed.has(uri))
-      .map((uri) => [uri, null]);
-    const results = await node.receive([...rows, ...gone]);
-    const refused = results.find((r) => !r.accepted);
-    if (refused) {
-      throw new Error(`backfillNeo4j: the node refused: ${refused.error}`);
+    const held = new Map<string, string>();
+    for (
+      const row of await inner.executor.run(
+        "MATCH (d:Doc) USING INDEX SEEK d:Doc(space, key) WHERE d.space = $space AND d.key >= $from AND d.key < $to RETURN d.uri AS uri, d.words AS words, d.time AS time",
+        { space: inner.space, from, to },
+      )
+    ) {
+      held.set(row.uri as string, said(row.words, row.time));
+    }
+    const changes: Row[] = [];
+    const listed = new Set<string>();
+    for (const [uri, payload] of rows) {
+      listed.add(uri);
+      const had = held.get(uri);
+      if (!inner.covers(uri)) {
+        if (had !== undefined) {
+          changes.push(inner.rowOf(uri, null));
+          removed++;
+        }
+        continue;
+      }
+      const row = inner.rowOf(uri, payload);
+      if (row.words === null && had === undefined) continue;
+      if (had === said(row.words, row.time)) continue;
+      changes.push(row);
+    }
+    for (const uri of held.keys()) {
+      if (listed.has(uri)) continue;
+      changes.push(inner.rowOf(uri, null));
+      removed++;
+    }
+    if (changes.length > 0) {
+      try {
+        await inner.write(changes);
+      } catch (e) {
+        throw new Error(
+          `backfillNeo4j: the graph did not take the page: ${
+            (e as Error).message
+          }`,
+        );
+      }
     }
     records += rows.length;
-    removed += gone.length;
     if (rows.length > 0) mark = rows[rows.length - 1][0];
     if (done) return { mark: null, records, removed };
   }
+}
+
+/** What a doc says, as one string to compare: its words and its time. */
+function said(words: unknown, time: unknown): string {
+  return JSON.stringify([words ?? null, time ?? null]);
 }

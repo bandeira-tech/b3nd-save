@@ -143,6 +143,104 @@ from `TimeOf` when the record was written, as it stores the words. Records
 indexed before it had a `TimeOf`, or under another one, keep the time they had
 (or none) until they are written again or backfilled.
 
+## A search's answer, or its refusal
+
+A `read` answers one slot per locator. b3nd-core leaves what a slot holds to the
+client's convention: transport and programmer errors throw, and "anything else …
+is encoded in the payload" (`ProtocolRead`). This is the convention of a search
+slot, and a protocol's reader should hold to it.
+
+A search slot holds one of two things:
+
+- **its answer**, always an array: the URIs or rows found, ending in the cursor
+  slot `[<locator with cursor=…>, { next }]` when the search is paged;
+- **a refusal**, never an array:
+
+  ```ts
+  { refused: { code, message, waitingOn? } }
+  ```
+
+`isSearchRefusal(payload)` tells them apart (exported from
+`@bandeira-tech/b3nd-save/search`, with the `SearchRefusal` type and the
+`searchRefusal(code, message, waitingOn?)` constructor). Ask it of a search
+locator's slot only: a plain read's slot holds a record, and a record may look
+like anything.
+
+| `code`     | what happened                                                                       | `waitingOn`                                         | a reader                                                   |
+| ---------- | ----------------------------------------------------------------------------------- | --------------------------------------------------- | ---------------------------------------------------------- |
+| `deadline` | the node's `deadlineMs` passed before this search was answered                      | what it was waiting on (`Neo4j`, `FTS5`, the store) | shows the others' answers; may ask again                   |
+| `engine`   | the search engine failed: an error, a refused request, a layer that threw           | the engine (`Elasticsearch (index notes)`)          | shows the others' answers; may ask again later             |
+| `store`    | the node that holds the rows (for postings and scans, the index too) failed         | `the store`, or `the node behind`                   | shows the others' answers; may ask for URIs only meanwhile |
+| `unserved` | the index the search names (`x-search.index`) is not served here: never, or retired | absent                                              | asks under one the message says is served                  |
+| `filling`  | the index the search names is filling; it is never answered part-filled             | absent                                              | asks the version served meanwhile, or again later          |
+
+`message` is for people: what happened, and, for `unserved` and `filling`, what
+the node does serve and how far the fill stands. Switch on `code`, never on
+`message`.
+
+### Never a wall
+
+Every code describes the node's state, never the asker's rights. No refusal
+means "you may not": there is no `forbidden` code, and a door must not invent
+one. A door in front of a search node keeps the reader inside their walls by
+answering a locator outside them as nothing (an empty answer), so a miss and a
+wall read the same and a refusal never tells a reader that something they may
+not see exists. Authorization stays at the door; a refusal slot is only ever the
+node saying what state it is in.
+
+### What reaches a browser
+
+`waitingOn` and `message` name internal things: an engine, an index, the store
+behind. An operator's edge may strip or rename them before an answer leaves for
+a browser (`waitingOn: "search"`, a generic message). `code` stays as it is: it
+is the stable part a reader switches on.
+
+### What throws instead
+
+A refusal is what a well-formed search meets at this node now, and it may not
+hold for another locator of the same read, or for the same locator later. A
+locator the node could never answer as it is configured is not refused in its
+slot: it throws, and the whole read with it, before anything is asked. b3nd-core
+calls those programmer errors.
+
+- The caller's grammar, `SearchError` (`code: "INVALID_URI"`, a 4xx): no words,
+  more than eight, an unknown or undeclared `x-order`, a malformed
+  `name@version`, `x-search.index` twice or on a locator that is not a search, a
+  search that names no index where the node refuses those
+  (`unnamed:
+  "refuse"`), a search naming an index on a node that serves no
+  declarations, a search outside an FTS5 index's `scope`, rows asked of a node
+  with no store, a plain locator sent to a node that answers searches only.
+- The operator's mistakes: an index of another layout, a database that does not
+  compare by code point, a node behind that lists out of order under
+  `ordered: true`.
+- A plain locator's failure. A refusal is a search slot's convention; a plain
+  read that fails throws, as it would alone.
+
+The line between the two: index states (`unserved`, `filling`) are refusals
+because they change while the node runs (an app installed, a version retired),
+and an omnibar's read holds one search per app: one app's index not being served
+must not take the others' answers with it. A grammar error is the caller's to
+fix, and answering the rest of a read whose caller is wrong helps no one.
+
+### Over the wire
+
+A refusal is a JSON object, so b3nd-move's HTTP binding carries it like any
+payload that is not bytes (the outputs frame's JSON slot): one `200`, each slot
+its own payload. Checked against b3nd-move 0.21.0: a read of four locators, one
+on a stalled Elasticsearch, one on an index not served, one answered and one
+plain, came back as one `200` in 216 ms (deadline 200 ms), two refusals, a page
+and the record's bytes.
+
+### Behind a rig
+
+b3nd-core's `Rig.read` sends each route its locators and waits for all of them
+(`Promise.all`): a route whose node throws (it is down, its transport failed)
+rejects the whole read, refusals or not. Search nodes no longer throw for an
+engine, a store or a deadline, so this is left for a node that cannot be reached
+at all. Until the rig settles each route apart, put search nodes where a failed
+route is one you can afford to lose whole, or read them without a rig.
+
 ## Testing it
 
 `searchConformance` checks a search node against the definition in `text.ts`: it
@@ -167,7 +265,7 @@ Deno.test("my search node holds to the search contract", async () => {
       await store.provisionEntity(store.entitySupport(BYTES_ENTITY));
       const node = searchable(
         new SaveClient(mapToBytes, BYTES_ENTITY, store),
-        { textOf },
+        { textOf, page: 256 },
       );
       return {
         write: async (outputs) => {

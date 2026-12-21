@@ -316,6 +316,20 @@ export function parseSearchLocator(locator: string): SearchLocator {
   };
 }
 
+/**
+ * The same search, asked again after a row it answered, for `limit` more:
+ * how a node fills a page whose rows the store no longer held (a delete
+ * the index has not followed yet). The row's place is the cursor, as the
+ * next page's would be, so the rows after it come in the same order.
+ */
+export function askedAfter(
+  asked: SearchLocator,
+  row: { uri: string; key: number | null },
+  limit: number,
+): SearchLocator {
+  return { ...asked, limit, cursor: row.uri, after: row.key };
+}
+
 /** Code-point order of two strings, which is not JavaScript's `<`. */
 export function compareUris(a: string, b: string): number {
   let i = 0;

@@ -125,16 +125,21 @@ running:
 - **Served.** The param is stripped and the search goes to that declaration's
   own index. The cursor slot of the answer names the index again, so the next
   page is asked under the same contract.
-- **Not served.** The search is refused with `SearchError` (`INVALID_URI`, a 400
-  over b3nd-move), and the error names what the node does serve:
+- **Not served.** The search is refused in its own slot, with the payload
+  `{ refused: { code: "unserved", message } }` (see
+  [`PROTOCOLS.md`](PROTOCOLS.md#a-searchs-answer-or-its-refusal)); the other
+  locators of the read answer. The message names what the node does serve:
   `This node does not serve the index app-a.notes@2; it serves app-a.notes@1, app-b.notes@1`.
-  A malformed `name@version` is refused the same way.
-- **Filling.** An index declared while running is refused until its fill
-  completes, and the refusal says how far the fill stands:
+  A malformed `name@version` is the caller's grammar: it throws `SearchError`
+  (`INVALID_URI`, a 400), and the whole read with it.
+- **Filling.** An index declared while running is refused in its slot
+  (`code: "filling"`) until its fill completes, and the message says how far the
+  fill stands:
   `This node does not serve the index app-a.notes@2 yet: it is filling (120 records listed, at mutable://app/accounts/ana/notes/3), and is answered once its fill completes, never part-filled; it serves app-a.notes@1`.
-- **Retired.**
+- **Retired.** Refused in its slot (`code: "unserved"`):
   `This node does not serve the index app-a.notes@1, which is retired; it serves app-a.notes@2. …`
-- **On a locator that is not a search.** The param is refused.
+- **On a locator that is not a search.** The param is the caller's grammar: it
+  throws `SearchError`, and the whole read with it.
 - **On a node that serves no declarations.** Every plain strategy (`searchable`,
   `ftsSearch`, `elasticsearchSearch`, `neo4jSearch`, `postingSearch`) refuses a
   search that names an index. Each reads text one way, its own `TextOf`, and
@@ -147,11 +152,11 @@ The `unnamed` option says what a search with no index means. It is required,
 because a node that picked an answer on its own would answer under a contract
 the reader never chose.
 
-| `unnamed`                 | a search with no index is                                                                                                                                                         |
-| ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `"refuse"`                | Refused, and the refusal names the indexes served. This is the recommended setting.                                                                                               |
-| `"pass"`                  | Sent untouched to the node behind. A store refuses it (`Unknown read param: search`); an older search node answers it under its own `TextOf`. Use this while moving readers over. |
-| `{ as: "app-a.notes@1" }` | Answered under that declaration. The cursor slot carries `x-search.index=app-a.notes@1`, so the reader can see which contract answered.                                           |
+| `unnamed`                 | a search with no index is                                                                                                                                                                           |
+| ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `"refuse"`                | Thrown as `SearchError`, naming the indexes served: it is a rule of this node the caller broke, so the whole read is refused. This is the recommended setting.                                      |
+| `"pass"`                  | Sent untouched to the node behind. A store refuses it (`Unknown read param: search`); an older search node answers it under its own `TextOf`. Use this while moving readers over.                   |
+| `{ as: "app-a.notes@1" }` | Answered under that declaration. The cursor slot carries `x-search.index=app-a.notes@1`, so the reader can see which contract answered. Refused in its slot while that index is filling or retired. |
 
 ## How one node serves several declarations
 
@@ -162,7 +167,11 @@ so on.
 - **Strategies fit unchanged.** Any strategy that stands in front of a node
   (`searchable`, `ftsSearch`) fits as it is, given `declared.textOf`.
 - **Each declaration has its own index.** For FTS5 that is its own table; for
-  Elasticsearch, its own index name. The operator names it from `declared.key`.
+  Elasticsearch, its own index name; for Neo4j, its own `space` in the one graph
+  (`neo4jSearch({ space: declared.key, covers: declared.covers, … })`). The
+  operator names it from `declared.key`. Two declarations over the same records
+  keep their own words and answer apart, and filling one reads and writes
+  nothing of another's.
 - **Writes.** A write reaches `records` once. Each index then indexes what its
   own declaration covers.
 - **Reads.** A search goes straight to its own layer. That layer reads rows
@@ -176,7 +185,18 @@ so on.
   set. The package does not export the adapter.
 
 Each declaration served adds its own index writes to every receive under its
-`covers`. Scan adds none.
+`covers`. Scan adds none. A node beside the store is given `covers` and sends
+nothing to its engine for a URI outside them.
+
+### What a fill reads
+
+A fill reads the declaration's reach, not the store: `coversReach(covers)` lists
+each template from its literal prefix through a glob of its holes, and
+`backfillReach` walks the reaches with one mark (see
+[`OPERATING.md`](OPERATING.md#filling-only-what-an-index-covers)). An app among
+five under `mutable://app/orgs/{org}/{space}/<app>/{id}` reads about a fifth of
+the records under `mutable://app/orgs/`, and the other four indexes are not
+touched.
 
 ## Collaboration
 
@@ -433,7 +453,8 @@ to hold an index another org's records never enter.
 ## What is not built
 
 - **No exported adapter for nodes beside the store.** Elasticsearch is tested
-  live through a test-local one; Neo4j is not tested as a layer.
+  live through a test-local one; Neo4j is not tested as a layer (its spaces are
+  tested in `neo4j.test.ts`).
 - **Per-tenant indexes.** One index per declaration version serves every tenant;
   see [Per tenant: not built](#per-tenant-not-built).
 - **A follower driving the fill** is described above and not tested as a layer.

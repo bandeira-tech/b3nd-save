@@ -4,7 +4,9 @@
  * node that holds it, a page at a time, and keep what matches.
  *
  *     const node = searchable(new SaveClient(mapToBytes, BYTES_ENTITY, store), {
+ *       textOf: jsonText,
  *       ordered: true,
+ *       page: 256,
  *     });
  *     await node.read(["mutable://app/orgs/acme/{account}/notes/{id}?search=dent&limit=20"]);
  *
@@ -46,6 +48,7 @@ import type {
   ProtocolInterfaceNode,
 } from "@bandeira-tech/b3nd-core/types";
 import { toGlobLocator } from "../template/template.ts";
+import { describeError, type SearchRefusal, searchRefusal } from "./refusal.ts";
 import {
   answerPage,
   compareUris,
@@ -69,8 +72,11 @@ export interface SearchableOptions {
    * is right for every protocol (`jsonText` is one choice among others).
    */
   textOf: TextOf;
-  /** The most records asked of the node behind in one read. Default 256. */
-  page?: number;
+  /**
+   * The most records asked of the node behind in one read. Required, a
+   * whole number from 1: the measures here ran 256.
+   */
+  page: number;
   /**
    * True when the node behind lists in code-point order of URI under
    * `sortBy=uri`, its cursor meaning "after" in that order. Only then can
@@ -365,9 +371,17 @@ export function searchable(
   if (options.timeOf !== undefined && typeof options.timeOf !== "function") {
     throw new Error("searchable: timeOf, when given, must be a function");
   }
+  const page = options.page;
+  if (!Number.isInteger(page) || page < 1) {
+    throw new Error(
+      `searchable: page is required, the most records asked of the node behind in one read, a whole number from 1; got ${
+        String(page)
+      }`,
+    );
+  }
   const settled: Settled = {
     textOf: options.textOf,
-    page: Math.max(1, Math.floor(options.page ?? 256)),
+    page,
     ordered: options.ordered ?? false,
     timeOf: options.timeOf,
   };
@@ -382,19 +396,47 @@ export function searchable(
       const jobs = locators.map((locator) =>
         isSearch(locator) ? scanning(locator, settled) : passing(locator)
       );
-      // One read of the node behind per round: every job that still has
-      // something to ask asks it together.
+      // A search the node behind failed: refused in its own slot.
+      const refused = new Map<Job, SearchRefusal>();
+      // One read of the node behind per round for the searches that still
+      // have something to ask, together, beside one for the locators passed
+      // through. A plain locator's failure throws, as any read's does; the
+      // searches' read failing refuses the searches in it, and no others.
       for (;;) {
-        const round: { job: Job; locator: string }[] = [];
-        for (const job of jobs) {
+        const plain: { job: Job; locator: string }[] = [];
+        const searching: { job: Job; locator: string }[] = [];
+        jobs.forEach((job, i) => {
+          if (refused.has(job)) return;
           const locator = job.want();
-          if (locator !== null) round.push({ job, locator });
-        }
-        if (round.length === 0) break;
-        const answers = await inner.read(round.map((r) => r.locator));
-        round.forEach((r, i) => r.job.take(answers[i]?.[1]));
+          if (locator === null) return;
+          (isSearch(locators[i]) ? searching : plain).push({ job, locator });
+        });
+        if (plain.length === 0 && searching.length === 0) break;
+        const ask = (round: { locator: string }[]) =>
+          round.length === 0
+            ? Promise.resolve([])
+            : inner.read(round.map((r) => r.locator));
+        const [passed, scanned] = await Promise.allSettled([
+          ask(plain),
+          ask(searching),
+        ]);
+        if (passed.status === "rejected") throw passed.reason;
+        plain.forEach((r, i) => r.job.take(passed.value[i]?.[1]));
+        if (scanned.status === "rejected") {
+          const refusal = searchRefusal(
+            "store",
+            `searchable: the node behind failed: ${
+              describeError(scanned.reason)
+            }`,
+            "the node behind",
+          );
+          for (const r of searching) refused.set(r.job, refusal);
+        } else searching.forEach((r, i) => r.job.take(scanned.value[i]?.[1]));
       }
-      return jobs.map((job, i): Output<T> => [locators[i], job.answer() as T]);
+      return jobs.map((job, i): Output<T> => [
+        locators[i],
+        (refused.get(job) ?? job.answer()) as T,
+      ]);
     },
 
     observe: (locators, signal) => inner.observe(locators, signal),
