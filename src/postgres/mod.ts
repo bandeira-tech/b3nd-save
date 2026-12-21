@@ -19,3 +19,10 @@ export interface SqlExecutor {
 }
 
 export { PostgresStore } from "./store.ts";
+export type { PostgresStoreOptions } from "./store.ts";
+export { type PgListener, pgListenNudge } from "./notify.ts";
+export {
+  observePgChanges,
+  type PgChangesOptions,
+  provisionPgChanges,
+} from "./changes.ts";

@@ -677,6 +677,12 @@ Who may read what stays the door's job. What each wrapper refuses on its own:
   about where a search reaches: one space holds every owner's words, so the
   door's check of each locator's literal prefix is the only wall.
 
+A follower that tails a store's journal ([`../JOURNAL.md`](../JOURNAL.md)) reads
+it with a plain listing of the journal's prefix, so the right to tail is the
+right to list that prefix, and a door needs no rule of its own for it. A journal
+kept per owner, beside the owner's scope, is admitted with the owner's root and
+no wider.
+
 A paged search's cursor is the URI of the last row it returned, inside the same
 prefix, so a door that checks cursors as URIs under the root admits it. A ranked
 cursor is the same URI; the key it carries (`x-after`) is a number.
@@ -724,7 +730,11 @@ repeats its children's text and would match every search).
 ## More
 
 - [`OPERATING.md`](OPERATING.md): choosing a way to answer, mounting it, filling
-  and keeping an FTS5 index, doors, Durable Objects, what to watch.
+  and keeping an FTS5 index, following the store (by observe or by its journal),
+  doors, Durable Objects, what to watch.
+- [`../JOURNAL.md`](../JOURNAL.md): the change journal a follower resumes from,
+  kept as ordinary outputs and read with ordinary listings; which stores can
+  carry it, and restart cost measured.
 - [`PROTOCOLS.md`](PROTOCOLS.md): saying what a protocol's text is, and testing
   it.
 - [`DECLARATIONS.md`](DECLARATIONS.md): an app declares as data what it expects

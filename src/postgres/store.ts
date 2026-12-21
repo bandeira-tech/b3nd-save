@@ -74,6 +74,14 @@ import type {
 } from "../entity.ts";
 import { IDENTIFIER_PATTERN, isValidIdentifier } from "../identifiers.ts";
 import type { StoreCapabilities, StoreWriteResult } from "../types.ts";
+import {
+  type JournalMedium,
+  type JournalOp,
+  type JournalPlan,
+  SEQ_DIGITS,
+  seqKey,
+  seqOf,
+} from "../journal.ts";
 import { type ColumnPlan, planColumns } from "./columns.ts";
 import type { SqlExecutor } from "./mod.ts";
 
@@ -146,11 +154,30 @@ function entityTableName(tablePrefix: string, entityName: string): string {
   return `${tablePrefix}_${entityName}_data`;
 }
 
-export class PostgresStore implements EntityStore<PostgresEntityMeta> {
+/** What a `PostgresStore` does beyond storing, each named by the caller. */
+export interface PostgresStoreOptions {
+  /**
+   * A channel to `NOTIFY` in each journalled write's transaction, with the
+   * journal's prefix as payload. Postgres delivers it at commit, in commit
+   * order, to every session that `LISTEN`s: `pgListenNudge` wakes an
+   * `observeJournal` with it. Absent: no notification.
+   */
+  notify?: string;
+}
+
+export class PostgresStore
+  implements
+    EntityStore<PostgresEntityMeta>,
+    JournalMedium<PostgresEntityMeta> {
   private readonly tablePrefix: string;
   private readonly executor: SqlExecutor;
+  private readonly notify: string | null;
 
-  constructor(tablePrefix: string, executor: SqlExecutor) {
+  constructor(
+    tablePrefix: string,
+    executor: SqlExecutor,
+    options: PostgresStoreOptions = {},
+  ) {
     if (!tablePrefix) throw new Error("tablePrefix is required");
     if (!isValidIdentifier(tablePrefix)) {
       throw new Error(
@@ -158,9 +185,15 @@ export class PostgresStore implements EntityStore<PostgresEntityMeta> {
       );
     }
     if (!executor) throw new Error("executor is required");
+    if (options.notify !== undefined && !isValidIdentifier(options.notify)) {
+      throw new Error(
+        `notify must match ${IDENTIFIER_PATTERN.source}; got '${options.notify}'`,
+      );
+    }
 
     this.tablePrefix = tablePrefix;
     this.executor = executor;
+    this.notify = options.notify ?? null;
   }
 
   // ── Lifecycle ────────────────────────────────────────────────────
@@ -352,6 +385,170 @@ CREATE INDEX IF NOT EXISTS idx_${meta.tableName}_uri ON ${meta.tableName} (uri);
     } catch (err) {
       const failure = storageFailure(err, "Delete failed");
       return uris.map(() => ({ success: false, ...failure }));
+    }
+  }
+
+  /**
+   * The journal's three promises (see `../journal.ts`), in one
+   * transaction: a transaction-scoped advisory lock per journal touched,
+   * taken in a fixed order before its newest entry is read, serializes
+   * journalled writers per journal across sessions and processes, so the
+   * numbers are gap-free and commit in sequence order. A `SEQUENCE` would
+   * not do: its numbers are drawn outside the commit. The newest entry is
+   * read with a range of the primary key, which needs the table's
+   * collation to order as code points do (`C`), as every listing here
+   * already does.
+   */
+  async writeJournalled(
+    meta: PostgresEntityMeta,
+    ops: JournalOp[],
+    plan: JournalPlan,
+  ): Promise<StoreWriteResult[]> {
+    const out: StoreWriteResult[] = new Array(ops.length);
+    const accepted: {
+      idx: number;
+      op: JournalOp;
+      record: EntityRecord | null;
+    }[] = [];
+    const undeclared = (record: EntityRecord): string | null => {
+      const extras = Object.keys(record).filter((k) => !meta.declared.has(k));
+      return extras.length === 0
+        ? null
+        : `${STORE_NAME}: record contains keys not declared in schema '${meta.support.entity}': ${
+          extras.join(", ")
+        }`;
+    };
+    for (let i = 0; i < ops.length; i++) {
+      const op = ops[i];
+      if (op.record === null) {
+        accepted.push({ idx: i, op, record: null });
+        continue;
+      }
+      const bad = undeclared(op.record);
+      if (bad !== null) {
+        out[i] = {
+          success: false,
+          ...storageFailure(new Error(bad), "Schema mismatch", op.uri),
+        };
+        continue;
+      }
+      try {
+        const record = await normaliseBytesFields(op.record, meta.bytesColumns);
+        accepted.push({ idx: i, op, record });
+      } catch (err) {
+        out[i] = {
+          success: false,
+          ...storageFailure(err, "Invalid record", op.uri),
+        };
+      }
+    }
+    if (accepted.length === 0) return out;
+
+    const cols = meta.columns;
+    const colList = cols.map((c) => `, "${c.name}"`).join("");
+    const updates = cols
+      .map((c) => `"${c.name}" = EXCLUDED."${c.name}"`)
+      .concat(["updated_at = CURRENT_TIMESTAMP"])
+      .join(", ");
+    const width = cols.length + 1;
+    const row = (n: number) =>
+      `(${Array.from({ length: width }, (_, k) => `$${n * width + k + 1}`)})`;
+    const args = (uri: string, record: EntityRecord) => [
+      uri,
+      ...cols.map((c) => adaptForWrite(c, record[c.name])),
+    ];
+    const journals = [...new Set(accepted.flatMap(({ op }) => op.journals))]
+      .sort();
+    try {
+      await this.executor.transaction(async (tx) => {
+        for (const prefix of journals) {
+          await tx.query(
+            "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+            [
+              `${meta.tableName} ${prefix}`,
+            ],
+          );
+        }
+        const next = new Map<string, number>();
+        for (const prefix of journals) {
+          const res = await tx.query(
+            `SELECT uri FROM ${meta.tableName} WHERE uri > $1 AND uri <= $2 ORDER BY uri DESC LIMIT 1`,
+            [prefix, prefix + "9".repeat(SEQ_DIGITS)],
+          );
+          const newest = (res.rows?.[0] as { uri?: string } | undefined)?.uri;
+          next.set(prefix, newest === undefined ? 0 : seqOf(prefix, newest));
+        }
+        const entries: unknown[] = [];
+        const trimmed: string[] = [];
+        for (const { op, record } of accepted) {
+          if (record === null) {
+            await tx.query(`DELETE FROM ${meta.tableName} WHERE uri = $1`, [
+              op.uri,
+            ]);
+          } else {
+            await tx.query(
+              `INSERT INTO ${meta.tableName} (uri${colList}) VALUES ${row(0)}
+               ON CONFLICT (uri) DO UPDATE SET ${updates}`,
+              args(op.uri, record),
+            );
+          }
+          for (const prefix of op.journals) {
+            const seq = next.get(prefix)! + 1;
+            next.set(prefix, seq);
+            const entry = plan.entry({
+              seq,
+              uri: op.uri,
+              op: record === null ? "delete" : "write",
+            });
+            const bad = undeclared(entry);
+            if (bad !== null) throw new Error(`journal entry: ${bad}`);
+            for (const name of meta.bytesColumns) {
+              const v = entry[name];
+              if (v !== undefined && v !== null && !(v instanceof Uint8Array)) {
+                throw new Error(
+                  `journal entry: field '${name}' must be Uint8Array`,
+                );
+              }
+            }
+            entries.push(...args(seqKey(prefix, seq), entry));
+            if (seq - plan.retain >= 1) {
+              trimmed.push(seqKey(prefix, seq - plan.retain));
+            }
+          }
+        }
+        // A plain INSERT: a number taken twice fails the transaction.
+        const per = Math.max(1, Math.floor(30_000 / width));
+        for (let at = 0; at < entries.length; at += per * width) {
+          const part = entries.slice(at, at + per * width);
+          const rows = Array.from(
+            { length: part.length / width },
+            (_, n) => row(n),
+          );
+          await tx.query(
+            `INSERT INTO ${meta.tableName} (uri${colList}) VALUES ${
+              rows.join(", ")
+            }`,
+            part,
+          );
+        }
+        if (trimmed.length > 0) {
+          await tx.query(
+            `DELETE FROM ${meta.tableName} WHERE uri = ANY($1::text[])`,
+            [trimmed],
+          );
+        }
+        if (this.notify !== null) {
+          for (const prefix of journals) {
+            await tx.query("SELECT pg_notify($1, $2)", [this.notify, prefix]);
+          }
+        }
+      });
+      for (const { idx } of accepted) out[idx] = { success: true };
+      return out;
+    } catch (err) {
+      const failure = storageFailure(err, "Journalled write failed");
+      for (const { idx } of accepted) out[idx] = { success: false, ...failure };
+      return out;
     }
   }
 

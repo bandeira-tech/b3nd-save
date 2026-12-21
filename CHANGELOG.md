@@ -154,6 +154,87 @@ row they found had been deleted from the store and not yet followed.
 Breaking, for the prototype on this branch: every `neo4jSearch` and
 `elasticsearchSearch` call needs `page` and `deadlineMs`.
 
+### Added — observe, resumable, and four ways to supply it
+
+`observe` is how a client learns that what it sent has settled, and how a
+follower keeps an index in step. It can now resume, inside the grammar, and a
+follower no longer knows what supplies it. See `src/OBSERVE.md`.
+
+- The locator `<prefix>**?cursor=<token>` resumes a stream after `<token>`
+  (`cursor` is the read parameter `url.ts` already has); `?cursor=` asks for
+  "now". In a yielded batch, `<prefix>**?cursor=…` is a resume point and the
+  bare `<prefix>**` a gap. A supplier that cannot resume refuses a cursor;
+  `SaveClient`'s emitter does. Asking for the next batch acknowledges the last
+  (new subpath `@bandeira-tech/b3nd-save/observe`: `parseObserveLocator`,
+  `resumePoint`, `elementOf`, `withObserve`, `observeNudge`, `waiter`).
+- Suppliers: `observeJournal` (journal, resumable,
+  `@bandeira-tech/b3nd-save/journal`), `observeBySweep` (a listing every
+  interval, for stores with no transaction across keys), `observePgChanges` and
+  `provisionPgChanges` (a Postgres logical replication slot through a `pgoutput`
+  publication of `uri`). Nudges that wake a supplier early: `observeNudge`,
+  `dataVersionNudge` (SQLite), `pgListenNudge` (Postgres `NOTIFY`).
+- `observeConformance` (`@bandeira-tech/b3nd-save/observe/conformance`) holds
+  any supplier to its declared guarantee (`live`, `heartbeat`, `resumable`): no
+  change missed across stops and resumes, a gap where it cannot account.
+- `PostgresStore` carries a journal (`writeJournalled`: an advisory lock per
+  journal, entries in one `INSERT`), and takes `{ notify }` to `NOTIFY` in the
+  journalled write's transaction.
+- SQLite `writeJournalled` writes a batch's entries in one statement and trims
+  in another: 1.08x plain at 160,000 records, against 1.48x one row at a time
+  (same-process A/B, median of 3 rounds); at 16,000 the two cannot be told apart
+  (1.51x, 1.55x).
+- `tests/observe-measure.ts`: every supplier at 16,000 and 160,000 records.
+
+Breaking, for the prototype on this branch: `followStore` loses `source`,
+`mark`/`saveMark` and `journal`; it takes `position: FollowPosition | null`
+(`{ resume, sweeping, sweepMark }`) and `savePosition`, and observes `store`.
+Attach a journal with `withObserve(node, observeJournal(…))`. `lag()` drops
+`source` and `cursor` for `resumable` and `resume`; `sweepCause` is `start`,
+`resumed`, `gap` or `resubscribed`.
+
+### Added — a change journal, and a follower that resumes from it
+
+A search follower could only learn of changes through `observe`: one
+`SaveClient`, one process, no replay. So it swept the whole prefix on every
+start and never saw another process's writes. A store can now keep a journal of
+its changes in b3nd's own grammar, and a follower reads it from a cursor.
+
+- `journalled(store, { journals, entry, retain })` (new subpath
+  `@bandeira-tech/b3nd-save/journal`): for every write or delete under a
+  journal's `scope`, the store also writes an ordinary output at `<prefix><seq>`
+  (16 digits, so listing order is sequence order), in the same unit as the
+  change. `entry(change)` makes its record from
+  `{ seq, uri, op: "write" | "delete" }`; the store encodes nothing. A `{hole}`
+  in a scope fills the same hole in the prefix, so one journal per owner sits
+  inside the owner's walls. Each journal keeps its newest `retain` entries: the
+  call that writes entry `n` deletes entry `n - retain`. A write or delete under
+  a journal's prefix is refused. Every knob is required.
+- A store carries a journal by implementing `JournalMedium.writeJournalled`,
+  which promises one unit, gap-free numbers, and commit order equal to number
+  order. `SqliteStore` (one transaction; holds across connections and processes,
+  with `BEGIN IMMEDIATE` and `busy_timeout` in the executor) and `MemoryStore`
+  (one synchronous section) implement it. `journalled` refuses any other store.
+- `tailJournal(node, { prefix, after, limit })` is a read with a cursor,
+  `<prefix>?fn=ls&sortBy=uri&cursor=…&limit=…` (`tailLocator`); it says whether
+  the page follows on from `after` or the journal let entries go. `journalHead`,
+  `journalStart`, `seqKey`, `seqOf`, `headLocator` beside it.
+- (Superseded above by `observeJournal`.) `followStore` took `source: "journal"`
+  with `journal: { prefix, changeOf, poll }`, `position` and `savePosition`. It
+  tails from the saved cursor and sweeps only the first time, to finish a sweep
+  it was stopped in (from the mark to the end, once), when its cursor is older
+  than the journal's oldest entry, or when the journal is behind its cursor.
+  `lag()` adds `source`, `cursor`, `sweeps` and `sweepCause`.
+- Measured with FTS5 on a SQLite file, 100 changes while stopped: a restart read
+  282 rows from the journal at 16,000 and at 160,000 records (22 ms, 133 ms),
+  against 32,005 and 320,581 rows sweeping (86 ms, 1,611 ms). Journalling cost
+  1.96x the write time at 16,000 records, 1.39x at 160,000.
+  `tests/journal-measure.ts`.
+- `src/JOURNAL.md`: why it stays inside the grammar, which stores can carry it,
+  retention, deletes, and doors (the right to tail is the right to list).
+
+Breaking, for the prototype on this branch: `followStore` requires `source`;
+existing callers pass `source: "observe"`.
+
 ### Added — search: index declarations taken while the node runs
 
 A node that serves many tenants gets index declarations as apps are installed,

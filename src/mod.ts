@@ -9,6 +9,7 @@
  *
  * Namespaces:
  *   clients       — EntityStore → ProtocolInterfaceNode adapters
+ *   journal       — a change journal kept as ordinary outputs, and its tail
  *   memory        — In-memory reference backend
  *   postgres, mongo, sqlite, fs, ipfs, s3, elasticsearch,
  *   localstorage, indexeddb — EntityStore backend implementations
@@ -35,6 +36,7 @@ export type {
 export { BYTES_ENTITY, TYPE_TAGS } from "./entity.ts";
 export type { EntityStore } from "./entity-store.ts";
 
+export * as journal from "./journal.ts";
 export * as clients from "./clients/mod.ts";
 export * as memory from "./memory/mod.ts";
 export * as postgres from "./postgres/mod.ts";

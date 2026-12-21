@@ -367,8 +367,18 @@ and is there for an app that must find its own write the moment it returns.
 
 ### Following the store (recommended)
 
-Writers write to the store and nothing else. A follower observes the store under
-a prefix, reads what changed, and hands it to the search node:
+Writers write to the store and nothing else. A follower learns what changed
+under a prefix from the store's `observe`, reads it, and hands it to the search
+node. What supplies `observe` is the deployment's choice, and the follower does
+not know which it is ([`../OBSERVE.md`](../OBSERVE.md)):
+
+- the `SaveClient` the writers write through, in this process: it refuses a
+  resume cursor, so every start sweeps the whole prefix. Shown first, below;
+- the store's journal (`observeJournal`), resumed from a saved resume point: it
+  sees writes from every client and every process, and a restart reads only what
+  changed. See [Following the store's journal](#following-the-stores-journal);
+- a listing every few seconds (`observeBySweep`), for stores with no transaction
+  across keys; a Postgres replication slot (`observePgChanges`).
 
 ```ts
 import type { Output } from "@bandeira-tech/b3nd-core/types";
@@ -379,6 +389,7 @@ import {
   backfillElasticsearchSearch,
   elasticsearchSearch,
   type ElasticsearchSearchExecutor,
+  type FollowPosition,
   followStore,
   isSearch,
   jsonText,
@@ -388,9 +399,9 @@ import {
 // Yours to write: three calls against the Elasticsearch REST API
 // (createIndex, bulk, msearch). tests/helpers/ has one over fetch.
 declare const executor: ElasticsearchSearchExecutor;
-// Yours too: where the follower keeps its mark (a row, a key, a file).
-declare function loadMark(): Promise<string | null>;
-declare function keepMark(mark: string | null): Promise<void>;
+// Yours too: where the follower keeps its position (a row, a key, a file).
+declare function loadPosition(): Promise<FollowPosition | null>;
+declare function keepPosition(p: FollowPosition): Promise<void>;
 
 const store = new MemoryStore();
 await store.provisionEntity(store.entitySupport(BYTES_ENTITY));
@@ -416,8 +427,8 @@ const follower = followStore({
   prefix: "mutable://app/",
   target: search,
   backfill: (run) => backfillElasticsearchSearch(records, options, run),
-  mark: await loadMark(), // null the first time
-  saveMark: keepMark,
+  position: await loadPosition(), // null the first time
+  savePosition: keepPosition,
   batch: 200, // URIs per round, and records per backfill run
   retry: 1000, // ms to wait after a round fails
 });
@@ -490,12 +501,14 @@ indexed under other covers), and then it is taken out.
 
 Every knob is required; none has a default. The follower:
 
-1. **subscribes** to `<prefix>**` on `store` before it reads anything, so every
-   write from then on is seen;
-2. **sweeps** the prefix with `backfill`, `batch` records a run, saving the
-   backfill's mark after each run. A write made before the subscription is in
-   the store, where the sweep reads it; a write made after is in the pending
-   set. Nothing falls between the two;
+1. **subscribes** to `<prefix>**?cursor=` on `store` (its saved resume point, or
+   an empty one: "from now"). `SaveClient` refuses the cursor, so it subscribes
+   to `<prefix>**` before it reads anything, and every write from then on is
+   seen;
+2. **sweeps** the prefix with `backfill`, `batch` records a run, saving its
+   position after each run. A write made before the subscription is in the
+   store, where the sweep reads it; a write made after is in the pending set.
+   Nothing falls between the two;
 3. **drains** the pending set, oldest first: it reads each URI from the store as
    it is now and hands the search node `[uri, payload]`, or `[uri, null]` when
    the URI no longer reads. During a sweep it drains one batch after each
@@ -509,30 +522,31 @@ in `lag()` until it is taken.
 
 #### The mark, and what a restart costs
 
-No store here keeps a log of its changes. A write made while no follower was
-subscribed leaves nothing behind but the store's current state, and it can be
-anywhere under the prefix, before the mark as well as after it. So the mark says
-where a sweep stands, not how far the changes were followed, and **every start
-sweeps the whole prefix**: from the saved mark to the end, then from the head
-round to the mark. Resuming from the mark and stopping at the end would miss a
-record deleted, while the follower was down, at a URI before the mark; the tests
-check this case. What the mark buys is progress across restarts: a follower
-stopped again and again in the middle of a long sweep still covers all of it
-over its restarts, instead of the head over and over. `saveMark(null)` means
-"start at the head", and is saved when a sweep completes.
+Behind `SaveClient`, nothing keeps a log of the changes. A write made while no
+follower was subscribed leaves nothing behind but the store's current state, and
+it can be anywhere under the prefix, before the mark as well as after it. So the
+mark says where a sweep stands, not how far the changes were followed, and
+**every start sweeps the whole prefix**: from the saved mark to the end, then
+from the head round to the mark. Resuming from the mark and stopping at the end
+would miss a record deleted, while the follower was down, at a URI before the
+mark; the tests check this case. What the mark buys is progress across restarts:
+a follower stopped again and again in the middle of a long sweep still covers
+all of it over its restarts, instead of the head over and over. The position
+says `sweeping: false` once a sweep completes, and the next one starts at the
+head.
 
 A sweep costs what the strategy's backfill costs over the prefix: on the fixture
 in [`README.md`](README.md#measured), 33 runs of 500 for FTS5. If the
 subscription ends (a dropped connection), the follower subscribes again and
-sweeps again, since what it missed meanwhile is unknown.
+sweeps again, since what it missed meanwhile is unknown. A store that carries a
+journal lets a restart skip all of this; see below.
 
-#### What observe guarantees
+#### What `SaveClient`'s observe guarantees
 
-Every store in this package (memory, SQLite, Postgres, Mongo, fs, IPFS, S3,
-Elasticsearch, localStorage, IndexedDB) is observed through the `SaveClient` in
-front of it, and nothing else; no store has a change feed of its own.
-`SaveClient.observe` emits after the store's write or delete resolves, for
-writes made through that same `SaveClient` object:
+Every store in this package is observed through the `SaveClient` in front of it,
+unless a supplier from [`../OBSERVE.md`](../OBSERVE.md) is attached with
+`withObserve`. `SaveClient.observe` emits after the store's write or delete
+resolves, for writes made through that same `SaveClient` object:
 
 - **not lossy within the process**: each iterator buffers every event, without
   bound, until it is read;
@@ -547,6 +561,122 @@ write through. Writes it cannot observe are found only by a sweep, which runs
 when it starts. The search nodes do not observe (`elasticsearchSearch` yields
 nothing, `neo4jSearch` rejects); `ftsSearch`, `indexing`, `searchable` and
 `postingSearch` pass `observe` to the node behind them.
+
+#### Following the store's journal
+
+A store that carries a journal writes, for every change under a scope, one more
+ordinary output under a prefix you name, numbered in order, in the same
+transaction as the change ([`../JOURNAL.md`](../JOURNAL.md)). `observeJournal`
+supplies `observe` from it: a tail is an ordinary paged listing from a cursor,
+and the cursor travels in the observe locator (`<prefix>**?cursor=<entry>`). A
+follower over it sees writes made through any client, in any process, and a
+restart reads what changed since its resume point and nothing else.
+
+```ts
+import { Database } from "@db/sqlite";
+import { mapToBytes, SaveClient } from "@bandeira-tech/b3nd-save/clients";
+import { BYTES_ENTITY } from "@bandeira-tech/b3nd-save/entity";
+import { journalled, observeJournal } from "@bandeira-tech/b3nd-save/journal";
+import { withObserve } from "@bandeira-tech/b3nd-save/observe";
+import { SqliteStore } from "@bandeira-tech/b3nd-save/sqlite";
+import {
+  type FollowPosition,
+  followStore,
+} from "@bandeira-tech/b3nd-save/search";
+
+// Yours: an executor whose transaction is `BEGIN IMMEDIATE`, over a database
+// with `PRAGMA busy_timeout` set, so writers in other processes wait their turn.
+declare const executor:
+  import("@bandeira-tech/b3nd-save/sqlite").SqliteExecutor;
+// Yours: how an entry is stored, and read back. Here, JSON bytes.
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+// Yours: where the follower keeps its position (a row, a key, a file).
+declare function loadPosition(): Promise<FollowPosition | null>;
+declare function keepPosition(p: FollowPosition): Promise<void>;
+
+const journals = [{
+  scope: "mutable://app/", // what is journalled
+  prefix: "mutable://ops/journal/app/", // where its entries go: not inside
+}];
+const store = journalled(new SqliteStore("app", executor), {
+  journals,
+  entry: ({ uri, op }) => ({
+    payload: encoder.encode(JSON.stringify({ uri, op })),
+  }),
+  retain: 100_000, // entries kept; a follower stopped longer sweeps
+});
+// Every writer, in every process, writes through a client over a store
+// journalled the same way. The follower reads through its own.
+const records = new SaveClient(mapToBytes, BYTES_ENTITY, store);
+// The follower's node: reads go to `records`, observe to the journal.
+const followed = withObserve(
+  records,
+  observeJournal({
+    node: records,
+    journals,
+    changeOf: ([, payload]) =>
+      JSON.parse(decoder.decode(payload as Uint8Array)).uri,
+    limit: 200, // entries per tail
+    poll: 500, // ms between tails once it has read the newest entry
+    nudge: null, // or dataVersionNudge, pgListenNudge, observeNudge
+  }),
+);
+
+// `search` and `options` as in the example above.
+const follower = followStore({
+  store: followed,
+  prefix: "mutable://app/",
+  target: search,
+  backfill: (run) => backfillElasticsearchSearch(records, options, run),
+  position: await loadPosition(), // null the first time
+  savePosition: keepPosition,
+  batch: 200,
+  retry: 1000,
+});
+```
+
+Every knob is required; none has a default. Where it starts:
+
+| saved position                              | what the journal answers                      | what the follower does                            | `lag().sweepCause` |
+| ------------------------------------------- | --------------------------------------------- | ------------------------------------------------- | ------------------ |
+| none                                        | a gap, and a resume point at the newest entry | sweeps the whole prefix, follows from that entry  | `gap`              |
+| a resume point the journal still holds      | every change after it                         | follows; **no sweep**                             | none               |
+| a sweep owed (stopped mid-sweep)            | every change after the resume point           | finishes the sweep from its mark to the end, once | `resumed`          |
+| a point older than the oldest entry kept    | a gap, then the oldest entry kept             | sweeps the whole prefix from the head             | `gap`              |
+| a point past the newest entry, or another's | a gap, and a resume point at the newest entry | sweeps the whole prefix from the head             | `gap`              |
+
+A follower that falls behind retention while running gets a gap the same way.
+The position is saved in one piece (`savePosition`), before the first backfill
+run of any sweep, and the resume point moves only when nothing yielded before it
+is pending: a restart may hand a change on twice, never skip one. A delete is an
+entry like a write; the follower reads the URI, finds nothing, and hands on
+`[uri, null]`.
+
+What a restart costs, measured with FTS5 over a SQLite file after 100 changes
+(80 rewrites, 20 deletes) while stopped
+([`../JOURNAL.md`](../JOURNAL.md#measured)):
+
+| records | restart from the journal | restart sweeping       |
+| ------- | ------------------------ | ---------------------- |
+| 16,000  | 282 rows, 22 ms          | 32,005 rows, 86 ms     |
+| 160,000 | 282 rows, 133 ms         | 320,581 rows, 1,611 ms |
+
+Journalling a change writes one more row, and deletes one once the journal is
+full: writing 16,000 records took 1.96x as long, 160,000 took 1.39x.
+
+Which stores carry a journal, and why the others cannot, is in
+[`../JOURNAL.md`](../JOURNAL.md#the-three-promises-and-which-stores-keep-them):
+SQLite, Postgres and memory today; MongoDB (replica set) and IndexedDB could;
+fs, S3, IPFS, localStorage and Elasticsearch cannot, having no transaction
+across two keys. `journalled` refuses a store that cannot.
+
+**Who may tail.** A tail is a listing of the journal's prefix: the right to tail
+is the right to list it, and a door judges it like any listing. An entry names a
+URI that changed, so keep each journal inside the walls of its scope: one per
+owner, with holes (`scope: "mutable://app/orgs/{org}/{account}/notes/"`,
+`prefix: "mutable://app/orgs/{org}/{account}/.journal/notes/"`). A journal over
+the whole app is for the operator's followers only.
 
 #### Lag you can see
 
@@ -563,6 +693,9 @@ nothing, `neo4jSearch` rejects); `ftsSearch`, `indexing`, `searchable` and
 | `indexed`               | changes handed on and accepted since it started                                  |
 | `lastError`             | the last failure (store, search node, backfill, observe), until a round succeeds |
 | `observing`             | its subscription is open                                                         |
+| `resumable`             | the open subscription resumes: it took a cursor, or yielded a resume point       |
+| `resume`                | the resume point up to which every change is handed on, as last saved            |
+| `sweeps`, `sweepCause`  | sweeps begun since it started, and why the running one runs                      |
 
 What it does not count, because it cannot: a change it never observed. A write
 through another client, or made while no follower ran, is invisible until a
@@ -572,7 +705,8 @@ sweep ends. `oldestPendingMs` starts when the follower sees the change, which
 for `SaveClient` is when the store's write resolved.
 
 `caughtUp()` resolves the next time the follower is in step with every change
-its subscription has delivered; tests use it to wait before reading.
+its subscription has delivered, and, behind a supplier that resumes, after two
+idle looks; tests use it to wait before reading.
 
 #### A person's own fresh write
 
@@ -601,8 +735,8 @@ followStore({
   target: ftsSearch(alreadyKept(records, "mutable://app/"), ftsOptions),
   backfill: ({ from, budget }) =>
     backfillFts(records, ftsOptions, { from, budget }),
-  mark,
-  saveMark,
+  position,
+  savePosition,
   batch: 200,
   retry: 1000,
 });
@@ -616,8 +750,8 @@ followStore({
     textOf,
   }),
   backfill: (run) => backfillPostings(records, { ...layout, textOf }, run),
-  mark,
-  saveMark,
+  position,
+  savePosition,
   batch: 200,
   retry: 1000,
 });
@@ -886,6 +1020,8 @@ wants a miss and a wall to read alike maps its own refusals to an empty answer.
 - A follower's `lag()`: `pending` and `oldestPendingMs` growing, `lastError`
   set, or `observing` false. A refused change stays pending, so one the search
   node will never take shows here as an age that only grows.
+- A journal follower's `sweepCause`: `compacted` means it was stopped (or fell
+  behind) for longer than `retain` changes; raise `retain` or restart it sooner.
 
 ## Not covered yet
 
@@ -912,10 +1048,11 @@ wants a miss and a wall to read alike maps its own refusals to an empty answer.
   resumable or skippable mark is not there.
 - Postings: no writer that compacts stale postings into blocks, and no backfill
   over more than one index at a time.
-- Following a store: every start sweeps the whole prefix, since no store here
-  keeps a log of its changes; a store with one could let a mark skip the sweep.
-  `observe` reaches only writes made through the follower's own `SaveClient`, so
-  a follower in another process, or behind another rig, sees nothing live.
+- Following a store with `observe`: every start sweeps the whole prefix, and it
+  reaches only writes made through the follower's own `SaveClient`. A journal
+  lifts both, on the stores that carry one: SQLite and memory. Postgres, MongoDB
+  and IndexedDB could carry one and do not yet.
+- A journal follower polls; nothing wakes it when an entry is written.
 - `nodeKeys` and the `OrderedKeys` type live in `src/template/seek.ts`, which is
   not on an exported path, so `postingSearch` can only be mounted inside this
   package, or with a `keys` function written by hand.

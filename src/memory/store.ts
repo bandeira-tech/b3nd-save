@@ -69,6 +69,13 @@ import { toBytes } from "../payload.ts";
 import type { StoreCapabilities, StoreWriteResult } from "../types.ts";
 import type { EntityStore } from "../entity-store.ts";
 import {
+  type JournalMedium,
+  type JournalOp,
+  type JournalPlan,
+  seqKey,
+  seqOf,
+} from "../journal.ts";
+import {
   type EntityMeta,
   type EntityRecord,
   type EntitySchema,
@@ -97,8 +104,14 @@ interface Bucket {
   readonly records: Map<string, EntityRecord>;
 }
 
-export class MemoryStore implements EntityStore<MemoryEntityMeta> {
+export class MemoryStore
+  implements EntityStore<MemoryEntityMeta>, JournalMedium<MemoryEntityMeta> {
   private readonly buckets = new Map<string, Bucket>();
+  /** Each journal's newest number, per bucket, once asked. */
+  private readonly journalHeads = new WeakMap<
+    Map<string, EntityRecord>,
+    Map<string, number>
+  >();
 
   // ── Lifecycle ────────────────────────────────────────────────────
 
@@ -344,6 +357,107 @@ export class MemoryStore implements EntityStore<MemoryEntityMeta> {
     return Promise.resolve(results);
   }
 
+  // ── Journal ──────────────────────────────────────────────────────
+
+  /**
+   * Carries a journal (`../journal.ts`) within this process. Records are
+   * checked and their streams collected first; from the first change to
+   * the last nothing awaits, so no other code in the process runs between
+   * them: the changes and their entries land together, and numbers are
+   * taken and written in one step, gap-free and in order. There is no
+   * other process to promise anything to: the map dies with this one.
+   */
+  async writeJournalled(
+    meta: MemoryEntityMeta,
+    ops: JournalOp[],
+    plan: JournalPlan,
+  ): Promise<StoreWriteResult[]> {
+    const bucket = this.buckets.get(meta.support.entity);
+    const results: StoreWriteResult[] = new Array(ops.length);
+    const ready: { i: number; op: JournalOp; record: EntityRecord | null }[] =
+      [];
+    for (let i = 0; i < ops.length; i++) {
+      const op = ops[i];
+      if (!bucket) {
+        results[i] = {
+          success: false,
+          ...storageFailure(
+            new Error(
+              `${STORE_NAME}: entity '${meta.support.entity}' is not provisioned`,
+            ),
+            "Entity not provisioned",
+            op.uri,
+          ),
+        };
+        continue;
+      }
+      if (op.record === null) {
+        ready.push({ i, op, record: null });
+        continue;
+      }
+      const bad = undeclared(meta, op.record);
+      if (bad !== null) {
+        results[i] = {
+          success: false,
+          ...storageFailure(new Error(bad), "Schema mismatch", op.uri),
+        };
+        continue;
+      }
+      try {
+        const record = needsBytesNormalisation(op.record, meta.bytesFields)
+          ? await normaliseBytesFields(op.record, meta.bytesFields)
+          : { ...op.record };
+        ready.push({ i, op, record });
+      } catch (err) {
+        results[i] = {
+          success: false,
+          ...storageFailure(err, "Write failed", op.uri),
+        };
+      }
+    }
+    if (!bucket || ready.length === 0) return results;
+
+    // From here on nothing awaits. Every change is worked out first, so
+    // an entry the codec cannot make leaves the bucket as it was.
+    const records = bucket.records;
+    let heads = this.journalHeads.get(records);
+    if (!heads) this.journalHeads.set(records, heads = new Map());
+    const next = new Map<string, number>();
+    const changes: [string, EntityRecord | null][] = [];
+    try {
+      for (const { op, record } of ready) {
+        changes.push([op.uri, record]);
+        for (const prefix of op.journals) {
+          const seq = (next.get(prefix) ?? heads.get(prefix) ??
+            newestSeq(records, prefix)) + 1;
+          next.set(prefix, seq);
+          const entry = plan.entry({
+            seq,
+            uri: op.uri,
+            op: record === null ? "delete" : "write",
+          });
+          const bad = undeclared(meta, entry) ?? unbuffered(entry, meta);
+          if (bad !== null) throw new Error(`journal entry: ${bad}`);
+          changes.push([seqKey(prefix, seq), { ...entry }]);
+          if (seq - plan.retain >= 1) {
+            changes.push([seqKey(prefix, seq - plan.retain), null]);
+          }
+        }
+      }
+    } catch (err) {
+      const failure = storageFailure(err, "Journal failed");
+      for (const { i } of ready) results[i] = { success: false, ...failure };
+      return results;
+    }
+    for (const [uri, record] of changes) {
+      if (record === null) records.delete(uri);
+      else records.set(uri, record);
+    }
+    for (const [prefix, seq] of next) heads.set(prefix, seq);
+    for (const { i } of ready) results[i] = { success: true };
+    return results;
+  }
+
   // ── Status / capabilities ────────────────────────────────────────
 
   status(): Promise<StatusResult> {
@@ -377,6 +491,41 @@ function computeSignature(
   const fields = [...canonical.entries()]
     .sort(([a], [b]) => a.localeCompare(b));
   return JSON.stringify({ name, fields });
+}
+
+/** Why `record` does not fit `meta`'s declared fields; null: it does. */
+function undeclared(
+  meta: MemoryEntityMeta,
+  record: EntityRecord,
+): string | null {
+  const extras = Object.keys(record).filter((k) => !meta.declared.has(k));
+  return extras.length === 0
+    ? null
+    : `record contains keys not declared in schema '${meta.support.entity}': ${
+      extras.join(", ")
+    }`;
+}
+
+/** Why an entry's bytes fields are not bytes already; null: they are. */
+function unbuffered(record: EntityRecord, meta: MemoryEntityMeta) {
+  for (const name of meta.bytesFields) {
+    const v = record[name];
+    if (v !== undefined && v !== null && !(v instanceof Uint8Array)) {
+      return `field '${name}' must be Uint8Array`;
+    }
+  }
+  return null;
+}
+
+/** The newest entry's number under `prefix` (0: none), by walking the map. */
+function newestSeq(records: Map<string, EntityRecord>, prefix: string): number {
+  let newest = 0;
+  for (const uri of records.keys()) {
+    if (!uri.startsWith(prefix)) continue;
+    const seq = seqOf(prefix, uri);
+    if (seq > newest) newest = seq;
+  }
+  return newest;
 }
 
 /**

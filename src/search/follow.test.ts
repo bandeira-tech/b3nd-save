@@ -49,9 +49,13 @@ import {
   type FollowBackfillResult,
   type Follower,
   type FollowOptions,
+  type FollowPosition,
   type FollowRun,
   followStore,
 } from "./follow.ts";
+import { journalled, observeJournal } from "../journal.ts";
+import { withObserve } from "../observe/mod.ts";
+import { changeOf, journalEntry } from "../../tests/helpers/journal.ts";
 import { backfillFts, ftsSearch, provisionFtsSearch } from "./fts5.ts";
 import { compareUris, isSearch } from "./locator.ts";
 import { backfillNeo4j, neo4jSearch, provisionNeo4jSearch } from "./neo4j.ts";
@@ -184,8 +188,8 @@ function knobs(
     prefix: N,
     target,
     backfill: listingBackfill(store, []),
-    mark: null,
-    saveMark: () => Promise.resolve(),
+    position: null,
+    savePosition: () => Promise.resolve(),
     batch: 2,
     retry: 5,
     ...extra,
@@ -204,8 +208,8 @@ Deno.test("follow - every knob is required; none has a default", async () => {
       "prefix",
       "target",
       "backfill",
-      "mark",
-      "saveMark",
+      "position",
+      "savePosition",
       "batch",
       "retry",
     ] as const
@@ -223,6 +227,29 @@ Deno.test("follow - every knob is required; none has a default", async () => {
     assertThrows(() => followStore({ ...full, prefix }), Error, "prefix");
   }
   assertThrows(() => followStore({ ...full, batch: 0 }), Error, "batch");
+  // A resume point of another prefix, or a position of another shape.
+  assertThrows(
+    () =>
+      followStore({
+        ...full,
+        position: {
+          resume: "mutable://elsewhere/**?cursor=1",
+          sweeping: false,
+          sweepMark: null,
+        },
+      }),
+    Error,
+    "not a resume point",
+  );
+  assertThrows(
+    () =>
+      followStore({
+        ...full,
+        position: { cursor: "x" } as unknown as FollowPosition,
+      }),
+    Error,
+    "position must be",
+  );
 });
 
 Deno.test("follow - it subscribes before it sweeps: a write during the first run is not lost", async () => {
@@ -290,16 +317,16 @@ Deno.test("follow - from a mark, the sweep goes to the end and round to the mark
   const swept: string[] = [];
   const list = listingBackfill(store, swept);
   const froms: (string | undefined)[] = [];
-  const saved: (string | null)[] = [];
+  const saved: FollowPosition[] = [];
   const f = followStore(knobs(store, recorder().target, {
     batch: 2,
-    mark: `${N}3`,
+    position: { resume: null, sweeping: true, sweepMark: `${N}3` },
     backfill: (run) => {
       froms.push(run.from);
       return list(run);
     },
-    saveMark: (mark) => {
-      saved.push(mark);
+    savePosition: (position) => {
+      saved.push(position);
       return Promise.resolve();
     },
   }));
@@ -307,8 +334,18 @@ Deno.test("follow - from a mark, the sweep goes to the end and round to the mark
   await f.stop();
   assertEquals(froms, [`${N}3`, `${N}5`, undefined, `${N}2`]);
   assertEquals(swept, [4, 5, 6, 1, 2, 3, 4].map((i) => `${N}${i}`));
-  // Where the next circle would start; null once a circle is complete.
-  assertEquals(saved, [`${N}5`, null, `${N}2`, null]);
+  // Where the next circle would start; not sweeping once a circle is
+  // complete. The emitter gives no resume point, so none is saved.
+  assertEquals(
+    saved.map((p) => [p.resume, p.sweeping, p.sweepMark]),
+    [
+      [null, true, `${N}3`],
+      [null, true, `${N}5`],
+      [null, true, null],
+      [null, true, `${N}2`],
+      [null, false, null],
+    ],
+  );
 });
 
 Deno.test("follow - lag counts what it has seen and not handed on, and how long it has waited", async () => {
@@ -372,12 +409,16 @@ Deno.test("follow - a subscription that ends is opened again, and the prefix swe
   const store = await memoryStore();
   await put(store, [[`${N}1`, "a"]]);
   let subscriptions = 0;
+  const asked: string[] = [];
   const flaky: ProtocolInterfaceNode = {
     receive: (o) => store.receive(o),
     read: (l) => store.read(l),
     status: () => store.status(),
     observe(locators, signal) {
-      // The first stream ends at once, as a dropped connection would.
+      asked.push(...locators);
+      // The emitter refuses the cursor it is asked with first; then the
+      // first bare stream ends at once, as a dropped connection would.
+      if (locators[0].includes("?")) return store.observe(locators, signal);
       if (subscriptions++ === 0) {
         return {
           [Symbol.asyncIterator]: () => ({
@@ -396,8 +437,11 @@ Deno.test("follow - a subscription that ends is opened again, and the prefix swe
     }),
   );
   await within(f.caughtUp(), 5000, "catching up");
+  const lag = f.lag();
   await f.stop();
+  assertEquals(asked, [`${N}**?cursor=`, `${N}**`, `${N}**`]);
   assertEquals(subscriptions, 2);
+  assertEquals([lag.resumable, lag.resume], [false, null]);
   assertEquals(swept.filter((uri) => uri === `${N}1`).length >= 2, true);
 });
 
@@ -433,6 +477,16 @@ interface Rig {
   /** Answers `?search=` locators. */
   search: ProtocolInterfaceNode;
   lanes: Lane[];
+  /**
+   * Set: the store keeps a journal, and the followers observe `reader`, a
+   * client nobody writes through, whose `observe` the journal supplies.
+   * Writes go through `writers`, at once, each URI always through the
+   * same one.
+   */
+  journal?: {
+    reader: ProtocolInterfaceNode;
+    writers: ProtocolInterfaceNode[];
+  };
 }
 
 /** Searches to the search node, everything else to the store. */
@@ -458,6 +512,8 @@ const STEP_MS = 30_000;
 class Fleet {
   followers: Follower[] = [];
   marks = new Map<string, string | null>();
+  /** Each lane's position, as it saved it. */
+  positions = new Map<string, FollowPosition>();
   /** Backfill runs per lane, since the fleet last started. */
   runs = new Map<string, number>();
   /** Calls to each lane's target, since the fleet last started. */
@@ -500,7 +556,13 @@ class Fleet {
       this.runs.set(lane.prefix, 0);
       this.handed.set(lane.prefix, 0);
       return followStore({
-        store: this.rig.store,
+        store: this.rig.journal?.reader ?? this.rig.store,
+        position: this.positions.get(lane.prefix) ?? null,
+        savePosition: (position: FollowPosition) => {
+          this.positions.set(lane.prefix, position);
+          this.marks.set(lane.prefix, position.sweepMark);
+          return Promise.resolve();
+        },
         prefix: lane.prefix,
         target: {
           receive: (outputs) => {
@@ -520,11 +582,6 @@ class Fleet {
             this.stopItself();
           }
           return out;
-        },
-        mark: this.marks.get(lane.prefix) ?? null,
-        saveMark: (mark) => {
-          this.marks.set(lane.prefix, mark);
-          return Promise.resolve();
         },
         batch: this.batch,
         retry: 20,
@@ -552,6 +609,14 @@ class Fleet {
   pending(): number {
     return this.followers.reduce((n, f) => n + f.lag().pending, 0);
   }
+
+  /** Sweeps begun, and backfill runs, by every follower since the start. */
+  swept(): { sweeps: number; runs: number } {
+    return {
+      sweeps: this.followers.reduce((n, f) => n + f.lag().sweeps, 0),
+      runs: [...this.runs.values()].reduce((n, r) => n + r, 0),
+    };
+  }
 }
 
 /** `route`, failing with the locators asked if it takes `STEP_MS`. */
@@ -572,6 +637,28 @@ async function trickle(store: ProtocolInterfaceNode, outputs: Output[]) {
 }
 
 /**
+ * Write to the rig: to its store, or, when it keeps a journal, through all
+ * its writers at once, each URI through the same writer every time, so
+ * the writes to one URI keep their order.
+ */
+function writeTo(
+  rig: Rig,
+  outputs: Output[],
+  how: (store: ProtocolInterfaceNode, outputs: Output[]) => Promise<void>,
+): Promise<void> {
+  const writers = rig.journal?.writers;
+  if (writers === undefined) return how(rig.store, outputs);
+  const share = (uri: string) => {
+    let h = 0;
+    for (let i = 0; i < uri.length; i++) h = (h * 31 + uri.charCodeAt(i)) >>> 0;
+    return h % writers.length;
+  };
+  return Promise.all(
+    writers.map((w, k) => how(w, outputs.filter(([uri]) => share(uri) === k))),
+  ).then(() => {});
+}
+
+/**
  * The check, with writes going to the store only while followers run;
  * before a search is read, the followers catch up.
  */
@@ -584,7 +671,7 @@ function followed(rig: Rig, batch: number): {
   return {
     fleet,
     subject: {
-      write: (outputs) => trickle(rig.store, outputs),
+      write: (outputs) => writeTo(rig, outputs, trickle),
       async read(locators) {
         await fleet.caughtUp();
         return await routeWithin(rig, locators);
@@ -601,14 +688,31 @@ function followed(rig: Rig, batch: number): {
  *   - `sweep`: the corpus is written with none running, they start and
  *     are stopped in the middle of their sweep, with a mark saved.
  *
+ * Journal rigs only:
+ *
+ *   - `tail`: they follow the corpus as it is written, catch up and stop;
+ *     the restart must resume from the journal with no sweep;
+ *   - `compacted`: the same, over a journal that keeps fewer entries than
+ *     the rewrites and deletes take, so the restart must sweep.
+ *
  * Either way the rewrites and deletes are written with none running, and
  * a new fleet started from the saved marks must bring the index in step.
  */
+type Mode = "drain" | "sweep" | "tail" | "compacted";
+
+interface Seen {
+  stoppedPending: number;
+  marks: (string | null)[];
+  touched: string[];
+  /** Sweeps and backfill runs of the restarted fleet, once caught up. */
+  restart: { sweeps: number; runs: number } | null;
+}
+
 function restarted(
   rig: Rig,
   batch: number,
-  mode: "drain" | "sweep",
-  seen: { stoppedPending: number; marks: (string | null)[]; touched: string[] },
+  mode: Mode,
+  seen: Seen,
 ): { subject: SearchSubject; fleet: Fleet } {
   const fleet = new Fleet(rig, batch);
   let writes = 0;
@@ -620,7 +724,7 @@ function restarted(
         fleet.stopAtFirstHand = true;
         const stopped = fleet.stopsItself();
         fleet.start();
-        await put(rig.store, outputs);
+        await writeTo(rig, outputs, put);
         await within(
           stopped,
           STEP_MS,
@@ -631,8 +735,15 @@ function restarted(
         seen.stoppedPending = fleet.pendingAtStop;
         return;
       }
+      if (writes === 1 && (mode === "tail" || mode === "compacted")) {
+        fleet.start();
+        await writeTo(rig, outputs, trickle);
+        await fleet.caughtUp();
+        await fleet.stop();
+        return;
+      }
       if (writes === 1 && mode === "sweep") {
-        await trickle(rig.store, outputs);
+        await writeTo(rig, outputs, trickle);
         fleet.stopAfterRuns = 2;
         const stopped = fleet.stopsItself();
         fleet.start();
@@ -647,14 +758,16 @@ function restarted(
         return;
       }
       seen.touched.push(...outputs.map(([uri]) => uri));
-      await trickle(rig.store, outputs);
+      await writeTo(rig, outputs, trickle);
     },
     async read(locators) {
-      if (!restarted) {
+      const first = !restarted;
+      if (first) {
         restarted = true;
         fleet.start();
       }
       await fleet.caughtUp();
+      if (first) seen.restart = fleet.swept();
       return await routeWithin(rig, locators);
     },
   };
@@ -706,13 +819,18 @@ async function thenTearDown<T>(
   return result;
 }
 
-/** Run the three checks of a strategy: live, stopped mid-drain, mid-sweep. */
+/**
+ * Run the checks of a strategy: live for each seed (none: skipped), then
+ * across a stop in each of `modes`, on the first seed or `restartSeed`.
+ */
 async function checkStrategy(
   name: string,
   make: MakeRig,
   seeds: number[],
   batch: { live: number; sweep: number },
   orders: SearchOrder[],
+  modes: Mode[] = ["drain", "sweep"],
+  restartSeed = seeds[0],
 ) {
   for (const seed of seeds) {
     let rig: Awaited<ReturnType<MakeRig>> | undefined;
@@ -729,11 +847,12 @@ async function checkStrategy(
     );
     assert(found > 0, `${name} seed ${seed} found something`);
   }
-  for (const mode of ["drain", "sweep"] as const) {
-    const seen = {
+  for (const mode of modes) {
+    const seen: Seen = {
       stoppedPending: 0,
-      marks: [] as (string | null)[],
-      touched: [] as string[],
+      marks: [],
+      touched: [],
+      restart: null,
     };
     let rig: Awaited<ReturnType<MakeRig>> | undefined;
     let fleet: Fleet | undefined;
@@ -749,12 +868,25 @@ async function checkStrategy(
           );
           fleet = r.fleet;
           return r.subject;
-        }, { seed: seeds[0], globs: true, orders }),
+        }, { seed: restartSeed, globs: true, orders }),
       () => ({ rig, fleet }),
     );
     if (mode === "drain") {
       assert(seen.stoppedPending > 0, `${name}: stopped with changes pending`);
-    } else assertBothSides(seen.marks, seen.touched);
+    } else if (mode === "sweep") assertBothSides(seen.marks, seen.touched);
+    else if (mode === "tail") {
+      assertEquals(
+        seen.restart,
+        { sweeps: 0, runs: 0 },
+        `${name}: the restart resumed from the journal without a sweep`,
+      );
+    } else {
+      assert(
+        seen.restart !== null && seen.restart.sweeps > 0 &&
+          seen.restart.runs > 0,
+        `${name}: the journal let go of the cursor, so the restart swept`,
+      );
+    }
   }
 }
 
@@ -852,6 +984,139 @@ Deno.test("follow - postings kept in step: while writing, and across a stop", as
     live: 16,
     sweep: 3,
   }, []);
+});
+
+// ── The same, following the store's journal ───────────────────────────
+//
+// Two writer clients write at once, rewrites and deletes among their
+// writes; the followers read the journal and the records through a third
+// client that nobody writes through, so observe would show them nothing.
+
+const JOURNAL_OF_APP = "mutable://ops/journal/app/";
+
+function fts5JournalRig(retain: number): MakeRig {
+  return async (textOf) => {
+    const db = new Database(":memory:");
+    const executor = executorOf(db);
+    const sqlite = new SqliteStore("t", executor);
+    await sqlite.provisionEntity(sqlite.entitySupport(BYTES_ENTITY));
+    provisionFtsSearch(executor, "t_search", { prefixes: [] });
+    const kept = journalled(sqlite, {
+      journals: [{ scope: APP, prefix: JOURNAL_OF_APP }],
+      entry: journalEntry,
+      retain,
+    });
+    const writers = [0, 1].map(() =>
+      new SaveClient(mapToBytes, BYTES_ENTITY, kept)
+    );
+    const plain = new SaveClient(mapToBytes, BYTES_ENTITY, kept);
+    const reader = withObserve(
+      plain,
+      observeJournal({
+        node: plain,
+        journals: [{ scope: APP, prefix: JOURNAL_OF_APP }],
+        changeOf,
+        limit: 16,
+        poll: 5,
+        nudge: null,
+      }),
+    );
+    const options = { executor, textOf, scope: [APP], table: "t_search" };
+    return {
+      store: writers[0],
+      search: ftsSearch(reader, options),
+      lanes: [{
+        prefix: APP,
+        target: ftsSearch(alreadyKept(reader, APP), options),
+        backfill: ({ from, budget }) =>
+          backfillFts(reader, options, { from, budget }),
+      }],
+      journal: { reader, writers },
+      close: () => db.close(),
+    };
+  };
+}
+
+function postingsJournalRig(retain: number): MakeRig {
+  return async (textOf) => {
+    const memory = new MemoryStore();
+    await memory.provisionEntity(memory.entitySupport(BYTES_ENTITY));
+    // One journal per org, beside the org's scope.
+    const journals = [{
+      scope: "mutable://app/orgs/{org}/",
+      prefix: "mutable://ops/journal/{org}/",
+    }];
+    const kept = journalled(memory, { journals, entry: journalEntry, retain });
+    const writers = [0, 1].map(() =>
+      new SaveClient(mapToBytes, BYTES_ENTITY, kept)
+    );
+    const plain = new SaveClient(mapToBytes, BYTES_ENTITY, kept);
+    const reader = withObserve(
+      plain,
+      observeJournal({
+        node: plain,
+        journals,
+        changeOf,
+        limit: 16,
+        poll: 5,
+        nudge: null,
+      }),
+    );
+    const options = { ...BY_ORG, textOf };
+    return {
+      store: writers[0],
+      search: postingSearch(reader, { ...BY_ORG, keys: nodeKeys }),
+      lanes: ["acme", "beta", "c"].map((org) => {
+        const prefix = `mutable://app/orgs/${org}/`;
+        return {
+          prefix,
+          target: indexing(alreadyKept(reader, prefix), options),
+          backfill: (run: FollowRun) => backfillPostings(reader, options, run),
+        };
+      }),
+      journal: { reader, writers },
+    };
+  };
+}
+
+Deno.test("follow journal - FTS5 kept in step: two writers, a reader, across stops", async () => {
+  await checkStrategy(
+    "fts5 journal",
+    fts5JournalRig(100_000),
+    [1, 2, 3],
+    { live: 16, sweep: 5 },
+    ["relevance"],
+    ["drain", "sweep", "tail"],
+  );
+  await checkStrategy(
+    "fts5 journal, short",
+    fts5JournalRig(3),
+    [],
+    { live: 16, sweep: 5 },
+    ["relevance"],
+    ["compacted"],
+    1,
+  );
+});
+
+Deno.test("follow journal - postings kept in step: two writers, a reader, across stops", async () => {
+  await checkStrategy(
+    "postings journal",
+    postingsJournalRig(100_000),
+    [1, 2, 3],
+    { live: 16, sweep: 3 },
+    [],
+    ["drain", "sweep", "tail"],
+  );
+  await checkStrategy(
+    "postings journal, short",
+    postingsJournalRig(3),
+    [],
+    { live: 16, sweep: 3 },
+    [],
+    ["compacted"],
+    1,
+  );
 });
 
 // ── Elasticsearch and Neo4j, live ─────────────────────────────────────
