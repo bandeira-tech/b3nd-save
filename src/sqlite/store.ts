@@ -76,6 +76,14 @@ import { likeLead, walkRange } from "./range.ts";
 const STORE_NAME = "SqliteStore";
 
 /**
+ * The most values one statement binds. SQLite's own limit is 32,766; on
+ * Cloudflare Durable Objects and D1 it is 100, and a statement past it is
+ * refused ("too many SQL variables"). The journal's batched statements are
+ * cut to the lower one, so one store runs on all of them.
+ */
+const BIND_LIMIT = 100;
+
+/**
  * SqliteStore-specific entity handle.
  *
  * `tableName` is the prefixed-and-suffixed target table; `columns`
@@ -431,10 +439,10 @@ CREATE INDEX IF NOT EXISTS "idx_${meta.tableName}_uri" ON "${meta.tableName}" (u
           }
         }
         // The entries in as few statements as the variable limit allows,
-        // then the ones past retention: two statements a batch, not two a
+        // then the ones past retention: a few statements a batch, not two a
         // change. A plain INSERT: a number taken twice fails the batch.
         const width = meta.columns.length + 1;
-        const per = Math.max(1, Math.floor(30_000 / width));
+        const per = Math.max(1, Math.floor(BIND_LIMIT / width));
         const one = `(${Array.from({ length: width }, () => "?").join(", ")})`;
         for (let at = 0; at < entries.length; at += per) {
           const part = entries.slice(at, at + per);
@@ -446,8 +454,8 @@ CREATE INDEX IF NOT EXISTS "idx_${meta.tableName}_uri" ON "${meta.tableName}" (u
             part.flat(),
           );
         }
-        for (let at = 0; at < trimmed.length; at += 30_000) {
-          const part = trimmed.slice(at, at + 30_000);
+        for (let at = 0; at < trimmed.length; at += BIND_LIMIT) {
+          const part = trimmed.slice(at, at + BIND_LIMIT);
           tx.query(
             `DELETE FROM "${meta.tableName}" WHERE uri IN (${
               part.map(() => "?").join(", ")

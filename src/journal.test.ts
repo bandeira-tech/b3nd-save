@@ -29,6 +29,7 @@ import {
 } from "./journal.ts";
 import { MemoryStore } from "./memory/mod.ts";
 import { SqliteStore } from "./sqlite/store.ts";
+import type { SqliteExecutor } from "./sqlite/mod.ts";
 import { executorOver } from "../tests/helpers/journal.ts";
 
 const encoder = new TextEncoder();
@@ -404,5 +405,44 @@ Deno.test("journal - sqlite: two connections to one file keep one gap-free seque
   } finally {
     one.db.close();
     two.db.close();
+  }
+});
+
+Deno.test("journal - SQLite: a batch binds at most 100 values a statement, as Durable Objects allow", async () => {
+  // Durable Object and D1 SQLite refuse a statement binding more than 100
+  // values; the journal's batched entries and trims must stay under it.
+  const db = new Database(":memory:");
+  const { executor } = executorOver(db, "BEGIN");
+  let widest = 0;
+  const capped: SqliteExecutor = {
+    query(sql, args) {
+      widest = Math.max(widest, args?.length ?? 0);
+      if ((args?.length ?? 0) > 100) throw new Error("too many SQL variables");
+      return executor.query(sql, args);
+    },
+    transaction: (fn) => executor.transaction(() => fn(capped)),
+  };
+  try {
+    const inner = new SqliteStore("t", capped);
+    await inner.provisionEntity(inner.entitySupport(BYTES_ENTITY));
+    const client = new SaveClient(
+      mapToBytes,
+      BYTES_ENTITY,
+      journalled(inner, knobs({ retain: 150 })),
+    );
+    const batch = (k: number): Output[] =>
+      Array.from({ length: 400 }, (_, i) => [`mutable://app/k/${i}`, `v${k}`]);
+    await put(client, batch(1));
+    await put(client, batch(2));
+    const kept = executor.query(
+      `SELECT uri FROM t_bytes_data WHERE substr(uri, 1, length(?)) = ? ORDER BY uri`,
+      [J, J],
+    ).rows.map((row) => String(row.uri));
+    assertEquals(kept.length, 150);
+    assertEquals(seqOf(J, kept[0]), 651);
+    assertEquals(seqOf(J, kept[kept.length - 1]), 800);
+    assert(widest <= 100, `widest statement bound ${widest}`);
+  } finally {
+    db.close();
   }
 });
