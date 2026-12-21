@@ -284,7 +284,7 @@ measuring Elasticsearch and Neo4j). The 5× runs had medians of 12.6, 6.0 and
 | 1×, notes, catch-up control        | 9,514         | 8.0 (7.9 – 10) | 1,187 (952 – 1,200) | 16 (15 – 17)                                          | 2 (2 – 7)                   | 21 (20 – 22)  | 9.2 (8.1 – 12) | 768 (192)                                           | 13   | 0                    |
 | 1×, grow to four, catch-up control | 28,431        | 15 (8.1 – 16)  | 1,856 (1,755–3,478) | 23 (14 – 24)                                          | 5 (4 – 17)                  | 31 (19 – 31)  | 10 (8.9 – 13)  | 1,036 (552)                                         | 25   | 0                    |
 
-- **No write was lost with dual-write**: 0 in 9 runs and 18 moves, read back at
+- **No write was lost with dual-write**: 0 in 6 runs and 12 moves, read back at
   the end from the new owner. That covers 9,642 to 67,667 records and up to
   27,889 leaves per move, after 3,510 writes into the moved scopes while they
   moved (8,493 in all). The old nodes kept 0 rows.
@@ -396,7 +396,7 @@ fair control.
 ### Resharding: recommendations
 
 - **Move with dual-write, a read-confirmed copy, reconcile until equal, then
-  flip and retire in-process.** It lost nothing in 18 moves, and every answer
+  flip and retire in-process.** It lost nothing in 12 moves, and every answer
   through the rig stayed exact throughout. A catch-up after the flip lost 3 to
   12 records per move and left wrong answers behind; do not use it while b3nd's
   mutable URIs carry no version.
