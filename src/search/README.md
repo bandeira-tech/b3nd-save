@@ -706,6 +706,55 @@ with spaces, filled the same way:
   every after figure ran on that. Wall times are noisy under that load; db hits
   are not.
 
+#### Plans compiled inside the deadline
+
+At 5× the arena still saw Neo4j refuse searches at the 2 s deadline (4 partial
+and 6 blank of 211 keystrokes). To find out why, its 5× load was replayed in one
+process against a Neo4j of its own (2 GB heap, 1 GB page cache): 147,700 records
+over five apps, a follower per declaration, eight typists' settled keystrokes
+(one in six, as the arena gives each architecture), a write every 250 ms per
+app, 120 s, each run on a container made empty and filled by the followers'
+sweep. The replay is not in this repo.
+
+Profiled again on their own, the refused reads were cheap: 2 to 5,263 db hits a
+statement. Their first statement took 0.2 to 0.9 s and the same one asked again
+took 22 to 40 ms. The time went to compiling the statement. `EXPLAIN` of the
+search statement on a cleared plan cache took 0.3 to 0.7 s, and asking again 11
+to 29 ms. Neo4j caches a plan per size class of each list parameter (`$asks` of
+1, of 2 to 10, of 11 to 100; `$terms` the same), so each first batch of a new
+pair of sizes compiled again, and every index's statement waited for it. Eight
+cold compiles asked at once took 2.6 s each: Neo4j compiles once and makes the
+others wait.
+
+The fix puts a round's lists in one map, `$round`, which Neo4j does not size:
+one compile serves every batch. Three runs each, before and after taking turns,
+load average 11.6 to 16.9 on 8 cores (other agents' work on the machine):
+
+|                                   | before (`7141750`)    | after   |
+| --------------------------------- | --------------------- | ------- |
+| reads refused after the first 2 s | 2, 1, 2 (of 130 each) | 0, 0, 0 |
+| reads refused in the first 2 s    | 8, 2, 8               | 8, 0, 8 |
+| p95 from 2 s on, median of runs   | 781 ms                | 241 ms  |
+| p95 of complete reads, median     | 752 ms                | 246 ms  |
+| p50, median of runs               | 58 ms                 | 43 ms   |
+
+Each read refused after the first second, before, was the first of a new size:
+the first search of two words (`mumbrecun vo`, `boouverboun st`) or the first
+batch of 100 locators (`bubou`), all its statements waiting 1 to 2 s together.
+
+What is left is the one compile at the start: the first reads after Neo4j starts
+all wait for it. `warmNeo4jSearch(executor, space)` asks each statement once for
+no locator. On a cleared plan cache, three times each, the first read (6 roots,
+one word) took 761 to 2,606 ms without it and 18 to 29 ms after it (the warm-up
+itself 1.2 to 1.4 s); a batch of 14 roots and two words, and one of a single
+root, then took 15 to 96 ms either way. In the replay, three runs each without
+and with it after the fill, taking turns on a quieter machine (load average 5.4
+to 7.9): the 8 reads of the first second took up to 1.5 to 2.0 s without it, and
+one run refused 7 of them; with it they took up to 175 to 400 ms and none was
+refused. p95 went from 1,278 to 170 ms (median of runs); the warm-up itself took
+0.8 to 2.6 s. An operator calls it when a fill is done and after each Neo4j
+start (see [`OPERATING.md`](OPERATING.md#ranked-orders-and-mounting-neo4j)).
+
 ### Filling a new declaration
 
 The arena's fifth app took 1.3 s to be findable on FTS5, 9.6 s on Elasticsearch

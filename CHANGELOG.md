@@ -359,6 +359,22 @@ existing callers pass `source: "observe"`.
   `backfillElasticsearchSearch` throws on such a response.
   `ElasticsearchSearchResponse` gains `status`, `timed_out` and `_shards`.
 
+### Fixed — search: Neo4j compiles a search's plan once, not per batch size
+
+The search arena saw Neo4j refuse searches at their 2 s deadline at 5×. A replay
+of that load found the graph reading a few thousand db hits for them; the time
+went to compiling the statement (0.4 to 2.6 s). Neo4j caches a plan per size
+class of each list parameter, so a first batch of 20 roots, or a first search of
+two words, compiled it again inside a read's deadline.
+
+- `neo4jSearch` passes a round's lists (`asks`, `terms`, `byDir`, `wide`) inside
+  one map parameter, `round`, which Neo4j does not size: one plan serves batches
+  of every size, compiled once while Neo4j runs.
+- `warmNeo4jSearch(executor, space)` asks each search statement once for no
+  locator, so Neo4j compiles them before readers come. An operator calls it when
+  a fill is done and after each Neo4j start; without it the first searches wait
+  for the compile.
+
 ### Changed — search: batches share their work, fills read what they cover
 
 What the search arena measured: FTS5 answered an omnibar's batch locator by
