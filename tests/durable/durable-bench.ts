@@ -378,6 +378,57 @@ export class Bench extends DurableObject {
     };
   }
 
+  /**
+   * Where one read's rows go: the same search through an executor that
+   * sorts each statement by what it reads. The SQL text is read here only
+   * to label the measure; nothing in the package does.
+   */
+  async explain({ locators }) {
+    const by = {};
+    let label = "other";
+    const metered = durableExecutor(this.ctx.storage, (c) => {
+      const e = by[label] ??= { statements: 0, rowsRead: 0, rowsWritten: 0 };
+      e.statements++;
+      e.rowsRead += c.rowsRead;
+      e.rowsWritten += c.rowsWritten;
+    });
+    const labelled = {
+      query(sql, args) {
+        label = / MATCH /.test(sql)
+          ? "fts5: candidates (MATCH)"
+          : /_vocab"/.test(sql)
+          ? "fts5: vocabulary"
+          : /_docs"/.test(sql)
+          ? "walk: _docs in URI order"
+          : /_bytes_data"/.test(sql)
+          ? "records: rows of the page"
+          : "other";
+        return metered.query(sql, args);
+      },
+      transaction: (fn) => metered.transaction(() => fn(labelled)),
+    };
+    const reader = ftsSearch(
+      new SaveClient(
+        mapToBytes,
+        BYTES_ENTITY,
+        new SqliteStore(TABLE, labelled),
+      ),
+      {
+        executor: labelled,
+        textOf: TEXTS[this.#config.text],
+        scope: [this.#config.root],
+        table: SEARCH_TABLE,
+        deadlineMs: 10_000,
+      },
+    );
+    const answers = await reader.read(locators);
+    let rows = 0;
+    for (const [, slot] of answers) {
+      if (Array.isArray(slot)) rows += slot.length - 1;
+    }
+    return { rows, by };
+  }
+
   async info() {
     const sql = this.ctx.storage.sql;
     const count = (t) => {

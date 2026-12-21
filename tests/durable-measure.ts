@@ -5,7 +5,8 @@
  *
  *     B3ND_WORKERD=/path/to/workerd deno run -A tests/durable-measure.ts \
  *       [--scales=1,5] [--places=2,5,20] [--deadlines=300,500,2000] \
- *       [--typists=1,4] [--runs=3] [--json=<file>] [--wait-while=<pattern>]
+ *       [--typists=1,4] [--runs=3] [--json=<file>] [--wait-while=<pattern>] \
+ *       [--phases=fill,writes,typing,memory,wake,explain]
  *
  * The fixture (`tests/durable/fixture.ts`): 20 places, each holding 400
  * records at scale 1 (notes, tasks, contacts, events, bookmarks; 8,000 in
@@ -62,6 +63,9 @@ const TYPISTS = list("typists", "1,4");
 const RUNS = Number(flag("runs", "3"));
 const JSON_OUT = flag("json", "");
 const WAIT_WHILE = flag("wait-while", "");
+const PHASES = new Set(
+  flag("phases", "fill,writes,typing,memory,wake,explain").split(","),
+);
 const SEED = 1;
 const DEBOUNCE_MS = 250;
 const LIMIT = 5;
@@ -265,233 +269,281 @@ try {
     }
     out.filled = filled;
 
-    // Rows per record write, on the filled objects.
-    const writes: Record<string, unknown> = {};
-    for (const object of Object.keys(objects)) {
-      writes[object] = await call(rt, object, "writeCost", { n: 50 });
-      console.log("write", object, JSON.stringify(writes[object]));
-    }
-    out.writes = writes;
-
-    // The plumbing alone: an empty request, through the Worker to an object.
-    {
-      const pid = rt.pid();
-      const before = await ps(pid);
-      const n = 300;
-      for (let i = 0; i < n; i++) {
-        await call(rt, name("plain", scale, "none"), "settle", {});
+    if (PHASES.has("writes")) {
+      // Rows per record write, on the filled objects.
+      const writes: Record<string, unknown> = {};
+      for (const object of Object.keys(objects)) {
+        writes[object] = await call(rt, object, "writeCost", { n: 50 });
+        console.log("write", object, JSON.stringify(writes[object]));
       }
-      const after = await ps(pid);
-      out.emptyRequestCpuMs = r1((after.cpuMs - before.cpuMs) / n);
-      console.log("empty request CPU ms", out.emptyRequestCpuMs);
+      out.writes = writes;
     }
 
-    // Typing: FTS5 per prefix setting and deadline, the baseline per place count.
-    const typing: Record<string, unknown>[] = [];
-    for (const places of PLACE_COUNTS) {
-      for (const typists of TYPISTS) {
-        const configs: {
-          kind: "fts5" | "find";
-          prefixes: string;
-          deadlineMs: number | null;
-        }[] = [
-          { kind: "find", prefixes: "none", deadlineMs: null },
-          ...Object.keys(PREFIXES).flatMap((prefixes) =>
-            DEADLINES.map((deadlineMs) => ({
-              kind: "fts5" as const,
-              prefixes,
-              deadlineMs,
-            }))
-          ),
-        ];
-        for (const c of configs) {
-          const object = name("follow", scale, c.prefixes);
-          const runs: Record<string, number>[] = [];
-          const short: { rowsRead: number[]; ms: number[] } = {
-            rowsRead: [],
-            ms: [],
-          };
-          let state = "";
-          for (let run = 0; run < RUNS; run++) {
-            state = await quiet();
-            const at = load();
-            const pid = rt.pid();
-            const before = await ps(pid);
-            const seen: (Search | Baseline)[] = [];
-            const wall: number[] = [];
-            await Promise.all(
-              Array.from({ length: typists }, async (_, t) => {
-                const r = prng(SEED * 7919 + run * 104729 + t * 31);
-                for (const query of Object.values(queries())) {
-                  for (const typed of debounced(query, r)) {
-                    const t0 = performance.now();
-                    const got = c.kind === "find"
-                      ? await call<Baseline>(rt, object, "baseline", {
-                        roots: roots(places),
-                        query: typed,
-                        limit: LIMIT,
-                        match: "words",
-                      })
-                      : await call<Search>(rt, object, "search", {
-                        locators: locators(places, typed),
-                        deadlineMs: c.deadlineMs,
-                      });
-                    wall.push(performance.now() - t0);
-                    seen.push(got);
-                    if (c.kind === "fts5" && typed.trim().length <= 2) {
-                      short.rowsRead.push(got.rowsRead);
-                      short.ms.push(got.ms);
+    if (PHASES.has("typing")) {
+      // The plumbing alone: an empty request, through the Worker to an object.
+      {
+        const pid = rt.pid();
+        const before = await ps(pid);
+        const n = 300;
+        for (let i = 0; i < n; i++) {
+          await call(rt, name("plain", scale, "none"), "settle", {});
+        }
+        const after = await ps(pid);
+        out.emptyRequestCpuMs = r1((after.cpuMs - before.cpuMs) / n);
+        console.log("empty request CPU ms", out.emptyRequestCpuMs);
+      }
+    }
+
+    if (PHASES.has("typing")) {
+      // Typing: FTS5 per prefix setting and deadline, the baseline per place count.
+      const typing: Record<string, unknown>[] = [];
+      for (const places of PLACE_COUNTS) {
+        for (const typists of TYPISTS) {
+          const configs: {
+            kind: "fts5" | "find";
+            prefixes: string;
+            deadlineMs: number | null;
+          }[] = [
+            { kind: "find", prefixes: "none", deadlineMs: null },
+            ...Object.keys(PREFIXES).flatMap((prefixes) =>
+              DEADLINES.map((deadlineMs) => ({
+                kind: "fts5" as const,
+                prefixes,
+                deadlineMs,
+              }))
+            ),
+          ];
+          for (const c of configs) {
+            const object = name("follow", scale, c.prefixes);
+            const runs: Record<string, number>[] = [];
+            const short: { rowsRead: number[]; ms: number[] } = {
+              rowsRead: [],
+              ms: [],
+            };
+            let state = "";
+            for (let run = 0; run < RUNS; run++) {
+              state = await quiet();
+              const at = load();
+              const pid = rt.pid();
+              const before = await ps(pid);
+              const seen: (Search | Baseline)[] = [];
+              const wall: number[] = [];
+              await Promise.all(
+                Array.from({ length: typists }, async (_, t) => {
+                  const r = prng(SEED * 7919 + run * 104729 + t * 31);
+                  for (const query of Object.values(queries())) {
+                    for (const typed of debounced(query, r)) {
+                      const t0 = performance.now();
+                      const got = c.kind === "find"
+                        ? await call<Baseline>(rt, object, "baseline", {
+                          roots: roots(places),
+                          query: typed,
+                          limit: LIMIT,
+                          match: "words",
+                        })
+                        : await call<Search>(rt, object, "search", {
+                          locators: locators(places, typed),
+                          deadlineMs: c.deadlineMs,
+                        });
+                      wall.push(performance.now() - t0);
+                      seen.push(got);
+                      if (c.kind === "fts5" && typed.trim().length <= 2) {
+                        short.rowsRead.push(got.rowsRead);
+                        short.ms.push(got.ms);
+                      }
                     }
                   }
-                }
-              }),
-            );
-            const after = await ps(pid);
-            const searches = seen as Search[];
-            runs.push({
-              requests: seen.length,
-              rowsRead: mean(seen.map((s) => s.rowsRead)),
-              rowsReadMax: Math.max(...seen.map((s) => s.rowsRead)),
-              bytes: mean(seen.map((s) => s.bytes)),
-              rows: mean(seen.map((s) => s.rows)),
-              p50: quantile(seen.map((s) => s.ms), 0.5),
-              p95: quantile(seen.map((s) => s.ms), 0.95),
-              wallP50: quantile(wall, 0.5),
-              wallP95: quantile(wall, 0.95),
-              cpuMs: (after.cpuMs - before.cpuMs) / seen.length,
-              rssMb: after.rssMb,
-              partial: c.kind === "find"
-                ? 0
-                : searches.filter((s) => s.late > 0 && s.answered > 0).length,
-              blank: c.kind === "find"
-                ? 0
-                : searches.filter((s) => s.answered === 0).length,
-              other: c.kind === "find"
-                ? 0
-                : searches.reduce((a, s) => a + s.other, 0),
-              load1: Number(at.split(" ")[0]),
-            });
-          }
-          const pick = (k: string) => median(runs.map((x) => x[k]));
-          const row = {
-            scale,
-            places,
-            typists,
-            kind: c.kind,
-            prefixes: c.kind === "find" ? "-" : c.prefixes,
-            deadlineMs: c.deadlineMs,
-            requests: runs[0].requests,
-            rowsRead: r1(pick("rowsRead")),
-            rowsReadMax: pick("rowsReadMax"),
-            bytes: Math.round(pick("bytes")),
-            rows: r1(pick("rows")),
-            p50: r1(pick("p50")),
-            p95: r1(pick("p95")),
-            wallP50: r1(pick("wallP50")),
-            wallP95: r1(pick("wallP95")),
-            cpuMs: r1(pick("cpuMs")),
-            rssMb: r1(pick("rssMb")),
-            partial: pick("partial"),
-            blank: pick("blank"),
-            other: pick("other"),
-            shortRowsRead: short.rowsRead.length
-              ? r1(mean(short.rowsRead))
-              : null,
-            shortP50: short.ms.length ? r1(median(short.ms)) : null,
-            load: runs.map((x) => x.load1),
-            machine: state,
-          };
-          typing.push(row);
-          console.log(JSON.stringify(row));
-        }
-      }
-    }
-    out.typing = typing;
-
-    // Memory: a fresh process, one object woken, one typist's session of
-    // one way of answering over the most places; the process's resident
-    // size before and after.
-    const memory: Record<string, unknown>[] = [];
-    const most = Math.max(...PLACE_COUNTS);
-    for (const kind of ["find", "fts5"] as const) {
-      const object = name("follow", scale, "none");
-      const rss: { idle: number; after: number }[] = [];
-      for (let run = 0; run < RUNS; run++) {
-        await quiet();
-        await rt.restart();
-        await call(rt, object, "info", {});
-        const idle = (await ps(rt.pid())).rssMb;
-        const r = prng(SEED * 7919 + run * 104729);
-        for (const query of Object.values(queries())) {
-          for (const typed of debounced(query, r)) {
-            if (kind === "find") {
-              await call(rt, object, "baseline", {
-                roots: roots(most),
-                query: typed,
-                limit: LIMIT,
-                match: "words",
-              });
-            } else {
-              await call(rt, object, "search", {
-                locators: locators(most, typed),
-                deadlineMs: 2_000,
+                }),
+              );
+              const after = await ps(pid);
+              const searches = seen as Search[];
+              runs.push({
+                requests: seen.length,
+                rowsRead: mean(seen.map((s) => s.rowsRead)),
+                rowsReadMax: Math.max(...seen.map((s) => s.rowsRead)),
+                bytes: mean(seen.map((s) => s.bytes)),
+                rows: mean(seen.map((s) => s.rows)),
+                p50: quantile(seen.map((s) => s.ms), 0.5),
+                p95: quantile(seen.map((s) => s.ms), 0.95),
+                wallP50: quantile(wall, 0.5),
+                wallP95: quantile(wall, 0.95),
+                cpuMs: (after.cpuMs - before.cpuMs) / seen.length,
+                rssMb: after.rssMb,
+                partial: c.kind === "find"
+                  ? 0
+                  : searches.filter((s) => s.late > 0 && s.answered > 0).length,
+                blank: c.kind === "find"
+                  ? 0
+                  : searches.filter((s) => s.answered === 0).length,
+                other: c.kind === "find"
+                  ? 0
+                  : searches.reduce((a, s) => a + s.other, 0),
+                load1: Number(at.split(" ")[0]),
               });
             }
+            const pick = (k: string) => median(runs.map((x) => x[k]));
+            const row = {
+              scale,
+              places,
+              typists,
+              kind: c.kind,
+              prefixes: c.kind === "find" ? "-" : c.prefixes,
+              deadlineMs: c.deadlineMs,
+              requests: runs[0].requests,
+              rowsRead: r1(pick("rowsRead")),
+              rowsReadMax: pick("rowsReadMax"),
+              bytes: Math.round(pick("bytes")),
+              rows: r1(pick("rows")),
+              p50: r1(pick("p50")),
+              p95: r1(pick("p95")),
+              wallP50: r1(pick("wallP50")),
+              wallP95: r1(pick("wallP95")),
+              cpuMs: r1(pick("cpuMs")),
+              rssMb: r1(pick("rssMb")),
+              partial: pick("partial"),
+              blank: pick("blank"),
+              other: pick("other"),
+              shortRowsRead: short.rowsRead.length
+                ? r1(mean(short.rowsRead))
+                : null,
+              shortP50: short.ms.length ? r1(median(short.ms)) : null,
+              load: runs.map((x) => x.load1),
+              machine: state,
+            };
+            typing.push(row);
+            console.log(JSON.stringify(row));
           }
         }
-        rss.push({ idle, after: (await ps(rt.pid())).rssMb });
       }
-      const row = {
-        kind,
-        places: most,
-        idleRssMb: r1(median(rss.map((x) => x.idle))),
-        afterRssMb: r1(median(rss.map((x) => x.after))),
-        load: load(),
-      };
-      memory.push(row);
-      console.log("memory", JSON.stringify(row));
+      out.typing = typing;
     }
-    out.memory = memory;
 
-    // Cold wake: restart the process over the same disk, then one search.
-    const wake: Record<string, unknown>[] = [];
-    for (const prefixes of Object.keys(PREFIXES)) {
-      const object = name("follow", scale, prefixes);
-      for (let run = 0; run < RUNS; run++) {
-        const state = await quiet();
-        const at = load();
-        await rt.restart();
-        const t0 = performance.now();
-        const first = await call<Search>(rt, object, "search", {
-          locators: locators(5, queries().name.slice(0, 3)),
-          deadlineMs: 2_000,
-        });
-        const firstMs = performance.now() - t0;
-        const info = await call<{ wake: Record<string, number> }>(
-          rt,
-          object,
-          "info",
-          {},
-        );
-        const { rssMb } = await ps(rt.pid());
+    if (PHASES.has("memory")) {
+      // Memory: a fresh process, one object woken, one typist's session of
+      // one way of answering over the most places; the process's resident
+      // size before and after.
+      const memory: Record<string, unknown>[] = [];
+      const most = Math.max(...PLACE_COUNTS);
+      for (const kind of ["find", "fts5"] as const) {
+        const object = name("follow", scale, "none");
+        const rss: { idle: number; after: number }[] = [];
+        for (let run = 0; run < RUNS; run++) {
+          await quiet();
+          await rt.restart();
+          await call(rt, object, "info", {});
+          const idle = (await ps(rt.pid())).rssMb;
+          const r = prng(SEED * 7919 + run * 104729);
+          for (const query of Object.values(queries())) {
+            for (const typed of debounced(query, r)) {
+              if (kind === "find") {
+                await call(rt, object, "baseline", {
+                  roots: roots(most),
+                  query: typed,
+                  limit: LIMIT,
+                  match: "words",
+                });
+              } else {
+                await call(rt, object, "search", {
+                  locators: locators(most, typed),
+                  deadlineMs: 2_000,
+                });
+              }
+            }
+          }
+          rss.push({ idle, after: (await ps(rt.pid())).rssMb });
+        }
         const row = {
-          prefixes,
-          processStartMs: r1(rt.startMs()),
-          firstSearchMs: r1(firstMs),
-          wakeToAnswerMs: r1(rt.startMs() + firstMs),
-          buildMs: r1(info.wake.buildMs),
-          buildRowsRead: info.wake.rowsRead,
-          buildRowsWritten: info.wake.rowsWritten,
-          firstSearchRowsRead: first.rowsRead,
-          rssMb: r1(rssMb),
-          load: at,
-          machine: state,
+          kind,
+          places: most,
+          idleRssMb: r1(median(rss.map((x) => x.idle))),
+          afterRssMb: r1(median(rss.map((x) => x.after))),
+          load: load(),
         };
-        wake.push(row);
-        console.log("wake", JSON.stringify(row));
+        memory.push(row);
+        console.log("memory", JSON.stringify(row));
       }
+      out.memory = memory;
     }
-    out.wake = wake;
+
+    if (PHASES.has("wake")) {
+      // Cold wake: restart the process over the same disk, then one search.
+      const wake: Record<string, unknown>[] = [];
+      for (const prefixes of Object.keys(PREFIXES)) {
+        const object = name("follow", scale, prefixes);
+        for (let run = 0; run < RUNS; run++) {
+          const state = await quiet();
+          const at = load();
+          await rt.restart();
+          const t0 = performance.now();
+          const first = await call<Search>(rt, object, "search", {
+            locators: locators(5, queries().name.slice(0, 3)),
+            deadlineMs: 2_000,
+          });
+          const firstMs = performance.now() - t0;
+          const info = await call<{ wake: Record<string, number> }>(
+            rt,
+            object,
+            "info",
+            {},
+          );
+          const { rssMb } = await ps(rt.pid());
+          const row = {
+            prefixes,
+            processStartMs: r1(rt.startMs()),
+            firstSearchMs: r1(firstMs),
+            wakeToAnswerMs: r1(rt.startMs() + firstMs),
+            buildMs: r1(info.wake.buildMs),
+            buildRowsRead: info.wake.rowsRead,
+            buildRowsWritten: info.wake.rowsWritten,
+            firstSearchRowsRead: first.rowsRead,
+            rssMb: r1(rssMb),
+            load: at,
+            machine: state,
+          };
+          wake.push(row);
+          console.log("wake", JSON.stringify(row));
+        }
+      }
+      out.wake = wake;
+    }
+
+    // Where a search's rows go, by statement, for each role at its first
+    // letter, two letters and in full, over the most places.
+    if (PHASES.has("explain")) {
+      const explain: Record<string, unknown>[] = [];
+      const most = Math.max(...PLACE_COUNTS);
+      for (const prefixes of Object.keys(PREFIXES)) {
+        for (const [role, query] of Object.entries(queries())) {
+          for (const typed of [query.slice(0, 1), query.slice(0, 2), query]) {
+            const got = await call<{ rows: number; by: unknown }>(
+              rt,
+              name("follow", scale, prefixes),
+              "explain",
+              { locators: locators(most, typed) },
+            );
+            const row = { prefixes, role, typed, places: most, ...got };
+            explain.push(row);
+            console.log("explain", JSON.stringify(row));
+          }
+        }
+      }
+      out.explain = explain;
+
+      // A journal at its retention: each write also deletes the entry it
+      // pushes out.
+      const object = name("follow-retain", scale, "none");
+      await call(rt, object, "open", {
+        mode: "follow",
+        root: ROOT,
+        text: "json",
+        prefixes: [],
+        retain: 100,
+        poll: 60_000,
+      });
+      await call(rt, object, "load", { from: 0, to: 1, scale, seed: SEED });
+      out.writesAtRetention = await call(rt, object, "writeCost", { n: 50 });
+      console.log("write at retention", JSON.stringify(out.writesAtRetention));
+    }
   }
 } finally {
   await rt.stop();

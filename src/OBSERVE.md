@@ -90,14 +90,15 @@ supplier dropping every fifth URI is caught is part of the suite. A resumable
 supplier must not answer a gap for a point it holds, and must answer one past
 what it keeps.
 
-| supplier                                        | declared    | where checked                                       |
-| ----------------------------------------------- | ----------- | --------------------------------------------------- |
-| `SaveClient` emitter                            | `live`      | `observe/observe.test.ts`                           |
-| `observeJournal`, memory; nudged by the emitter | `resumable` | `observe/observe.test.ts`                           |
-| `observeJournal`, SQLite file, `data_version`   | `resumable` | `observe/observe.test.ts` (writer on its own conn.) |
-| `observeBySweep`                                | `heartbeat` | `observe/observe.test.ts`                           |
-| `observeJournal`, Postgres, polled and `LISTEN` | `resumable` | `postgres/observe.test.ts` (with a Postgres)        |
-| `observePgChanges`, a replication slot          | `resumable` | `postgres/observe.test.ts` (with a Postgres)        |
+| supplier                                            | declared    | where checked                                                     |
+| --------------------------------------------------- | ----------- | ----------------------------------------------------------------- |
+| `SaveClient` emitter                                | `live`      | `observe/observe.test.ts`                                         |
+| `observeJournal`, memory; nudged by the emitter     | `resumable` | `observe/observe.test.ts`                                         |
+| `observeJournal`, SQLite file, `data_version`       | `resumable` | `observe/observe.test.ts` (writer on its own conn.)               |
+| `observeBySweep`                                    | `heartbeat` | `observe/observe.test.ts`                                         |
+| `observeJournal`, Postgres, polled and `LISTEN`     | `resumable` | `postgres/observe.test.ts` (with a Postgres)                      |
+| `observePgChanges`, a replication slot              | `resumable` | `postgres/observe.test.ts` (with a Postgres)                      |
+| `observeJournal` in a Durable Object, emitter nudge | `resumable` | `durable/durable.test.ts` (`workerd`; in the object and over RPC) |
 
 ## The suppliers
 
@@ -379,8 +380,9 @@ a sweep's interval sets delivery against a whole listing per interval.
   the store's, not observe's, and is not done.
 - **Point reads on Postgres.** A follower's drain reads 500 URIs as 500
   statements; `uri = ANY($1)` would make it one.
-- **Durable Objects, IndexedDB, MongoDB.** Their journals (or change streams)
-  are not built; the table above says which could.
+- **IndexedDB, MongoDB.** Their journals (or change streams) are not built; the
+  table above says which could. A Durable Object carries the SQLite journal
+  (`durable/`).
 - **A `pgoutput` slot nudged.** The slot is polled. A trigger-free nudge would
   need writers to `NOTIFY`, which is the journal's cost; a faster poll is the
   knob for now.

@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+### Added — a b3nd node inside a SQLite-backed Durable Object
+
+New subpath `@bandeira-tech/b3nd-save/durable`. See `src/durable/README.md`.
+
+- `durableExecutor(storage, meter)`: the `SqliteExecutor` seam over
+  `ctx.storage.sql`. A transaction is `transactionSync`; one asked for inside
+  one joins it. Each statement's cursor counts (`rowsRead`, `rowsWritten`, what
+  a Durable Object is billed by) go to `meter` (required: `null` counts
+  nothing).
+- `durableSearchNode(options)`: records (`SqliteStore`), a journal, `observe`
+  from the journal nudged by the writer's emitter, a follower that keeps an FTS5
+  index and saves its position in the object, and `read` answering `?search=`.
+  Every knob is required.
+- Checked in `workerd`
+  (`B3ND_WORKERD=<binary> deno test -A
+  src/durable/durable.test.ts`):
+  `searchConformance` with and without prefix lists, `observeConformance` over
+  the journal in the object, and over the object's RPC stub from a Worker.
+- `tests/durable-measure.ts`: rows per keystroke, rows per write, CPU, memory,
+  cold wake and deadlines in `workerd`, against one unpaged `fn=find` per place.
+
+### Fixed — a journalled SQLite write of a large batch failed in a Durable Object
+
+`SqliteStore.writeJournalled` wrote a batch's entries in statements of up to
+30,000 bound values; Durable Object and D1 SQLite refuse more than 100 ("too
+many SQL variables"), so any batch of more than about 30 records failed there.
+Entries and trims now go in statements of at most 100 values.
+
 ### Added — observe, resumable, and four ways to supply it
 
 `observe` is how a client learns that what it sent has settled, and how a

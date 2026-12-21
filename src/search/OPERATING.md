@@ -255,41 +255,26 @@ what the index has and the store lacks.
 
 ### Durable Objects
 
-- FTS5 works in Durable Object SQLite, and in miniflare locally.
-- A statement may bind at most 100 values. The index's statements bind three or
-  fewer; keep your own SQL beside it under the limit.
-- `sqlite_version()` is not authorized there; nothing here asks for it.
-- Rows are billed, writes at about a thousand times the price of reads. FTS5
-  writes 3 rows per new record on top of the record's own. A rewrite that leaves
-  a record's words as they were writes nothing to the index.
-- An executor over `ctx.storage.sql`, typed here by the shapes it uses:
-
-```ts
-import type { SqliteExecutor } from "@bandeira-tech/b3nd-save/sqlite";
-
-/** The parts of a Durable Object's storage an executor needs. */
-interface DurableStorage {
-  sql: {
-    exec(sql: string, ...args: unknown[]): {
-      toArray(): Record<string, unknown>[];
-      rowsWritten: number;
-    };
-  };
-  transactionSync<T>(fn: () => T): T;
-}
-
-function durableExecutor(storage: DurableStorage): SqliteExecutor {
-  const executor: SqliteExecutor = {
-    query(sql, args = []) {
-      const cursor = storage.sql.exec(sql, ...args);
-      const rows = cursor.toArray();
-      return { rows, rowCount: cursor.rowsWritten };
-    },
-    transaction: (fn) => storage.transactionSync(() => fn(executor)),
-  };
-  return executor;
-}
-```
+- FTS5 works in Durable Object SQLite: `contentless_delete`, `detail=none`,
+  prefix lists, `fts5vocab` and `unicode61 remove_diacritics 2`, checked in
+  local `workerd` (`src/durable/`). Cloudflare documents FTS5 (with `fts5vocab`)
+  among the extensions a Durable Object supports.
+- A statement may bind at most 100 values. The index's statements bind 40
+  locators at most; the journal's batches are cut to 100.
+- `sqlite_version()` and `PRAGMA compile_options` are not authorized there;
+  nothing here asks for them.
+- Rows are billed by each statement's cursor (`rowsRead`, `rowsWritten`), writes
+  at a thousand times the price of reads. FTS5 writes 3 rows per new record on
+  top of the record's own. A rewrite that leaves a record's words as they were
+  writes nothing to the index.
+- The executor over `ctx.storage.sql` is `durableExecutor` in
+  `@bandeira-tech/b3nd-save/durable`; it hands each statement's cursor counts to
+  a meter. `durableSearchNode` composes records, a journal, a follower and the
+  index in one object. What each costs there:
+  [`../durable/README.md`](../durable/README.md).
+- Deployed, a Worker's clock does not move while its code runs, only on I/O.
+  `deadlineMs` is kept by reading the clock between statements, which are
+  synchronous; see [`../durable/README.md`](../durable/README.md#the-clock).
 
 ## Postings
 
