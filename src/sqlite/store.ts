@@ -31,7 +31,9 @@
  * SQL composition with a single branch: the direct-children test is
  * dropped, so the walk crosses `/` and matches the whole subtree. A
  * `?pattern=` is the one `LIKE` left, bound as its own parameter with
- * `ESCAPE '\'` and matched against the part below the prefix.
+ * `ESCAPE '\'` and matched against the part below the prefix, and only
+ * while its body is at most `LIKE_PATTERN_BYTES` long: a longer one is
+ * matched here, after a walk that sends no pattern (see `./like.ts`).
  * `pushDownFind: true` is advertised so dispatch trusts the backend's
  * deep walk.
  *
@@ -71,6 +73,7 @@ import {
 } from "../journal.ts";
 import { type ColumnPlan, planColumns } from "./columns.ts";
 import type { SqliteExecutor } from "./mod.ts";
+import { likeMatcher, likeStretches, tooLongForLike } from "./like.ts";
 import { likeLead, walkRange } from "./range.ts";
 
 const STORE_NAME = "SqliteStore";
@@ -123,11 +126,33 @@ export interface SqliteEntityMeta extends EntityMeta {
  * Binds, in order: the range's ends, EXACT_PREFIX_SQL the prefix twice,
  * DIRECT_SQL once, PATTERN_SQL the prefix and then the `LIKE` body of the
  * pattern. A `?pattern=` is still a `LIKE`, on the part below the prefix
- * only.
+ * only, while its body fits the cap every engine takes.
+ *
+ * A body over the cap (`LIKE_PATTERN_BYTES`, 50 bytes: a glob that keeps
+ * a long literal segment, `*\/u-<64 hex>/notes/**`) is not sent as a
+ * pattern at all. STRETCH_SQL stands in its place, once per literal
+ * stretch of the body: the part below the prefix must hold that text,
+ * ASCII case aside, which every match of the `LIKE` does. It binds the
+ * prefix and the stretch in lower case, and `instr` takes text of any
+ * length. The rows that pass are matched against the whole body here
+ * (`likeMatcher`), so the listing answers what the `LIKE` would have.
  */
 const EXACT_PREFIX_SQL = `substr(uri, 1, length(?)) = ?`;
 const DIRECT_SQL = `instr(substr(uri, length(?) + 1), '/') = 0`;
 const PATTERN_SQL = `substr(uri, length(?) + 1) LIKE ? ESCAPE '\\'`;
+const STRETCH_SQL = `instr(lower(substr(uri, length(?) + 1)), ?) > 0`;
+
+/** The most literal stretches of a long pattern a statement asks for. */
+const STRETCHES = 4;
+
+/**
+ * One row, true when `lower()` folds ASCII letters and nothing else can
+ * be in the way: what STRETCH_SQL relies on. SQLite's own `lower()` does;
+ * one replaced by an extension under a locale of its own may not, and
+ * then no stretch is asked for and every row of the walk is matched here.
+ */
+const LOWER_ASCII_SQL =
+  `SELECT (lower('ABCDEFGHIJKLMNOPQRSTUVWXYZ') = 'abcdefghijklmnopqrstuvwxyz') AS n`;
 
 /**
  * One row, true when the database compares text by code point: U+00FF
@@ -160,6 +185,8 @@ export class SqliteStore
   private readonly executor: SqliteExecutor;
   /** Asked once, on the first listing; see `ordersByCodePoint`. */
   private codePointOrder: boolean | undefined;
+  /** Asked once, on the first long pattern; see `lowersAscii`. */
+  private asciiLower: boolean | undefined;
 
   constructor(tablePrefix: string, executor: SqliteExecutor) {
     if (!tablePrefix) throw new Error("tablePrefix is required");
@@ -557,15 +584,8 @@ CREATE INDEX IF NOT EXISTS "idx_${meta.tableName}_uri" ON "${meta.tableName}" (u
     // whole purpose is to cross `/` and walk the subtree. See
     // EXACT_PREFIX_SQL for why neither is a LIKE.
     const walk = this.walk(parsed, deep);
-    let sql =
+    const from =
       `SELECT ${selectClause} FROM "${meta.tableName}" WHERE ${walk.sql}`;
-    const args = walk.args;
-    sql += order;
-    if (params.limit !== undefined) {
-      const page = params.page ?? 1;
-      sql += ` LIMIT ? OFFSET ?`;
-      args.push(params.limit, (page - 1) * params.limit);
-    }
     // An executor error RAISES. It is never caught into `[]`: an empty
     // listing is an answer about the rows, and a refusal is an answer
     // about the query — collapsing one into the other is how a refused
@@ -573,13 +593,78 @@ CREATE INDEX IF NOT EXISTS "idx_${meta.tableName}_uri" ON "${meta.tableName}" (u
     // (the 2026-09-08 account-rooted find incident). A caller that
     // wants empty-on-error owns that policy above the store, where the
     // distinction is still visible.
-    const res = this.executor.query(sql, args);
-    const rows = (res.rows ?? []) as Array<Record<string, unknown>>;
+    let rows: Array<Record<string, unknown>>;
+    if (walk.match !== undefined) {
+      rows = this.matched(from, walk, params, sortByCol, order);
+    } else {
+      let sql = from + order;
+      const args = walk.args;
+      if (params.limit !== undefined) {
+        const page = params.page ?? 1;
+        sql += ` LIMIT ? OFFSET ?`;
+        args.push(params.limit, (page - 1) * params.limit);
+      }
+      rows = (this.executor.query(sql, args).rows ?? []) as Array<
+        Record<string, unknown>
+      >;
+    }
     if (format === "uris") return rows.map((r) => r.uri as string);
     return rows.map((r): Output<EntityRecord> => [
       r.uri as string,
       adaptRowForRead(meta, r),
     ]);
+  }
+
+  /**
+   * The rows of a listing whose pattern is too long to send (`walk.match`):
+   * the walk's rows, matched here, and the page cut here.
+   *
+   * With a `limit`, in URI order, the walk is read a stretch at a time,
+   * each from where the last stopped, until the page is whole or the walk
+   * ends: the statement's own `LIMIT` would count rows the pattern does
+   * not keep. In any other order, or with no `limit`, the walk is read
+   * whole.
+   */
+  private matched(
+    from: string,
+    walk: { sql: string; args: unknown[]; match?: (uri: string) => boolean },
+    params: ParsedUrl["params"],
+    sortByCol: string,
+    order: string,
+  ): Array<Record<string, unknown>> {
+    const match = walk.match!;
+    const { limit } = params;
+    const offset = limit === undefined ? 0 : ((params.page ?? 1) - 1) * limit;
+    if (limit === undefined || (sortByCol !== "" && sortByCol !== "uri")) {
+      const rows = (this.executor.query(from + order, walk.args).rows ?? [])
+        .filter((row) => match(row.uri as string));
+      return limit === undefined ? rows : rows.slice(offset, offset + limit);
+    }
+    const down = sortByCol === "uri" && params.sortOrder === "desc";
+    const want = offset + limit;
+    const kept: Array<Record<string, unknown>> = [];
+    let after: string | undefined;
+    let size = want;
+    for (;;) {
+      const sql = `${from}${
+        after === undefined ? "" : ` AND uri ${down ? "<" : ">"} ?`
+      } ORDER BY uri ${down ? "DESC" : "ASC"} LIMIT ?`;
+      const args = [...walk.args];
+      if (after !== undefined) args.push(after);
+      args.push(size);
+      const rows = this.executor.query(sql, args).rows ?? [];
+      for (const row of rows) {
+        if (!match(row.uri as string)) continue;
+        kept.push(row);
+        if (kept.length >= want) break;
+      }
+      if (kept.length >= want || rows.length < size) break;
+      after = rows[rows.length - 1].uri as string;
+      // Rows the stretches let through and the pattern did not: ask for
+      // more at a time, so a pattern with no stretch to ask for still ends.
+      size = Math.max(want - kept.length, size * 2);
+    }
+    return kept.slice(offset);
   }
 
   /**
@@ -601,14 +686,35 @@ CREATE INDEX IF NOT EXISTS "idx_${meta.tableName}_uri" ON "${meta.tableName}" (u
   }
 
   /**
+   * True when `lower()` folds ASCII letters, as SQLite's own does: what a
+   * stretch of a long pattern is asked for with. Asked once. A database
+   * that will not answer is treated as one whose `lower()` does not.
+   */
+  private lowersAscii(): boolean {
+    if (this.asciiLower === undefined) {
+      try {
+        const res = this.executor.query(LOWER_ASCII_SQL, []);
+        const row = res.rows?.[0] as { n?: unknown } | undefined;
+        this.asciiLower = Number(row?.n) === 1;
+      } catch {
+        this.asciiLower = false;
+      }
+    }
+    return this.asciiLower;
+  }
+
+  /**
    * The WHERE clause of a listing or a count, and its binds: where the
    * walk starts and stops on the primary key, the exact prefix test,
    * direct children only unless `deep`, and the pattern if there is one.
+   * `match` is there when the pattern was too long to send: the clause
+   * then selects a superset, and `match` says which of its rows the
+   * pattern keeps.
    */
   private walk(
     parsed: ParsedUrl,
     deep: boolean,
-  ): { sql: string; args: unknown[] } {
+  ): { sql: string; args: unknown[]; match?: (uri: string) => boolean } {
     const prefix = parsed.uri;
     const { params } = parsed;
     const desc = params.sortOrder === "desc";
@@ -645,16 +751,37 @@ CREATE INDEX IF NOT EXISTS "idx_${meta.tableName}_uri" ON "${meta.tableName}" (u
       parts.push(DIRECT_SQL);
       args.push(prefix);
     }
-    if (body !== undefined) {
+    let match: ((uri: string) => boolean) | undefined;
+    if (body !== undefined && !tooLongForLike(body)) {
       parts.push(PATTERN_SQL);
       args.push(prefix, body);
+    } else if (body !== undefined) {
+      // Too long for the engine's cap: never sent as a pattern.
+      if (this.lowersAscii()) {
+        for (const stretch of likeStretches(body).slice(0, STRETCHES)) {
+          parts.push(STRETCH_SQL);
+          args.push(prefix, stretch);
+        }
+      }
+      const like = likeMatcher(body);
+      match = (uri) => like(uri.slice(prefix.length));
     }
-    return { sql: parts.join(" AND "), args };
+    return { sql: parts.join(" AND "), args, match };
   }
 
   private _count(meta: SqliteEntityMeta, parsed: ParsedUrl): number {
     // Same predicates as `_ls`, over direct children.
     const walk = this.walk(parsed, false);
+    if (walk.match !== undefined) {
+      // A pattern too long to send: the walk's URIs, counted here.
+      const { match } = walk;
+      const found = this.executor.query(
+        `SELECT uri FROM "${meta.tableName}" WHERE ${walk.sql}`,
+        walk.args,
+      );
+      return (found.rows ?? []).filter((row) => match(row.uri as string))
+        .length;
+    }
     const sql =
       `SELECT COUNT(*) AS n FROM "${meta.tableName}" WHERE ${walk.sql}`;
     const args = walk.args;
@@ -671,15 +798,18 @@ CREATE INDEX IF NOT EXISTS "idx_${meta.tableName}_uri" ON "${meta.tableName}" (u
    * talk to without per-entity bookkeeping.
    */
   private _listProvisionedEntities(): string[] {
+    // Compared exactly, not as a `LIKE`: a pattern made from the table
+    // prefix would be over the cap a long prefix reaches (see
+    // `./like.ts`), and `_` in it would be read as a wildcard.
+    const prefixWithU = `${this.tablePrefix}_`;
     const res = this.executor.query(
-      `SELECT name FROM sqlite_master WHERE type='table' AND name LIKE ? || '\\_%\\_data' ESCAPE '\\'`,
-      [this.tablePrefix],
+      `SELECT name FROM sqlite_master WHERE type='table' AND substr(name, 1, length(?)) = ?`,
+      [prefixWithU, prefixWithU],
     );
     const out: string[] = [];
     for (const row of res.rows ?? []) {
       const name = (row as { name: string }).name;
       const suffix = "_data";
-      const prefixWithU = `${this.tablePrefix}_`;
       if (!name.startsWith(prefixWithU) || !name.endsWith(suffix)) continue;
       out.push(name.slice(prefixWithU.length, name.length - suffix.length));
     }

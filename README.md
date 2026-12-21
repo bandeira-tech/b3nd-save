@@ -239,6 +239,12 @@ For the dispatch-layer fallback path, the cost is one full prefix scan per
 query; for the push-down path, the backend's index handles the filter+sort
 natively. The caller-visible contract is identical either way.
 
+SQLite sends a pattern as a `LIKE` only while its body is at most 50 bytes, the
+cap of Durable Object SQLite, which refuses a longer one. Past that the store
+walks the prefix's range, asks for the pattern's literal text with `instr`, and
+matches the rows itself with the meaning `LIKE` gives the pattern
+(`src/sqlite/like.ts`). The answer is the same.
+
 ## Client
 
 `@bandeira-tech/b3nd-save/clients` exports **`SaveClient`** — the adapter from

@@ -16,9 +16,12 @@
  * and below that prefix through a glob that keeps the template's literal
  * segments: `{var}` is `*`, `{+var}` is `**`, and the last segment is `**`
  * (a walk, `fn=find`, takes a glob that has one). A store that pushes a glob
- * down (the SQLite store makes it a `LIKE` on the URI column) hands back
- * only the records the template can name, so an index of one app among
- * five reads about a fifth of what lies under their common prefix.
+ * down (the SQLite store makes it a `LIKE` on the part of the URI below the
+ * prefix; a glob too long for the engine's `LIKE`, as one that keeps a
+ * literal segment of 66 characters is in a Durable Object, it asks for
+ * with exact tests and matches itself) hands back only the records the
+ * template can name, so an index of one app among five reads about a
+ * fifth of what lies under their common prefix.
  *
  * A glob is a superset of its template (a `*` may match an empty segment,
  * a `{var}` may not), never a subset; what is listed is still checked
