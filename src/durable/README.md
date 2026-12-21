@@ -239,9 +239,9 @@ URI).
 
 ### By order
 
-`B3ND_WORKERD=<binary> deno run -A tests/durable-measure.ts --phases=orders,timed-writes --places=5,20`.
-Rows only: nothing in this section and the one after it is timed, so the
-machine's load does not bear on it.
+`B3ND_WORKERD=<binary> deno run -A tests/durable-measure.ts --phases=orders,timed-writes,ids --places=5,20`.
+Rows and bytes only: nothing in this section and the two after it is timed, so
+the machine's load does not bear on it.
 
 The objects' indexes keep times. A record's time is the day it carries (a note's
 `updated`, a task's `due`, an event's `date`); contacts and bookmarks carry
@@ -329,6 +329,40 @@ a folder among the latest, and worse than listing the folder for one whose
 records carry no time, since every record with a time comes first. That last row
 is the case to decide on: a path that is not a scope entry needs either an entry
 of its own or a bound on how far the walk may go.
+
+### An id in the text
+
+A record found by its id (`?search=<id>`) needs the id in its text: one word
+that no other record holds. What that costs the index, with a token of 20
+letters and digits added to each record's text and without it, the same records
+either way:
+
+| scale | prefix lists | id in the text | index bytes / record | of them FTS5's own | vocabulary rows | rows written / new record | rows read to find one by its id, `limit=5` |
+| ----- | ------------ | -------------- | -------------------- | ------------------ | --------------- | ------------------------- | ------------------------------------------ |
+| 1×    | `[]`         | no             | 370                  | 42                 | 7,546           | 10 (9 in batches)         | 0 (none holds it)                          |
+| 1×    | `[]`         | yes            | 415                  | 64                 | 15,546          | 10 (9)                    | 3                                          |
+| 1×    | `[1,2,3]`    | no             | 449                  | 119                | 7,546           | 10 (9)                    | 0                                          |
+| 1×    | `[1,2,3]`    | yes            | 506                  | 152                | 15,546          | 10 (9)                    | 3                                          |
+| 5×    | `[]`         | no             | 362                  | 38                 | 11,417          | 10 (9)                    | 0                                          |
+| 5×    | `[]`         | yes            | 411                  | 64                 | 51,417          | 10 (9)                    | 3                                          |
+| 5×    | `[1,2,3]`    | no             | 434                  | 109                | 11,417          | 10 (9)                    | 0                                          |
+| 5×    | `[1,2,3]`    | yes            | 480                  | 131                | 51,417          | 10 (9)                    | 3                                          |
+
+Index bytes are the database with the index less the same records and journal
+with none, over the records; FTS5's own are the bytes of its data table. An id
+costs 45 to 57 bytes a record (21 of them the word in the `_docs` row, the rest
+FTS5's) and one vocabulary row a record, and no row written: it is one more word
+in rows already written. The search for the whole id read 3 rows, under the
+record's place alone and in a read of 20 places alike: a word that only one
+record holds is asked of the engine by name, and the other 19 places answer no
+rows. With no id in the text the search reads nothing (the vocabulary says no
+word starts with it).
+
+Two things the table does not show. A search word is a prefix, so the first
+letters of an id typed into an omnibar start thousands of ids: the vocabulary
+grows by one row a record, and a prefix that starts more than 32 words is merged
+by the engine, as any short prefix is. And a word is cut at 64 code points
+(`MAX_WORD`): an id longer than that is found by its first 64.
 
 ### Memory and cold wake
 

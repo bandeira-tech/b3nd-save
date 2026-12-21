@@ -8,7 +8,7 @@
  *       [--typists=1,4] [--runs=3] [--json=<file>] [--wait-while=<pattern>] \
  *       [--phases=fill,writes,typing,memory,wake,explain]
  *
- * Two more phases count rows only, and are asked for by name:
+ * Three more phases count rows and bytes only, and are asked for by name:
  *
  *   - `orders`: one keystroke of 1, 2 and 4 letters, in URI order, by
  *     `x-order=relevance` and by `x-order=recent`, over objects whose index
@@ -17,7 +17,10 @@
  *     latest records with no search word would cost over the time index;
  *     and `recent` again with one scope entry above every place;
  *   - `timed-writes`: rows per record write with the time kept and
- *     without, in the same `receive` and behind the follower.
+ *     without, in the same `receive` and behind the follower;
+ *   - `ids`: what a token that is each record's alone (an id in its text)
+ *     costs the index: bytes, vocabulary, rows written, and rows read to
+ *     find a record by it.
  *
  * The fixture (`tests/durable/fixture.ts`): 20 places, each holding 400
  * records at scale 1 (notes, tasks, contacts, events, bookmarks; 8,000 in
@@ -52,7 +55,9 @@
 import { fromFileUrl } from "@std/path";
 import { startWorkerd, type Workerd } from "./durable/workerd.ts";
 import {
+  idToken,
   PER_PLACE,
+  placeRecords,
   placeRoot,
   PLACES,
   queries,
@@ -820,6 +825,105 @@ try {
         }
       }
       out.timedWrites = writes;
+    }
+
+    if (PHASES.has("ids")) {
+      // A token that is each record's alone, in its text: what it costs
+      // the index. The same records and journal with and without it, so
+      // the difference is the index's; a journal with no index beside
+      // them, for the index's own size.
+      const bare = await ensure(
+        rt,
+        name("journal", scale, "none"),
+        {
+          mode: "journal",
+          prefixes: [],
+          text: "json",
+          time: null,
+          scope: WHOLE,
+        },
+        scale,
+      );
+      // Three records to look for, in the first, a middle and the last
+      // place.
+      const sought = [0, 7, PLACES - 1].map((p, k) =>
+        placeRecords(p, scale, SEED)[k * 97].uri
+      );
+      const ids: Record<string, unknown>[] = [];
+      for (const prefixes of Object.keys(PREFIXES)) {
+        for (const text of ["prose", "prose-id"]) {
+          const object = name(
+            text === "prose" ? "noid" : "id",
+            scale,
+            prefixes,
+          );
+          const got = await ensure(rt, object, {
+            mode: "follow",
+            prefixes: PREFIXES[prefixes],
+            text,
+            time: null,
+            scope: WHOLE,
+          }, scale);
+          const records = got.records as number;
+          const write = await call<{ create: { rowsWritten: number } }>(
+            rt,
+            object,
+            "writeCost",
+            { n: 50 },
+          );
+          // A search for the whole token, under the record's place and
+          // under every place.
+          const found: Record<string, number[]> = { one: [], all: [] };
+          const answered: number[] = [];
+          for (const uri of sought) {
+            const token = idToken(uri);
+            const place = Number(/\/p(\d+)\//.exec(uri)![1]);
+            const one = await call<Search>(rt, object, "search", {
+              locators: [locators(place + 1, token)[place]],
+              deadlineMs: 10_000,
+            });
+            const all = await call<Search>(rt, object, "search", {
+              locators: locators(PLACES, token),
+              deadlineMs: 10_000,
+            });
+            if (
+              one.rows !== (text === "prose" ? 0 : 1) || all.rows !== one.rows
+            ) {
+              throw new Error(
+                `${object}: ${token} answered ${one.rows} and ${all.rows} rows`,
+              );
+            }
+            found.one.push(one.rowsRead);
+            found.all.push(all.rowsRead);
+            answered.push(one.rows);
+          }
+          const row = {
+            object,
+            scale,
+            prefixes,
+            token: text === "prose-id",
+            records,
+            indexBytesPerRecord: Math.round(
+              ((got.databaseSize as number) - (bare.databaseSize as number)) /
+                records,
+            ),
+            ftsBytesPerRecord: Math.round((got.ftsBytes as number) / records),
+            wordsBytesPerRecord: Math.round(
+              (got.wordsBytes as number) / records,
+            ),
+            databaseSize: got.databaseSize,
+            vocabulary: got.vocabulary,
+            rowsWrittenPerRecordFill: got.rowsWrittenPerRecord,
+            rowsWrittenPerNewRecord: write.create.rowsWritten,
+            answered,
+            rowsReadOnePlace: found.one,
+            rowsReadEveryPlace: found.all,
+          };
+          ids.push(row);
+          console.log("ids", JSON.stringify(row));
+        }
+      }
+      out.ids = ids;
     }
   }
 } finally {

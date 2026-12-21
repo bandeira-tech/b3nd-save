@@ -40,7 +40,7 @@ import {
   parseSearch,
   words,
 } from "../../src/search/text.ts";
-import { placeRecords } from "./fixture.ts";
+import { idToken, placeRecords } from "./fixture.ts";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -68,9 +68,14 @@ const prose = (uri, payload) => {
 
 /**
  * What a record says, by the name a configuration gives (`config.text`).
- * A Worker that bundles this object may add its own.
+ * `prose-id` adds a token that is the record's alone, as an id kept in
+ * its text is. A Worker that bundles this object may add its own.
  */
-export const TEXTS = { json: jsonText, prose };
+export const TEXTS = {
+  json: jsonText,
+  prose,
+  "prose-id": (uri, payload) => `${prose(uri, payload) ?? ""} ${idToken(uri)}`,
+};
 
 /**
  * A record's time, by the name a configuration gives (`config.time`; null:
