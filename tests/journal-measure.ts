@@ -161,6 +161,7 @@ async function measure(n: number) {
       textOf: jsonText,
       scope: [APP],
       table: "t_search",
+      receive: "index" as const,
       deadlineMs: 30_000,
       batch: 40,
       cost: null,

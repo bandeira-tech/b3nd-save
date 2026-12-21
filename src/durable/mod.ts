@@ -1,8 +1,8 @@
 /**
  * @module
  * A b3nd node inside a SQLite-backed Cloudflare Durable Object: the
- * records, a journal of their changes, and an FTS5 index a follower keeps
- * in step, all in the object's own database (`ctx.storage.sql`).
+ * records and an FTS5 index of them, in the object's own database
+ * (`ctx.storage.sql`).
  *
  *     export class Node extends DurableObject {
  *       ready: Promise<DurableSearchNode>;
@@ -13,9 +13,10 @@
  *           meter: null,
  *           cost: null,
  *           table: "t",
- *           journal: { journals, entry, changeOf, retain: 10_000, limit: 500, poll: 60_000 },
+ *           index: "inline",   // or "follow", with a journal and a follower
+ *           journal: null,
+ *           follow: null,
  *           search: { textOf, scope: ["mutable://app/"], table: "t_search", prefixes: [], deadlineMs: 500 },
- *           follow: { prefix: "mutable://app/", batch: 200, retry: 1_000 },
  *         });
  *       }
  *       async read(locators) { return (await this.ready).node.read(locators); }
@@ -39,10 +40,19 @@
  * The search node can: it counts its own statements read by read, and
  * tells `cost` (`../search/cost.ts`).
  *
- * ## The node
+ * ## The node, and how its index is kept
  *
- * `durableSearchNode` composes what `OBSERVE.md` recommends for one
- * writer, the object itself:
+ * `index` says how, and has no default.
+ *
+ * **`"inline"`**: the index is written in the same transaction as the
+ * records (`indexed` over the `SqliteStore`, `../search/indexed.ts`). A
+ * write is found by the next search. There is no journal and no follower
+ * (`journal` and `follow` are `null`), and `observe` is the writer's own:
+ * it sees writes made through this node and does not resume. A new
+ * record costs 6 rows written, 3 of them the index's.
+ *
+ * **`"follow"`**: what `OBSERVE.md` recommends for one writer that other
+ * readers follow too:
  *
  *   - `receive` writes through a `SaveClient` over a journalled
  *     `SqliteStore`: the records and one journal entry per change, in one
@@ -53,20 +63,27 @@
  *   - a follower (`followStore`) observes the journal and hands each change
  *     to an FTS5 index (`ftsSearch` over `alreadyKept`), and keeps its
  *     position in a table of its own, so an object woken from eviction
- *     reads the journal from where it stopped instead of sweeping;
- *   - `read` answers `?search=` from that index and passes every other
- *     locator to the records.
+ *     reads the journal from where it stopped instead of sweeping.
  *
- * A search answers what the follower has indexed: a write is found once
- * the follower has handed it on, moments after `receive` returns (the
- * nudge wakes it in the same object). `follower.caughtUp()` waits for it.
+ *   A search then answers what the follower has indexed: a write is found
+ *   once the follower has handed it on, moments after `receive` returns
+ *   (the nudge wakes it in the same object). `follower.caughtUp()` waits
+ *   for it. A new record costs 10 rows written: the journal entry and the
+ *   follower's position on top of the index.
  *
- * While the follower sweeps (the first time it runs, and whenever the
- * journal let go of what it had not read), the index is not whole, and a
- * search is not answered from part of it: it is refused in its slot, with
- * `filling`, or with `engine` and the failure when the sweep is failing
- * (`refusal.ts`). Once the sweep ends, a search is answered; what lags
- * then is only the writes the follower has yet to hand on.
+ *   While the follower sweeps (the first time it runs, and whenever the
+ *   journal let go of what it had not read), the index is not whole, and a
+ *   search is not answered from part of it: it is refused in its slot,
+ *   with `filling`, or with `engine` and the failure when the sweep is
+ *   failing (`refusal.ts`). Once the sweep ends, a search is answered;
+ *   what lags then is only the writes the follower has yet to hand on.
+ *
+ * Either way `read` answers `?search=` from the index and passes every
+ * other locator to the records.
+ *
+ * This node owns its composition. To put the index on a store and a node
+ * that are already there, with an executor of your own, mount `indexed`
+ * and `ftsSearch` yourself: `../search/indexed.ts` says where each goes.
  *
  * Every knob is the caller's. The records are bytes (`BYTES_ENTITY`): the
  * node stores what it is sent and reads no payload, except through the
@@ -102,12 +119,13 @@ import type { SqliteExecutor } from "../sqlite/mod.ts";
 import { SqliteStore } from "../sqlite/store.ts";
 import {
   backfillFts,
+  type FtsIndexOptions,
   ftsSearch,
-  type FtsSearchOptions,
   gatedFtsSearch,
   provisionFtsSearch,
 } from "../search/fts5.ts";
 import { checkCost, type SearchCostSink } from "../search/cost.ts";
+import { indexed } from "../search/indexed.ts";
 import { type SearchRefusal, searchRefusal } from "../search/refusal.ts";
 import {
   alreadyKept,
@@ -238,6 +256,12 @@ export interface DurableFollowOptions {
   retry: number;
 }
 
+/**
+ * How the index is kept: in the write's own transaction (`"inline"`), or
+ * by a follower of the node's journal (`"follow"`).
+ */
+export type DurableIndexMode = "inline" | "follow";
+
 export interface DurableSearchNodeOptions {
   storage: DurableStorage;
   /** See `durableExecutor`. */
@@ -251,19 +275,32 @@ export interface DurableSearchNodeOptions {
   cost: SearchCostSink;
   /** The records' table prefix (`SqliteStore`). */
   table: string;
-  journal: DurableJournalOptions;
+  /**
+   * How the index is kept. Required: `"inline"` or `"follow"`; there is
+   * no default. See the module comment for what each costs and gives.
+   */
+  index: DurableIndexMode;
+  /** With `"follow"`: the journal. With `"inline"`: `null`, it keeps none. */
+  journal: DurableJournalOptions | null;
   search: DurableSearchOptions;
-  follow: DurableFollowOptions;
+  /** With `"follow"`: the follower. With `"inline"`: `null`, there is none. */
+  follow: DurableFollowOptions | null;
 }
 
 export interface DurableSearchNode {
   /** `receive`, `read` (with `?search=`), `observe`, `status`. */
   node: ProtocolInterfaceNode;
-  /** The follower; `caughtUp()` waits until the index holds every write. */
-  follower: Follower;
+  /**
+   * With `index: "follow"`, the follower; `caughtUp()` waits until the
+   * index holds every write. With `"inline"`, null: nothing follows.
+   */
+  follower: Follower | null;
   /** The executor every part uses. */
   executor: SqliteExecutor;
-  /** Stop the follower. The position saved last is where a wake resumes. */
+  /**
+   * Stop the follower, if there is one. The position saved last is where
+   * a wake resumes.
+   */
   stop(): Promise<void>;
 }
 
@@ -282,35 +319,109 @@ export async function durableSearchNode(
   const who = "durableSearchNode";
   const o = options ?? ({} as DurableSearchNodeOptions);
   for (
-    const key of ["meter", "cost", "table", "journal", "search", "follow"]
+    const key of [
+      "meter",
+      "cost",
+      "table",
+      "index",
+      "journal",
+      "search",
+      "follow",
+    ]
   ) {
     required(who, key, (o as unknown as Record<string, unknown>)[key]);
   }
   if (!isValidIdentifier(o.table)) {
     throw new Error(`${who}: table must be an identifier: ${o.table}`);
   }
-  const executor = durableExecutor(o.storage, o.meter);
-  const { journal, search, follow } = o;
-  for (
-    const key of [
-      "journals",
-      "entry",
-      "changeOf",
-      "retain",
-      "limit",
-      "poll",
-    ] as const
-  ) required(who, `journal.${key}`, journal[key]);
+  if (o.index !== "inline" && o.index !== "follow") {
+    throw new Error(
+      `${who}: index is "inline" (written in the write's transaction) or "follow" (kept by a follower of the journal); got ${
+        String(o.index)
+      }`,
+    );
+  }
+  const { search } = o;
   for (
     const key of ["textOf", "scope", "table", "prefixes", "deadlineMs"] as const
   ) required(who, `search.${key}`, search[key]);
-  for (const key of ["prefix", "batch", "retry"] as const) {
-    required(who, `follow.${key}`, follow[key]);
+  if (o.index === "inline") {
+    // Explicit, as every knob is: a journal given here would be ignored.
+    for (const key of ["journal", "follow"] as const) {
+      if (o[key] !== null) {
+        throw new Error(
+          `${who}: with index "inline" there is no ${
+            key === "journal" ? "journal" : "follower"
+          }: ${key} must be null`,
+        );
+      }
+    }
+  } else {
+    if (o.journal === null || o.follow === null) {
+      throw new Error(
+        `${who}: with index "follow", journal and follow are required`,
+      );
+    }
+    for (
+      const key of [
+        "journals",
+        "entry",
+        "changeOf",
+        "retain",
+        "limit",
+        "poll",
+      ] as const
+    ) required(who, `journal.${key}`, o.journal[key]);
+    for (const key of ["prefix", "batch", "retry"] as const) {
+      required(who, `follow.${key}`, o.follow[key]);
+    }
   }
+  const cost = checkCost(o.cost, who);
+  const executor = durableExecutor(o.storage, o.meter);
+  // `batch` below is not the caller's to choose: it is what this engine
+  // takes as terms of a compound SELECT.
 
   const sqlite = new SqliteStore(o.table, executor);
   await sqlite.provisionEntity(sqlite.entitySupport(BYTES_ENTITY));
   provisionFtsSearch(executor, search.table, { prefixes: search.prefixes });
+  const index: FtsIndexOptions = {
+    executor,
+    textOf: search.textOf,
+    scope: search.scope,
+    table: search.table,
+  };
+
+  if (o.index === "inline") {
+    // One client over the store whose write carries the index. Reads go
+    // through a node that answers searches and writes nothing itself.
+    const client = new SaveClient(
+      mapToBytes,
+      BYTES_ENTITY,
+      indexed(sqlite, { ...index, payload: (record) => record.payload }),
+    );
+    const records = client as unknown as ProtocolInterfaceNode;
+    const searching = ftsSearch(records, {
+      ...index,
+      receive: "pass",
+      deadlineMs: search.deadlineMs,
+      batch: DURABLE_COMPOUND_SELECT,
+      cost,
+    });
+    return {
+      node: {
+        receive: (outputs) => records.receive(outputs),
+        read: (locators) => searching.read(locators),
+        observe: (locators, signal) => records.observe(locators, signal),
+        status: () => searching.status(),
+      },
+      follower: null,
+      executor,
+      stop: () => Promise.resolve(),
+    };
+  }
+
+  const journal = o.journal!;
+  const follow = o.follow!;
   const positions = `${search.table}_follow`;
   executor.query(
     `CREATE TABLE IF NOT EXISTS "${positions}" (id INTEGER PRIMARY KEY CHECK (id = 1), position TEXT NOT NULL)`,
@@ -337,16 +448,6 @@ export async function durableSearchNode(
     }),
   );
 
-  const ftsOptions: FtsSearchOptions = {
-    executor,
-    textOf: search.textOf,
-    scope: search.scope,
-    table: search.table,
-    deadlineMs: search.deadlineMs,
-    // Not the caller's to choose: it is what this engine takes.
-    batch: DURABLE_COMPOUND_SELECT,
-    cost: checkCost(o.cost, who),
-  };
   const saved = executor.query(`SELECT position FROM "${positions}"`).rows[0];
   const position: FollowPosition | null = saved === undefined
     ? null
@@ -373,18 +474,30 @@ export async function durableSearchNode(
       }); it is answered once its fill completes, never part-filled`,
     );
   };
-  const searching = gatedFtsSearch(reader, ftsOptions, unfilled);
+  // The node that answers reads never writes the index: the follower's
+  // own node does.
+  const searching = gatedFtsSearch(reader, {
+    ...index,
+    receive: "pass",
+    deadlineMs: search.deadlineMs,
+    batch: DURABLE_COMPOUND_SELECT,
+    cost,
+  }, unfilled);
 
   const follower = followStore({
     store: reader,
     prefix: follow.prefix,
-    // The follower's own node answers no read: nobody to tell.
+    // The follower's own node indexes what it is handed, writes no record
+    // back, and answers no read: nobody to tell what one cost.
     target: ftsSearch(alreadyKept(reader, follow.prefix), {
-      ...ftsOptions,
+      ...index,
+      receive: "index",
+      deadlineMs: search.deadlineMs,
+      batch: DURABLE_COMPOUND_SELECT,
       cost: null,
     }),
     backfill: ({ from, budget }) =>
-      backfillFts(reader, ftsOptions, { from, budget }),
+      backfillFts(reader, index, { from, budget }),
     position,
     savePosition: (p) => {
       executor.query(

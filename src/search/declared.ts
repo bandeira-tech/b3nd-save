@@ -11,7 +11,7 @@
  *       ledger,                        // where content hashes are kept
  *       cost: null,                    // or a function told what each read cost
  *       layer: (below, d, cost) =>
- *         ftsSearch(below, { executor, textOf: d.textOf, scope, table: tableFor(d.key), deadlineMs: 2_000, batch: 40, cost }),
+ *         ftsSearch(below, { executor, textOf: d.textOf, scope, table: tableFor(d.key), receive: "index", deadlineMs: 2_000, batch: 40, cost }),
  *     });
  *
  *     // An app is installed: its declaration gets an index of its own,

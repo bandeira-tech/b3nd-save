@@ -68,8 +68,13 @@ region whatever `ordered` says: the rows it answers first can be anywhere in it.
 ## FTS5
 
 The index lives in the same database as the records, in tables named from
-`table`: `{table}_docs`, `{table}_fts` and `{table}_layout`. The wrapper writes
-the index on `receive`, after the store has kept the records.
+`table`: `{table}_docs`, `{table}_fts` and `{table}_layout`. Who writes it is a
+choice the mount makes, with no default: with `receive: "index"`, as below, the
+wrapper writes the index on `receive`, after the store has kept the records;
+with `receive: "pass"` the wrapper only reads, and the index is written in the
+store's own transaction
+([On a node you already have](#on-a-node-you-already-have)) or by a follower
+([Following with FTS5 or postings](#following-with-fts5-or-postings)).
 
 ```ts
 import { type BindValue, Database } from "@db/sqlite";
@@ -118,6 +123,10 @@ const options: FtsSearchOptions = {
   // What is indexed, and what may be searched: prefixes, or templates whose
   // holes are whole segments.
   scope: ["mutable://app/orgs/{org}/{account}/notes/"],
+  // Who writes the index: "index", this node, after the node behind has
+  // kept the records; "pass", somebody else (see "On a node you already
+  // have"). Required.
+  receive: "index",
   // The most a read may take; kept between statements (see "A stalled
   // engine"). backfillFts does not read it.
   deadlineMs: 2_000,
@@ -312,10 +321,152 @@ To move an index to a new layout:
 table present, layout table absent) is left unmarked, so it stays refused until
 it is dropped.
 
+### On a node you already have
+
+`ftsSearch` with `receive: "index"` is a node in front of a node: it writes the
+index after the store has kept the records, in a second transaction. An object
+that already has its own executor, store and node, and wants the index in the
+store's own transaction, mounts two pieces instead and hands nothing over:
+
+- **the write side, where the store is made:** `indexed(store, …)`, a store
+  around the store, as `journalled` is. Its `write` is the store's write and the
+  index's in one transaction, the store's own;
+- **the read side, around the node:** `ftsSearch(node, { …, receive: "pass" })`
+  answers `?search=` locators and passes every other locator, and every
+  `receive`, `observe` and `status`, to `node` untouched.
+
+```ts
+import type { ProtocolInterfaceNode } from "@bandeira-tech/b3nd-core/types";
+import { mapToBytes, SaveClient } from "@bandeira-tech/b3nd-save/clients";
+import { BYTES_ENTITY } from "@bandeira-tech/b3nd-save/entity";
+import {
+  type SqliteExecutor,
+  SqliteStore,
+} from "@bandeira-tech/b3nd-save/sqlite";
+import {
+  type FtsIndexOptions,
+  ftsSearch,
+  indexed,
+  interpret,
+  provisionFtsSearch,
+} from "@bandeira-tech/b3nd-save/search";
+
+// Yours already: the object's storage, and a wrapper in front of your node
+// (here one that keeps a tail: it adds rows of its own to each batch, answers
+// its own locators, and passes the rest down).
+declare const storage: {
+  sql: {
+    exec(sql: string, ...args: unknown[]): {
+      toArray(): Record<string, unknown>[];
+      rowsRead: number;
+      rowsWritten: number;
+    };
+  };
+  transactionSync<T>(fn: () => T): T;
+};
+declare function tailed(node: ProtocolInterfaceNode): ProtocolInterfaceNode;
+// The app's own codec: one kind of payload is a frame, not JSON.
+declare function decodeFrame(payload: unknown): unknown;
+
+// Yours already: the executor. Any that keeps the seam will do.
+const executor: SqliteExecutor = {
+  query(sql, args = []) {
+    const cursor = storage.sql.exec(sql, ...args);
+    const rows = cursor.toArray();
+    // Handing the cursor's counts back is what lets `cost` say the rows a
+    // read read; without them it says `null`, and still the rows drained.
+    return { rows, rowsRead: cursor.rowsRead, rowsWritten: cursor.rowsWritten };
+  },
+  transaction: (fn) => storage.transactionSync(() => fn(executor)),
+};
+
+// What the app's records say, as data. `covers` names the records, `except`
+// the leaves inside them that are not records, and `decode` the codec you
+// register under that name.
+const notes = interpret({
+  name: "app.notes",
+  version: 1,
+  covers: ["mutable://app/accounts/{account}/notes/{id}"],
+  except: ["mutable://app/accounts/{account}/notes/index"],
+  decode: "frame",
+  text: ["/title", "/body"],
+}, { decoders: { frame: decodeFrame } });
+
+provisionFtsSearch(executor, "t_search", { prefixes: [1, 2, 3] });
+const index: FtsIndexOptions = {
+  executor, // the one the store is made with: one transaction holds both
+  textOf: notes.textOf,
+  scope: ["mutable://app/"],
+  table: "t_search",
+};
+
+// The write side: where the store is made.
+const store = indexed(new SqliteStore("t", executor), {
+  ...index,
+  // What of a stored record `textOf` reads: for BYTES_ENTITY, the bytes.
+  payload: (record) => record.payload,
+});
+const client = new SaveClient(mapToBytes, BYTES_ENTITY, store);
+
+// The read side: around the node, inside your wrapper.
+const node = tailed(
+  ftsSearch(client as unknown as ProtocolInterfaceNode, {
+    ...index,
+    receive: "pass", // the store below writes the index
+    deadlineMs: 500,
+    batch: 5, // a Durable Object's compound SELECT holds 5 terms
+    cost: null, // or the door's listener: see "Charging a read"
+  }),
+);
+```
+
+What holds, checked over exactly this composition (`tests/durable/mount.ts`: in
+`workerd`, and on every run of the unit suite over a stand-in that refuses a
+transaction inside a transaction; the test is "an inline index mounts on an
+existing node over any executor"):
+
+- **One transaction a batch.** The records, whatever rows the wrapper added to
+  the batch, and the index land together. When the index cannot be written, the
+  store answers every entry of the batch as failed and nothing of it is kept.
+  The index writes on the transaction the store opened and opens none, so it
+  does not matter whether your executor joins a transaction asked for inside
+  one. (A Durable Object does take a `transactionSync` inside one.)
+- **A write is found by the next search.** Nothing follows the store: no
+  journal, no follower, no position.
+- **Rows that are not the app's records are stored and not indexed.** A store
+  sees every row of a batch. `scope` says which rows are looked at; `textOf`
+  says which have text. With a declaration, `covers` leaves out the wrapper's
+  rows (`tail/<mount>/<pos>`, `tail-head/<mount>`) and `except` the leaf that
+  folds a listing and repeats its children.
+- **A tombstone drops the record out.** A record rewritten to a payload the text
+  pointers find nothing in (`{ "deleted": true }`) has no words, and leaves the
+  index as a deleted one does. So does a payload the decoder throws on.
+- **Everything that is not a search passes untouched**, the wrapper's own
+  locators included: it answers those before the node below sees them.
+- **What `cost` reports is what your executor saw.** `rowsDrained` is every row
+  the index's statements handed back for the read, and `recordsRead` the records
+  your node read for the pages: an executor that charges each drained row to the
+  read that ran the statement counted `rowsDrained + recordsRead` rows for a
+  read of searches.
+
+Rows written per record in a Durable Object, on top of the record's own: 3 new,
+3 rewritten with other words, none rewritten with the same, 2 rewritten to no
+text, 2 deleted
+([`../durable/README.md`](../durable/README.md#writes-and-storage)). Records the
+store held before the index was mounted are filled in by
+`backfillFts(client, index, { from, budget })`, a budget at a time.
+
+Not built: an inline index around a store that also carries this package's
+journal. `indexed` and `journalled` each need the store itself; a node that
+wants both today follows the journal (`durableSearchNode` with
+`index: "follow"`).
+
 ### When the index and the records disagree
 
-`ftsSearch` writes the index after the store has kept the records, in a
-transaction of its own. The two are not one write unless you make them one:
+With `receive: "index"`, `ftsSearch` writes the index after the store has kept
+the records, in a transaction of its own. (With `indexed`, above, they are one
+write, and none of this applies.) The two are not one write unless you make them
+one:
 
 - If the store refuses an output, the index does not take it.
 - If the index cannot follow (its transaction throws), `receive` throws, but the
@@ -370,12 +521,14 @@ what the index has and the store lacks.
   nothing here asks for them.
 - Rows are billed by each statement's cursor (`rowsRead`, `rowsWritten`), writes
   at a thousand times the price of reads. FTS5 writes 3 rows per new record on
-  top of the record's own. A rewrite that leaves a record's words as they were
-  writes nothing to the index.
+  top of the record's own, 3 for a rewrite with other words, 2 for a delete or a
+  rewrite to no text. A rewrite that leaves a record's words as they were writes
+  nothing to the index.
 - The executor over `ctx.storage.sql` is `durableExecutor` in
   `@bandeira-tech/b3nd-save/durable`; it hands each statement's cursor counts to
-  a meter. `durableSearchNode` composes records, a journal, a follower and the
-  index in one object. What each costs there:
+  a meter. `durableSearchNode` composes the records and the index in one object,
+  the index written in the write's own transaction (`index: "inline"`) or kept
+  by a follower of a journal (`index: "follow"`). What each costs there:
   [`../durable/README.md`](../durable/README.md).
 - Deployed, a Worker's clock does not move while its code runs, only on I/O.
   `deadlineMs` is kept by reading the clock between statements, which are
@@ -827,7 +980,11 @@ as kept without writing it, and writes the rest (postings, leaves) to the store:
 followStore({
   store: records,
   prefix: "mutable://app/",
-  target: ftsSearch(alreadyKept(records, "mutable://app/"), ftsOptions),
+  // The follower's node indexes what it is handed: `receive: "index"`.
+  target: ftsSearch(alreadyKept(records, "mutable://app/"), {
+    ...ftsOptions,
+    receive: "index",
+  }),
   backfill: ({ from, budget }) =>
     backfillFts(records, ftsOptions, { from, budget }),
   position,
@@ -852,12 +1009,14 @@ followStore({
 });
 ```
 
-Searches are answered as before: `ftsSearch(records, ftsOptions)` and
-`postingSearch(records, …)` in front of the store. `alreadyKept` is for a
-follower's target only: a writer that wrote through it would lose every record
-under its prefix. `backfillPostings` refuses a prefix wider than one index,
-since the leaves of an index whose every record was deleted cannot be found from
-the records' listing; so postings take one follower per index.
+Searches are answered by
+`ftsSearch(records, { ...ftsOptions, receive: "pass" })` and
+`postingSearch(records, …)` in front of the store: a node that reads the index
+and leaves writing it to the follower. `alreadyKept` is for a follower's target
+only: a writer that wrote through it would lose every record under its prefix.
+`backfillPostings` refuses a prefix wider than one index, since the leaves of an
+index whose every record was deleted cannot be found from the records' listing;
+so postings take one follower per index.
 
 ### Indexing on the write path (synchronous)
 

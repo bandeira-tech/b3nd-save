@@ -276,9 +276,36 @@ CREATE INDEX IF NOT EXISTS "idx_${meta.tableName}_uri" ON "${meta.tableName}" (u
 
   // ── Write ────────────────────────────────────────────────────────
 
-  async write(
+  write(
     meta: SqliteEntityMeta,
     entries: { uri: string; record: EntityRecord }[],
+  ): Promise<StoreWriteResult[]> {
+    return this.writeWith(meta, entries, null);
+  }
+
+  /**
+   * `write`, with more work in the same transaction: `also` runs after
+   * the rows are written and before the transaction commits, on the
+   * transaction's own executor, and is handed the entries the store
+   * accepted, each record as it was stored (a stream already collected).
+   * What `also` writes lands with the rows or not at all: when it throws,
+   * the transaction is taken back and every accepted entry is answered
+   * failed, with what it threw.
+   *
+   * This is the seam an index kept in the same database writes through
+   * (`indexed` in `../search/indexed.ts`), as `writeJournalled` is the
+   * journal's. `also` is synchronous, as the transaction is, and must
+   * open no transaction of its own: it is already in one.
+   */
+  async writeWith(
+    meta: SqliteEntityMeta,
+    entries: { uri: string; record: EntityRecord }[],
+    also:
+      | ((
+        tx: SqliteExecutor,
+        written: { uri: string; record: EntityRecord }[],
+      ) => void)
+      | null,
   ): Promise<StoreWriteResult[]> {
     if (entries.length === 0) return [];
     const out: StoreWriteResult[] = new Array(entries.length);
@@ -323,6 +350,7 @@ CREATE INDEX IF NOT EXISTS "idx_${meta.tableName}_uri" ON "${meta.tableName}" (u
         for (const { uri, record } of accepted) {
           tx.query(upsert, rowArgs(meta, uri, record));
         }
+        also?.(tx, accepted.map(({ uri, record }) => ({ uri, record })));
       });
       for (const { idx } of accepted) out[idx] = { success: true };
       return out;
@@ -354,6 +382,18 @@ CREATE INDEX IF NOT EXISTS "idx_${meta.tableName}_uri" ON "${meta.tableName}" (u
   }
 
   delete(meta: SqliteEntityMeta, uris: string[]): Promise<DeleteResult[]> {
+    return this.deleteWith(meta, uris, null);
+  }
+
+  /**
+   * `delete`, with more work in the same transaction: `also` runs after
+   * the rows are deleted, and is handed their URIs. See `writeWith`.
+   */
+  deleteWith(
+    meta: SqliteEntityMeta,
+    uris: string[],
+    also: ((tx: SqliteExecutor, deleted: string[]) => void) | null,
+  ): Promise<DeleteResult[]> {
     if (uris.length === 0) return Promise.resolve([]);
     try {
       this.executor.transaction((tx) => {
@@ -363,6 +403,7 @@ CREATE INDEX IF NOT EXISTS "idx_${meta.tableName}_uri" ON "${meta.tableName}" (u
             [uri],
           );
         }
+        also?.(tx, [...uris]);
       });
       return Promise.resolve(uris.map(() => ({ success: true })));
     } catch (err) {

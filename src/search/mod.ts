@@ -14,8 +14,8 @@
  *   - `searchable`: scan what the locator names inside the node that
  *     holds it. Writes nothing; reads the region; sends only matches.
  *   - `ftsSearch`: an SQLite FTS5 index beside the store (D1, Durable
- *     Objects, any SQLite with FTS5), filled on `receive` and by
- *     `backfillFts`.
+ *     Objects, any SQLite with FTS5), filled on `receive`, or in the
+ *     store's own transaction by `indexed`, and by `backfillFts`.
  *   - `indexing` + `postingSearch`: an index kept as plain outputs under a
  *     root of its own, read by seeking over ordered keys. Any store that
  *     lists in order; a client can write it under blinded words.
@@ -87,12 +87,19 @@ export {
   type SearchRefusalCode,
 } from "./refusal.ts";
 export {
+  canIndex,
+  indexed,
+  type IndexedMedium,
+  type IndexedOptions,
+} from "./indexed.ts";
+export {
   backfillFts,
   type BackfillResult,
   type BackfillRun,
   BATCH_STATEMENT,
   EXPANSION,
   FTS_LAYOUT,
+  type FtsIndexOptions,
   type FtsSchemaOptions,
   ftsSearch,
   type FtsSearchOptions,

@@ -8,10 +8,10 @@
  *
  *   - `plain`: the records alone (`SqliteStore` through a `SaveClient`);
  *   - `journal`: the records and their journal, no index;
- *   - `inline`: the records and an FTS5 index written in the same
- *     `receive` (`ftsSearch` in front of the store), no journal;
- *   - `follow`: `durableSearchNode`: records, journal, and a follower that
- *     keeps the FTS5 index.
+ *   - `inline`: `durableSearchNode` with `index: "inline"`: the records
+ *     and an FTS5 index written in the same transaction, no journal;
+ *   - `follow`: `durableSearchNode` with `index: "follow"`: records,
+ *     journal, and a follower that keeps the FTS5 index.
  *
  * Bundled with `worker.ts`; not type-checked by Deno.
  */
@@ -24,7 +24,7 @@ import { BYTES_ENTITY } from "../../src/entity.ts";
 import { journalled } from "../../src/journal.ts";
 import { cursorOf } from "../../src/observe/mod.ts";
 import { SqliteStore } from "../../src/sqlite/store.ts";
-import { ftsSearch, provisionFtsSearch } from "../../src/search/fts5.ts";
+import { ftsSearch } from "../../src/search/fts5.ts";
 import { isSearchRefusal } from "../../src/search/refusal.ts";
 import {
   jsonText,
@@ -65,6 +65,10 @@ function bytesOf(payload) {
 
 export class Bench extends DurableObject {
   #cost = { rowsRead: 0, rowsWritten: 0, statements: 0 };
+  /** Everything metered since `totals` last reset it. */
+  #total = { rowsRead: 0, rowsWritten: 0, statements: 0 };
+  /** What `cost` told of each read, by the array it was asked with. */
+  #costs = new WeakMap();
   #config = null;
   #built = null;
   #readers = new Map();
@@ -94,6 +98,9 @@ export class Bench extends DurableObject {
     this.#cost.rowsRead += c.rowsRead;
     this.#cost.rowsWritten += c.rowsWritten;
     this.#cost.statements++;
+    this.#total.rowsRead += c.rowsRead;
+    this.#total.rowsWritten += c.rowsWritten;
+    this.#total.statements++;
   };
 
   /** What was spent since the last take, and start again. */
@@ -106,20 +113,24 @@ export class Bench extends DurableObject {
   async #build() {
     const c = this.#config;
     const storage = this.ctx.storage;
-    if (c.mode === "follow") {
+    if (c.mode === "follow" || c.mode === "inline") {
+      const following = c.mode === "follow";
       const d = await durableSearchNode({
         storage,
         meter: this.#meter,
         cost: null,
         table: TABLE,
-        journal: {
-          journals: journals(c.root),
-          entry: journalEntry,
-          changeOf,
-          retain: c.retain,
-          limit: 500,
-          poll: c.poll,
-        },
+        index: c.mode,
+        journal: following
+          ? {
+            journals: journals(c.root),
+            entry: journalEntry,
+            changeOf,
+            retain: c.retain,
+            limit: 500,
+            poll: c.poll,
+          }
+          : null,
         search: {
           textOf: TEXTS[c.text],
           scope: [this.#config.root],
@@ -127,7 +138,7 @@ export class Bench extends DurableObject {
           prefixes: c.prefixes,
           deadlineMs: 2_000,
         },
-        follow: { prefix: c.root, batch: 200, retry: 1_000 },
+        follow: following ? { prefix: c.root, batch: 200, retry: 1_000 } : null,
       });
       this.#built = {
         node: d.node,
@@ -147,20 +158,7 @@ export class Bench extends DurableObject {
       })
       : sqlite;
     const client = new SaveClient(mapToBytes, BYTES_ENTITY, store);
-    let node = client;
-    if (c.mode === "inline") {
-      provisionFtsSearch(executor, SEARCH_TABLE, { prefixes: c.prefixes });
-      node = ftsSearch(client, {
-        executor,
-        textOf: TEXTS[this.#config.text],
-        scope: [this.#config.root],
-        table: SEARCH_TABLE,
-        deadlineMs: 2_000,
-        batch: 5,
-        cost: null,
-      });
-    }
-    this.#built = { node, executor, follower: null };
+    this.#built = { node: client, executor, follower: null };
   }
 
   /** A reader of the index with its own deadline, over the same tables. */
@@ -178,9 +176,12 @@ export class Bench extends DurableObject {
         textOf: TEXTS[this.#config.text],
         scope: [this.#config.root],
         table: SEARCH_TABLE,
+        // It only reads: the object's node keeps the index.
+        receive: "pass",
         deadlineMs,
         batch: 5,
-        cost: null,
+        // What each read cost, exact whatever else runs beside it.
+        cost: (cost, locators) => this.#costs.set(locators, cost),
       });
       this.#readers.set(deadlineMs, r);
     }
@@ -305,8 +306,17 @@ export class Bench extends DurableObject {
     });
     const create = await phase((i) => one(`${place}${i}`, text(i, 1)));
     const rewrite = await phase((i) => one(`${place}${i}`, text(i, 2)));
+    // The same words again: the index has nothing to change.
+    const same = await phase((i) => one(`${place}${i}`, text(i, 2)));
+    // A rewrite to a payload that says nothing, as an app that deletes by
+    // tombstone writes: the record stays, its words leave the index.
+    const tombstone = await phase((i) =>
+      one(`${place}${i}`, { deleted: true })
+    );
+    // Written again with words, then removed.
+    const revive = await phase((i) => one(`${place}${i}`, text(i, 3)));
     const remove = await phase((i) => one(`${place}${i}`, null));
-    return { create, rewrite, remove };
+    return { create, rewrite, same, tombstone, revive, remove };
   }
 
   /** One keystroke's read: every locator of `locators` in one `read`. */
@@ -337,7 +347,69 @@ export class Bench extends DurableObject {
         bytes += encoder.encode(row[0]).byteLength + bytesOf(row[1]);
       }
     }
-    return { ms, answered, late, other, rows, bytes, ...this.#take() };
+    return {
+      ms,
+      answered,
+      late,
+      other,
+      rows,
+      bytes,
+      ...this.#take(),
+      // The read's own cost: the meter's window above holds whatever else
+      // ran in the object meanwhile.
+      cost: this.#costs.get(locators) ?? null,
+    };
+  }
+
+  /** Everything this object's statements cost since the last reset. */
+  totals({ reset }) {
+    const out = { ...this.#total };
+    if (reset) this.#total = { rowsRead: 0, rowsWritten: 0, statements: 0 };
+    return out;
+  }
+
+  /**
+   * Save one record, then ask for it until a search finds it: how long
+   * from the save to its being findable. `locator` is a search only that
+   * record's new text matches. Times are inside the object; the searches
+   * that looked for it are counted apart from everyone else's.
+   */
+  async saveAndFind({ uri, value, locator, deadlineMs, giveUpMs }) {
+    const reader = this.#reader(deadlineMs);
+    const t0 = performance.now();
+    const [result] = await this.#built.node.receive([
+      [uri, encoder.encode(JSON.stringify(value))],
+    ]);
+    if (!result.accepted) throw new Error(`refused: ${result.error}`);
+    const saved = performance.now();
+    let looks = 0;
+    let rowsRead = 0;
+    let found = false;
+    while (!found) {
+      const asked = [locator];
+      const [[, slot]] = await reader.read(asked);
+      looks++;
+      const cost = this.#costs.get(asked);
+      rowsRead += (cost?.rowsRead ?? 0) + (cost?.recordsRead ?? 0);
+      found = Array.isArray(slot) &&
+        slot.some((row) =>
+          row === uri || (Array.isArray(row) && row[0] === uri)
+        );
+      if (found) break;
+      if (performance.now() - saved > giveUpMs) {
+        throw new Error(`not findable after ${giveUpMs} ms: ${uri}`);
+      }
+      // Let the follower, and whoever else is waiting, run.
+      await new Promise((r) => setTimeout(r, 1));
+    }
+    const at = performance.now();
+    return {
+      saveMs: saved - t0,
+      findableMs: at - t0,
+      afterSaveMs: at - saved,
+      looks,
+      looksRowsRead: rowsRead,
+    };
   }
 
   /**
@@ -423,6 +495,7 @@ export class Bench extends DurableObject {
         textOf: TEXTS[this.#config.text],
         scope: [this.#config.root],
         table: SEARCH_TABLE,
+        receive: "pass",
         deadlineMs: 10_000,
         batch: 5,
         cost: null,

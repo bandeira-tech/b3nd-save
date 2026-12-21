@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+### Added — an index written in the store's own transaction, and an explicit choice of who writes it
+
+How an FTS5 index is kept is now said at every mount. See
+`src/search/OPERATING.md#on-a-node-you-already-have` and
+`src/durable/README.md#the-node`.
+
+- `indexed(store, options)` (`@bandeira-tech/b3nd-save/search`): a store around
+  a store, as `journalled` is. Its write is the store's write and the index's in
+  one transaction, the store's own, so a batch's records, whatever else the
+  batch holds, and their words land together or not at all, and a write is found
+  by the next search. `SqliteStore` gains `writeWith` and `deleteWith`, the seam
+  it writes through. `payload` (what of a stored record `textOf` reads) is
+  required.
+- **Breaking (on these branches only):** `FtsSearchOptions.receive` is required:
+  `"index"` (this node indexes what the node behind accepted, in a transaction
+  of its own, as before) or `"pass"` (it only reads; the index is written by
+  `indexed`, or by a follower). `FtsIndexOptions` is the part of the options an
+  index itself needs; `backfillFts` takes it.
+- **Breaking (on these branches only):** `durableSearchNode` takes a required
+  `index`: `"inline"` (records and index in one transaction; `journal` and
+  `follow` are `null`; 6 rows written per new record) or `"follow"` (the journal
+  and follower it had; 10 rows). `DurableSearchNode.follower` is `null` with
+  `"inline"`.
+- Mounting on a node that is already there, over any `SqliteExecutor`: the write
+  side where the store is made, the read side around the node. Checked in
+  `workerd` over an executor whose transaction is `transactionSync` and nothing
+  more (`tests/durable/mount.ts`), with rows that are not the app's records in
+  the same batch, a tombstone rewrite, and a declaration with a named decoder.
+- Measured in `workerd`, rows written per record: inline 6 new, 4 rewritten, 3
+  rewritten to no text, 3 deleted; following 10, 8, 7, 7.
+
 ### Fixed — a batch of more than 5 searches ran a refused statement in a Durable Object
 
 Durable Object SQLite takes at most 5 terms in a compound `SELECT`. `ftsSearch`

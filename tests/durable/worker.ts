@@ -6,9 +6,17 @@
  *
  * Routes (POST, JSON in and out):
  *
- *   - `/conformance/search` `{ seed, prefixes }`: `searchConformance` in a
- *     Durable Object, over the node's `receive` and `read`, each read once
- *     the follower is caught up.
+ *   - `/conformance/search` `{ seed, prefixes, mode }`: `searchConformance`
+ *     in a Durable Object, over the node's `receive` and `read`. `mode` is
+ *     how the index is kept: `inline`, a write found by the next read, or
+ *     `follow`, each read once the follower is caught up.
+ *   - `/conformance/mount` `{ check, seed, prefixes }`: the checks of
+ *     `mount.ts`, an inline index mounted on an operator's own node and
+ *     executor (`check`: `node`, `fill`, `conformance`).
+ *   - `/conformance/nested` `{}`: what the engine does with a
+ *     `transactionSync` inside a `transactionSync`.
+ *   - `/conformance/batch` `{ counts, prefixes }`: reads of that many
+ *     searches, with the statements the engine refused in each.
  *   - `/conformance/observe` `{ seed, rounds, uris, retain }`:
  *     `observeConformance` over the node's journal, in the object.
  *   - `/conformance/cost` `{ prefixes }`: what `cost` is told of each of
@@ -32,6 +40,7 @@ import { searchConformance } from "../../src/search/conformance.ts";
 import { observeConformance } from "../../src/observe/conformance.ts";
 import { Bench } from "./durable-bench.ts";
 import { longFill, longJournal, longSearch } from "./long.ts";
+import { mountCheck, mountConformance, mountFill } from "./mount.ts";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -96,22 +105,31 @@ function watched(ctx) {
   };
 }
 
-/** A node over fresh tables of `storage`. */
-function fresh(storage, textOf, prefixes, poll) {
+/**
+ * A node over fresh tables of `storage`, its index kept as `mode` says:
+ * in the write's own transaction (`inline`), or by a follower of the
+ * node's journal (`follow`).
+ */
+function fresh(storage, textOf, prefixes, poll, mode) {
   const n = ++made;
+  const following = mode === "follow";
+  if (!following && mode !== "inline") throw new Error(`no mode: ${mode}`);
   return durableSearchNode({
     storage,
     meter: null,
     cost: null,
     table: `c${n}`,
-    journal: {
-      journals: JOURNALS,
-      entry: journalEntry,
-      changeOf,
-      retain: 1_000_000,
-      limit: 64,
-      poll,
-    },
+    index: mode,
+    journal: following
+      ? {
+        journals: JOURNALS,
+        entry: journalEntry,
+        changeOf,
+        retain: 1_000_000,
+        limit: 64,
+        poll,
+      }
+      : null,
     search: {
       textOf,
       scope: [APP],
@@ -119,7 +137,7 @@ function fresh(storage, textOf, prefixes, poll) {
       prefixes,
       deadlineMs: 30_000,
     },
-    follow: { prefix: APP, batch: 16, retry: 50 },
+    follow: following ? { prefix: APP, batch: 16, retry: 50 } : null,
   });
 }
 
@@ -135,12 +153,12 @@ async function put(node, changes) {
 
 /** Runs the checks inside one object, over its own database. */
 export class Conformance extends DurableObject {
-  async search({ seed, prefixes }) {
+  async search({ seed, prefixes, mode }) {
     const nodes = [];
     const { storage, refused } = watched(this.ctx);
     try {
       const report = await searchConformance(async (textOf) => {
-        const d = await fresh(storage, textOf, prefixes, 5);
+        const d = await fresh(storage, textOf, prefixes, 5, mode);
         nodes.push(d);
         return {
           // The node keeps bytes: values are written as JSON, as the
@@ -157,8 +175,10 @@ export class Conformance extends DurableObject {
             const refused = results.find((r) => !r.accepted);
             if (refused) throw new Error(`refused: ${refused.error}`);
           },
+          // Behind a follower a write is found once it is handed on; in
+          // the write's own transaction, by the next read.
           read: async (locators) => {
-            await d.follower.caughtUp();
+            await d.follower?.caughtUp();
             return d.node.read(locators);
           },
         };
@@ -182,6 +202,7 @@ export class Conformance extends DurableObject {
           meter: null,
           cost: null,
           table: `o${n}`,
+          index: "follow",
           journal: {
             journals: JOURNALS,
             entry: journalEntry,
@@ -240,6 +261,7 @@ export class Conformance extends DurableObject {
         },
         cost: (cost) => told.push(cost),
         table: `k${n}`,
+        index: "follow",
         journal: {
           journals: JOURNALS,
           entry: journalEntry,
@@ -388,6 +410,7 @@ export class Conformance extends DurableObject {
         },
         cost: (cost) => told.push(cost),
         table: `b${n}`,
+        index: "follow",
         journal: {
           journals: JOURNALS,
           entry: journalEntry,
@@ -455,6 +478,57 @@ export class Conformance extends DurableObject {
     }
   }
 
+  /**
+   * The checks of `mount.ts`: an inline index mounted on an operator's
+   * own node, over an executor of their own whose transaction is this
+   * object's `transactionSync` and nothing more.
+   */
+  async mount({ check, seed, prefixes }) {
+    const { storage, refused } = watched(this.ctx);
+    try {
+      if (check === "node") {
+        return { ok: true, ...await mountCheck(storage), refused };
+      }
+      if (check === "fill") {
+        await mountFill(storage);
+        return { ok: true, refused };
+      }
+      const report = await mountConformance(storage, { seed, prefixes });
+      return { ok: true, ...report, refused };
+    } catch (e) {
+      return { ok: false, error: String(e?.stack ?? e) };
+    }
+  }
+
+  /**
+   * What this engine does with a transaction asked for inside one:
+   * whether `transactionSync` may be called within `transactionSync`, and
+   * whether a throw of the outer one then takes back the inner one's
+   * writes.
+   */
+  nested() {
+    const { sql } = this.ctx.storage;
+    sql.exec(`CREATE TABLE IF NOT EXISTS nest (a)`);
+    let inner = "allowed";
+    try {
+      this.ctx.storage.transactionSync(() => {
+        sql.exec(`INSERT INTO nest (a) VALUES (1)`);
+        try {
+          this.ctx.storage.transactionSync(() => {
+            sql.exec(`INSERT INTO nest (a) VALUES (2)`);
+          });
+        } catch (e) {
+          inner = `refused: ${String(e?.message ?? e)}`;
+        }
+        throw new Error("undo");
+      });
+    } catch {
+      // The outer transaction was thrown out on purpose.
+    }
+    const left = sql.exec(`SELECT count(*) AS n FROM nest`).one().n;
+    return { inner, left };
+  }
+
   /** A check of `long.ts`, over this object's storage. */
   async long(check, body) {
     try {
@@ -499,6 +573,7 @@ export class Node extends DurableObject {
       meter: null,
       cost: null,
       table: "n",
+      index: "follow",
       journal: {
         journals: JOURNALS,
         entry: journalEntry,
@@ -589,6 +664,14 @@ export default {
       if (parts[0] === "conformance" && parts[1] === "search") {
         const id = env.CONFORMANCE.idFromName(`search-${crypto.randomUUID()}`);
         return json(await env.CONFORMANCE.get(id).search(body));
+      }
+      if (parts[0] === "conformance" && parts[1] === "mount") {
+        const id = env.CONFORMANCE.idFromName(`mount-${crypto.randomUUID()}`);
+        return json(await env.CONFORMANCE.get(id).mount(body));
+      }
+      if (parts[0] === "conformance" && parts[1] === "nested") {
+        const id = env.CONFORMANCE.idFromName(`nested-${crypto.randomUUID()}`);
+        return json(await env.CONFORMANCE.get(id).nested());
       }
       if (parts[0] === "conformance" && parts[1] === "batch") {
         const id = env.CONFORMANCE.idFromName(`batch-${crypto.randomUUID()}`);

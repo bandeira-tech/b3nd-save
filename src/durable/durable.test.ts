@@ -32,52 +32,8 @@ import {
   longJournal,
   longSearch,
 } from "../../tests/durable/long.ts";
-import { durableRefuses } from "../../tests/helpers/durable-limits.ts";
+import { standIn } from "../../tests/helpers/durable-storage.ts";
 import { startWorkerd } from "../../tests/durable/workerd.ts";
-
-/**
- * `ctx.storage` as far as the executor uses it, over a local SQLite: each
- * cursor says rows handed back as read and changes as written, roughly as
- * a Durable Object's does. It refuses what a Durable Object's SQLite
- * refuses (`durableRefuses`): a long `LIKE` pattern, too many binds.
- */
-function standIn(db: Database): DurableStorage & { depth: () => number } {
-  let depth = 0;
-  return {
-    sql: {
-      exec(query: string, ...bindings: unknown[]) {
-        const refusal = durableRefuses(query, bindings);
-        if (refusal !== null) throw new Error(refusal);
-        const before = db.totalChanges;
-        const rows = db.prepare(query).all(
-          ...(bindings as Parameters<ReturnType<Database["prepare"]>["all"]>),
-        ) as Record<string, unknown>[];
-        const written = db.totalChanges - before;
-        return {
-          toArray: () => rows,
-          rowsRead: rows.length,
-          rowsWritten: written,
-        };
-      },
-    },
-    transactionSync<T>(fn: () => T): T {
-      if (depth > 0) throw new Error("transactionSync inside transactionSync");
-      depth++;
-      db.exec("BEGIN");
-      try {
-        const out = fn();
-        db.exec("COMMIT");
-        return out;
-      } catch (e) {
-        db.exec("ROLLBACK");
-        throw e;
-      } finally {
-        depth--;
-      }
-    },
-    depth: () => depth,
-  };
-}
 
 Deno.test("durable - the executor meters each statement by its cursor", () => {
   const db = new Database(":memory:");
@@ -151,6 +107,7 @@ Deno.test("durable - every knob is required; none has a default", async () => {
       meter: null,
       cost: null,
       table: "t",
+      index: "follow",
       journal: {
         journals: [{
           scope: "mutable://app/",
@@ -185,6 +142,9 @@ Deno.test("durable - every knob is required; none has a default", async () => {
         ["meter"],
         ["cost"],
         ["table"],
+        ["index"],
+        ["journal"],
+        ["follow"],
         ["journal", "retain"],
         ["journal", "poll"],
         ["search", "prefixes"],
@@ -201,6 +161,98 @@ Deno.test("durable - every knob is required; none has a default", async () => {
       }
       assert(failed, `${path.join(".")} is required`);
     }
+    // How the index is kept is a choice with no default, and each choice
+    // says what goes with it: a journal and a follower, or neither.
+    const choice = async (
+      change: Record<string, unknown>,
+      message: string,
+    ) => {
+      const options = { ...full(), ...change } as unknown as Parameters<
+        typeof durableSearchNode
+      >[0];
+      let said = "";
+      try {
+        await durableSearchNode(options);
+      } catch (e) {
+        said = (e as Error).message;
+      }
+      assert(said.includes(message), `${JSON.stringify(change)}: ${said}`);
+    };
+    await choice({ index: "both" }, 'index is "inline"');
+    await choice({ index: "inline" }, "journal must be null");
+    await choice({ index: "inline", journal: null }, "follow must be null");
+    await choice({ journal: null }, "journal and follow are required");
+    await choice({ follow: null }, "journal and follow are required");
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("durable - index inline: written in the write's own transaction, found by the next read, nothing following", async () => {
+  const db = new Database(":memory:");
+  try {
+    const storage = standIn(db);
+    const told: SearchCost[] = [];
+    const d = await durableSearchNode({
+      storage,
+      meter: null,
+      cost: (cost) => told.push(cost),
+      table: "t",
+      index: "inline",
+      journal: null,
+      follow: null,
+      search: {
+        textOf: (_uri, payload) => decoder.decode(payload as Uint8Array),
+        scope: ["mutable://app/"],
+        table: "t_search",
+        prefixes: [],
+        deadlineMs: 5_000,
+      },
+    });
+    assertEquals(d.follower, null);
+    const asking = "mutable://app/notes/{id}?search=dent";
+    // Found by the read right after the write, and gone by the one right
+    // after the delete: there is nothing to wait for.
+    await d.node.receive([
+      ["mutable://app/notes/1", encoder.encode("dentist on tuesday")],
+      ["mutable://app/notes/2", encoder.encode("groceries")],
+    ]);
+    assertEquals((await d.node.read([asking]))[0][1], [
+      "mutable://app/notes/1",
+    ]);
+    assertEquals(told.length, 1);
+    assertEquals(told[0].statementsRefused, 0);
+    await d.node.receive([
+      ["mutable://app/notes/2", encoder.encode("dental floss")],
+      ["mutable://app/notes/1", null],
+    ]);
+    assertEquals((await d.node.read([asking]))[0][1], [
+      "mutable://app/notes/2",
+    ]);
+    // No journal was made, and no follower's position.
+    const tables = (db.prepare(
+      `SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name`,
+    ).all() as { name: string }[]).map((row) => row.name);
+    assert(tables.includes("t_search_docs"));
+    assert(!tables.includes("t_search_follow"), tables.join(", "));
+    assertEquals(
+      (db.prepare(`SELECT count(*) AS n FROM "t_bytes_data"`).get() as {
+        n: number;
+      }).n,
+      1,
+    );
+    // Observe is the writer's own: it sees what is written through it.
+    const stop = new AbortController();
+    const seen = d.node.observe(["mutable://app/**"], stop.signal)
+      [Symbol.asyncIterator]();
+    const next = seen.next();
+    await d.node.receive([
+      ["mutable://app/notes/3", encoder.encode("dentures")],
+    ]);
+    assertEquals([...(await next).value], ["mutable://app/notes/3"]);
+    stop.abort();
+    await seen.return?.();
+    await d.stop();
   } finally {
     db.close();
   }
@@ -232,6 +284,7 @@ Deno.test("durable - a search is refused while the index fills, and when its fil
         meter: null,
         cost: null,
         table: "t",
+        index: "follow",
         journal: {
           journals: [{
             scope: "mutable://app/",
@@ -271,7 +324,7 @@ Deno.test("durable - a search is refused while the index fills, and when its fil
       assert(record instanceof Uint8Array);
 
       // The fill fails: the search says so, and is still not answered.
-      for (let i = 0; d.follower.lag().lastError === null; i++) {
+      for (let i = 0; d.follower!.lag().lastError === null; i++) {
         assert(i < 2000, "the fill never failed");
         await new Promise((r) => setTimeout(r, 2));
       }
@@ -292,7 +345,7 @@ Deno.test("durable - a search is refused while the index fills, and when its fil
 
       // The fill goes through: answered, whole.
       broken = false;
-      await d.follower.caughtUp();
+      await d.follower!.caughtUp();
       const [[, found]] = await d.node.read([asking]);
       assertEquals(found, uris);
     } finally {
@@ -429,15 +482,49 @@ Deno.test({
         assertEquals(report.refused, [], `${path} ${JSON.stringify(body)}`);
         return report as Record<string, unknown>;
       };
+      // Both ways of keeping the index: behind the follower each read
+      // waits for it; inline, a write is found by the next read.
+      for (const mode of ["follow", "inline"]) {
+        for (const prefixes of [[], [1, 2, 3]]) {
+          for (const seed of [1, 2, 3, 4, 5, 6]) {
+            const { found } = await pass("/conformance/search", {
+              seed,
+              prefixes,
+              mode,
+            });
+            assert((found as number) > 0, `${mode} seed ${seed} found`);
+          }
+        }
+      }
+      // An inline index mounted on an operator's own node, over an executor
+      // of their own whose transaction is `transactionSync` and no more:
+      // the node's checks, a fill, and search conformance.
+      const mounted = await pass("/conformance/mount", { check: "node" });
+      // A batch here is a record and the two rows the operator's wrapper
+      // adds (a position, three rows; its head rewritten, one).
+      assertEquals(mounted.rowsWritten, {
+        create: 6 + 4,
+        rewrite: 4 + 4,
+        tombstone: 3 + 4,
+        remove: 3,
+      });
+      await pass("/conformance/mount", { check: "fill" });
       for (const prefixes of [[], [1, 2, 3]]) {
-        for (const seed of [1, 2, 3, 4, 5, 6]) {
-          const { found } = await pass("/conformance/search", {
+        for (const seed of [1, 2, 3]) {
+          const { found } = await pass("/conformance/mount", {
+            check: "conformance",
             seed,
             prefixes,
           });
-          assert((found as number) > 0, `seed ${seed} found something`);
+          assert((found as number) > 0, `mounted, seed ${seed} found`);
         }
       }
+      // What this engine does with a transaction inside one: it takes it,
+      // and a throw of the outer one takes the inner one's writes back.
+      assertEquals(await rt.post("/conformance/nested", {}), {
+        inner: "allowed",
+        left: 0,
+      });
       for (const seed of [1, 2, 3, 4]) {
         for (const retain of [1_000_000, 200]) {
           const report = await pass("/conformance/observe", {

@@ -226,6 +226,7 @@ function following(
     meter: null,
     cost: null,
     table: o.table,
+    index: "follow",
     journal: {
       journals: o.journals,
       entry: journalEntry,
@@ -310,24 +311,31 @@ export async function longSearch(
         ready = () =>
           within(
             20_000,
-            d.follower.caughtUp(),
+            d.follower!.caughtUp(),
             () =>
               `the follower did not catch up: ${
-                JSON.stringify(d.follower.lag())
+                JSON.stringify(d.follower!.lag())
               }`,
           );
       } else {
-        const { table, executor, records } = await freshRecords(storage);
-        provisionFtsSearch(executor, `${table}_search`, { prefixes });
-        node = ftsSearch(records, {
-          executor,
-          textOf: said,
-          scope: [l.root],
-          table: `${table}_search`,
-          deadlineMs: 30_000,
-          batch: 5,
+        // Written in the write's own transaction: found by the next read.
+        const d = await durableSearchNode({
+          storage,
+          meter: null,
           cost: null,
+          table: `l${++made}`,
+          index: "inline",
+          journal: null,
+          follow: null,
+          search: {
+            textOf: said,
+            scope: [l.root],
+            table: `l${made}_search`,
+            prefixes,
+            deadlineMs: 30_000,
+          },
         });
+        node = d.node;
       }
       return {
         write: (outputs) =>
@@ -444,10 +452,10 @@ export async function longFill(
       const early = await ask(d.node);
       await within(
         20_000,
-        d.follower.caughtUp(),
+        d.follower!.caughtUp(),
         () =>
           `the follower did not catch up: ${
-            JSON.stringify(d.follower.lag())
+            JSON.stringify(d.follower!.lag())
           }; a search meanwhile answered ${
             JSON.stringify(early).slice(0, 160)
           }`,
@@ -460,24 +468,29 @@ export async function longFill(
     return { named: named.length, runs };
   }
 
-  const options = (textOf: TextOf): FtsSearchOptions => ({
+  const options = (
+    textOf: TextOf,
+    receive: "index" | "pass",
+  ): FtsSearchOptions => ({
     executor,
     textOf,
     scope,
     table: `${table}_search`,
+    receive,
     deadlineMs: 30_000,
     batch: 5,
     cost: null,
   });
   if (kind === "scope") {
     provisionFtsSearch(executor, `${table}_search`, { prefixes: [] });
-    const node = ftsSearch(records, options(jsonTitle));
+    // The node only reads: the index is filled by `backfillFts` below.
+    const node = ftsSearch(records, options(jsonTitle, "pass"));
     if (((await ask(node)) as unknown[]).length !== 0) {
       throw new Error("indexed before its fill");
     }
     let mark: string | null = null;
     do {
-      ({ mark } = await backfillFts(records, options(jsonTitle), {
+      ({ mark } = await backfillFts(records, options(jsonTitle, "pass"), {
         from: mark ?? undefined,
         budget: 7,
       }));
@@ -500,7 +513,7 @@ export async function longFill(
       },
       layer: (below, declared) => {
         provisionFtsSearch(executor, `${table}_search`, { prefixes: [] });
-        return ftsSearch(below, options(declared.textOf));
+        return ftsSearch(below, options(declared.textOf, "index"));
       },
     });
     const declared = await node.declare({
@@ -516,7 +529,10 @@ export async function longFill(
       state = await node.fill(
         declared.key,
         (from) =>
-          backfillFts(records, options(declared.textOf), { from, budget: 7 }),
+          backfillFts(records, options(declared.textOf, "index"), {
+            from,
+            budget: 7,
+          }),
       );
       if (++runs > 500) throw new Error("the fill does not finish");
     } while (state.state === "filling");

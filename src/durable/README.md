@@ -4,7 +4,8 @@
 search index live in one SQLite-backed Cloudflare Durable Object, and what FTS5
 search costs there, measured in `workerd`.
 
-Status: on `feat/search-durable-object` only. Nothing here is released.
+Status: on the search branches only (`feat/search-cost` and those it grew from).
+Nothing here is released.
 
 ## FTS5 in a Durable Object
 
@@ -259,22 +260,55 @@ numbers a Durable Object is billed by, and nothing about what the statement was.
 
 ## The node
 
-`durableSearchNode` composes what [`../OBSERVE.md`](../OBSERVE.md) recommends
-for a single writer, the object itself:
+`durableSearchNode` keeps the records (`SqliteStore`, bytes) and an FTS5 index
+of them in the object's database. `read` answers `?search=` from the index and
+every other locator from the records. How the index is kept is `index`, a
+required choice with no default:
+
+|                             | `index: "inline"`                                     | `index: "follow"`                                           |
+| --------------------------- | ----------------------------------------------------- | ----------------------------------------------------------- |
+| the index is written        | in the same transaction as the records (`indexed`)    | by a follower of the node's journal, after the write        |
+| a write is findable         | by the next read                                      | once the follower has handed it on, moments later           |
+| `journal`, `follow`         | `null`: there is neither                              | required                                                    |
+| `observe`                   | the writer's own: writes through this node, no resume | the journal's: resumable, any writer over the same database |
+| rows written per new record | 6                                                     | 10                                                          |
+| a search during a fill      | (there is no fill: nothing follows)                   | refused, `filling`                                          |
+| `follower`                  | `null`                                                | the follower, with `lag()` and `caughtUp()`                 |
+
+**`"inline"`** is `indexed(new SqliteStore(…))` under one `SaveClient`, with an
+`ftsSearch` around it that only reads (`receive: "pass"`): the records of a
+batch and their words land in one `transactionSync` or not at all. Records the
+store held before the index was there are filled in by `backfillFts`, which is
+the caller's to run.
+
+**`"follow"`** composes what [`../OBSERVE.md`](../OBSERVE.md) recommends for a
+single writer that others follow too:
 
 - `receive` writes through a `SaveClient` over a journalled `SqliteStore`: each
   record and its journal entry in one transaction;
 - `observe` is the journal's (`observeJournal`, resumable), nudged by that
   client's emitter, so a local write is seen at once and the poll is a safety;
-- a follower tails the journal into an FTS5 index (`ftsSearch` over
-  `alreadyKept`) and saves its position in a table of the object, so an object
-  woken after eviction reads the journal from there and does not sweep;
-- `read` answers `?search=` from the index and every other locator from the
-  records; `status` adds the follower's lag.
+- a follower tails the journal into the index (`ftsSearch` over `alreadyKept`)
+  and saves its position in a table of the object, so an object woken after
+  eviction reads the journal from there and does not sweep;
+- `status` adds the follower's lag.
 
-Every knob is required: the journal's layout, entry, retention, page and poll;
-the index's scope, table, `textOf`, prefix lists and deadline; the follower's
-prefix, batch and retry; `meter` and `cost`, each a function or `null`.
+While the follower sweeps (the first time the node runs, and whenever the
+journal let go of entries it had not read), the index is not whole: a search is
+refused in its slot with `filling`, or with `engine` when the sweep is failing,
+and never answered from the part filled so far. A node woken over a journal it
+has followed owes no sweep and answers at once. A search finds a write once the
+follower has handed it on. `follower.caughtUp()` waits for it, but it waits for
+two idle looks of the journal, and with no write to nudge them they come at the
+poll: a long poll makes `caughtUp()` slow, not the index. A pending poll timer
+also keeps the object awake.
+
+Every knob is required: `index`; with `"follow"`, the journal's layout, entry,
+retention, page and poll and the follower's prefix, batch and retry; the index's
+scope, table, `textOf`, prefix lists and deadline; `meter` and `cost`, each a
+function or `null`. The most searches one statement asks about is not a knob
+here: it is what the engine takes
+([A batch that fits the engine](#a-batch-that-fits-the-engine)).
 
 `cost` is told what each read cost, once per read: the index's statements, the
 rows they drained, and the rows they read and wrote as this object's cursors
@@ -285,31 +319,38 @@ its statements. Checked in `workerd`, one read at a time: the meter's rows for a
 read are `cost.rowsRead` plus one row per record the store read for the pages
 (`cost.recordsRead`), and one more per plain locator.
 
-While the follower sweeps (the first time the node runs, and whenever the
-journal let go of entries it had not read), the index is not whole: a search is
-refused in its slot with `filling`, or with `engine` when the sweep is failing,
-and never answered from the part filled so far. A node woken over a journal it
-has followed owes no sweep and answers at once.
+### On a node you already have
 
-A search finds a write once the follower has handed it on, moments after
-`receive` returns. `follower.caughtUp()` waits for it, but it waits for two idle
-looks of the journal, and with no write to nudge them they come at the poll: a
-long poll makes `caughtUp()` slow, not the index. A pending poll timer also
-keeps the object awake.
+`durableSearchNode` owns its composition. An object that already has its own
+executor, store and node keeps them, and mounts the two pieces itself: `indexed`
+where the store is made, `ftsSearch` with `receive: "pass"` around the node.
+[`../search/OPERATING.md`](../search/OPERATING.md#on-a-node-you-already-have)
+has the example. It is checked in `workerd` over an executor whose transaction
+is `ctx.storage.transactionSync(() => fn(executor))` and nothing more
+(`tests/durable/mount.ts`): a batch is one transaction with none inside it, and
+when the index cannot be written the records of the batch are taken back with
+it.
+
+A Durable Object takes a `transactionSync` inside a `transactionSync`, and a
+throw of the outer one takes the inner one's writes back (the suite asks). So an
+executor with no guard of its own joins there; nothing here relies on it,
+because the index writes on the transaction the store opened.
 
 ## Conformance, in `workerd`
 
 `B3ND_WORKERD=<workerd binary> deno test -A src/durable/durable.test.ts` bundles
 `tests/durable/worker.ts` and runs it in `workerd`, objects on a local disk:
 
-| check                                                             | runs                                    | result |
-| ----------------------------------------------------------------- | --------------------------------------- | ------ |
-| `searchConformance`, each read once the follower is caught up     | seeds 1–6, prefix lists `[]`, `[1,2,3]` | pass   |
-| `observeConformance` over the journal, in the object              | seeds 1–4, retention unbounded and 200  | pass   |
-| `observeConformance` from a Worker, through the object's RPC stub | seeds 1–3                               | pass   |
-| a search, a `status`, over the same stub                          | 3                                       | pass   |
-| `cost` of a read against the object's meter, row for row          | 4 reads, prefix lists `[]`, `[1,2,3]`   | pass   |
-| the checks of [Long addresses](#long-addresses), five shapes      | 9 per shape                             | pass   |
+| check                                                                                                                          | runs                                    | result |
+| ------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------- | ------ |
+| `searchConformance`, each read once the follower is caught up                                                                  | seeds 1–6, prefix lists `[]`, `[1,2,3]` | pass   |
+| `observeConformance` over the journal, in the object                                                                           | seeds 1–4, retention unbounded and 200  | pass   |
+| `observeConformance` from a Worker, through the object's RPC stub                                                              | seeds 1–3                               | pass   |
+| a search, a `status`, over the same stub                                                                                       | 3                                       | pass   |
+| `searchConformance`, `index: "inline"`, a write found by the next read                                                         | seeds 1–6, prefix lists `[]`, `[1,2,3]` | pass   |
+| an inline index mounted on an operator's node and executor (`tests/durable/mount.ts`): its checks, a fill, `searchConformance` | seeds 1–3, `[]`, `[1,2,3]`              | pass   |
+| `cost` of a read against the object's meter, row for row                                                                       | 4 reads, prefix lists `[]`, `[1,2,3]`   | pass   |
+| the checks of [Long addresses](#long-addresses), five shapes                                                                   | 9 per shape                             | pass   |
 
 The first run found that a journalled write of more than about 30 records failed
 in the object ("too many SQL variables"): the journal's batched statements bound
@@ -467,20 +508,31 @@ Prefix lists buy time, not rows: the merge they spare happens inside FTS5, which
 
 ### Writes and storage
 
-Rows written per record, one `receive` per record (batches of 200 in brackets):
+Rows written per record, one `receive` per record (batches of 200 in brackets),
+with `tests/durable-measure.ts --phases=fill,writes`:
 
-| mode                                          | new    | rewritten | deleted | database 1× / 5× |
-| --------------------------------------------- | ------ | --------- | ------- | ---------------- |
-| records only                                  | 3 (3)  | 1         | 1       | 4.1 / 20.2 MB    |
-| records and journal                           | 6 (6)  | 4         | 4       | 6.3 / 31.3 MB    |
-| records and FTS5 in the same `receive`        | 6 (6)  | 4         | 3       | 7.0 / 34.7 MB    |
-| journal, follower, FTS5 (`durableSearchNode`) | 10 (9) | 8         | 7       | 9.3 / 45.8 MB    |
-| the same, journal at its retention            | 11     | 9         | 8       |                  |
+| mode                             | new    | rewritten, other words | rewritten, same words | rewritten to no text | deleted | database 1× / 5× |
+| -------------------------------- | ------ | ---------------------- | --------------------- | -------------------- | ------- | ---------------- |
+| records only                     | 3 (3)  | 1                      | 1                     | 1                    | 1       | 4.1 / 20.2 MB    |
+| records and journal              | 6 (6)  | 4                      | 4                     | 4                    | 4       | 6.3 / 31.3 MB    |
+| `index: "inline"`                | 6 (6)  | 4                      | 1                     | 3                    | 3       | 7.0 / 34.7 MB    |
+| `index: "follow"`                | 10 (9) | 8                      | 5                     | 7                    | 7       | 9.3 / 45.8 MB    |
+| follow, journal at its retention | 11     | 9                      |                       |                      | 8       |                  |
 
-The follower's design costs four rows a write more than indexing in the same
-`receive`: three for the journal entry, one for its saved position (once per
-batch it hands on), and one more once the journal is full and each write deletes
-the oldest entry. Writes are billed at a thousand times reads.
+Rows read per record write, beside them: inline 1, 4, 2, 3, 3 in the same order;
+follow 5, 8, 6, 7, 6. With prefix lists `[1,2,3]` every figure above is the same
+and the database is 7.7 / 37.5 MB inline, 9.9 / 48.7 MB following.
+
+- **Rewritten to no text** is a record rewritten to a payload its `textOf` finds
+  nothing in: how an app that deletes by tombstone (`{ "deleted": true }`)
+  writes a delete. The record stays, one row; its words leave the index, two
+  rows; so it costs what a delete costs.
+- **Same words**: a rewrite that leaves a record's words as they were writes
+  nothing to the index, in either mode.
+- **Following** costs four rows a write more than inline: three for the journal
+  entry and one for the follower's saved position (once per batch it hands on),
+  and one more once the journal is full and each write deletes the oldest entry.
+  Writes are billed at a thousand times reads.
 
 ### Memory and cold wake
 

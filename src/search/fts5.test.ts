@@ -84,6 +84,7 @@ async function setup(
     textOf,
     scope,
     table: "t_search",
+    receive: "index",
     deadlineMs: 30_000,
     batch: 40,
     cost: null,
@@ -673,6 +674,7 @@ Deno.test("fts5 - the engine is asked only about records under the search's own 
     textOf: jsonText,
     scope: ["mutable://app/"],
     table: "t_search",
+    receive: "index",
     deadlineMs: 30_000,
     batch: 40,
     cost: null,
@@ -756,6 +758,7 @@ Deno.test("fts5 - one transaction around receive takes back the records when the
       textOf,
       scope: ["mutable://app/"],
       table: "t_search",
+      receive: "index",
       deadlineMs: 30_000,
       batch: 40,
       cost: null,
@@ -1576,6 +1579,67 @@ Deno.test("fts5 - a read of 6, 20 and 40 searches runs batches the engine takes:
         }
       }
     }
+  } finally {
+    db.close();
+  }
+});
+
+// ── Who writes the index ─────────────────────────────────────────────
+
+Deno.test("fts5 - receive is required, with no default: index, or pass when the index is kept elsewhere", async () => {
+  const { db, inner, options } = await setup(jsonText);
+  try {
+    for (const receive of [undefined, null, true, "both", ""]) {
+      assertThrows(
+        () =>
+          ftsSearch(
+            inner,
+            { ...options, receive } as unknown as FtsSearchOptions,
+          ),
+        Error,
+        "ftsSearch: receive is required",
+        String(receive),
+      );
+    }
+    const count = () =>
+      (db.prepare(`SELECT count(*) AS n FROM "t_search_docs"`).get() as {
+        n: number;
+      }).n;
+    // "pass": the record goes to the node behind, and the index is not
+    // touched. It is somebody else's to keep.
+    const reader = ftsSearch(inner, { ...options, receive: "pass" });
+    const [kept] = await reader.receive([
+      ["mutable://app/notes/1", { title: "Ana dentist" }],
+    ]);
+    assertEquals(kept.accepted, true);
+    assertEquals(count(), 0);
+    assertEquals(
+      (await reader.read(["mutable://app/notes/1"]))[0][1],
+      { title: "Ana dentist" },
+    );
+    assertEquals(
+      (await reader.read(["mutable://app/notes/{id}?search=dent"]))[0][1],
+      [],
+    );
+    assert(
+      String((await reader.status()).details?.search).includes(
+        "receive writes no index",
+      ),
+    );
+    // "index": this node indexes what the node behind accepted.
+    const writer = ftsSearch(inner, { ...options, receive: "index" });
+    await writer.receive([
+      ["mutable://app/notes/1", { title: "Ana dentist" }],
+    ]);
+    assertEquals(count(), 1);
+    // And the node that only reads finds it: they share the index.
+    assertEquals(
+      (await reader.read(["mutable://app/notes/{id}?search=dent"]))[0][1],
+      ["mutable://app/notes/1"],
+    );
+    // backfillFts does not read the choice.
+    const { receive: _receive, ...without } = options;
+    await backfillFts(inner, without);
   } finally {
     db.close();
   }

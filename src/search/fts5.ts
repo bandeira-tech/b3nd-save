@@ -10,18 +10,23 @@
  *       textOf: jsonText,
  *       scope: ["mutable://app/orgs/"],
  *       table: "notes_search",
+ *       receive: "index",
  *       deadlineMs: 2_000,
  *       batch: 40,
  *       cost: null,
  *     });
  *     await node.read(["mutable://app/orgs/acme/{account}/notes/{id}?search=dent&limit=20"]);
  *
- * `receive` passes everything to the node behind, then indexes what it
- * accepted under `scope`. The text comes from `textOf`, the protocol's
- * word on what a record says; nothing here reads a payload any other way.
- * A record whose text is null, or holds no words, is taken out of the
- * index, and so is a deleted one (`[uri, null]`). `read` answers search
- * locators and passes every other locator through.
+ * `receive` passes everything to the node behind. With `receive:
+ * "index"` it then indexes what the node behind accepted under `scope`;
+ * with `receive: "pass"` it writes nothing, and the index is kept
+ * elsewhere: by `indexed(store)` in the store's own transaction
+ * (`./indexed.ts`), or by a follower through another node. The choice is
+ * required. The text comes from `textOf`, the protocol's word on what a
+ * record says; nothing here reads a payload any other way. A record whose
+ * text is null, or holds no words, is taken out of the index, and so is a
+ * deleted one (`[uri, null]`). `read` answers search locators and passes
+ * every other locator through.
  *
  * FTS5 only finds candidates. Every candidate is checked against
  * `matchesWords` before it is answered, so the answer is what `text.ts`
@@ -57,8 +62,11 @@
  *
  * ## One transaction
  *
- * `receive` writes the index after the node behind has kept the records,
- * in a transaction of its own, and throws when the index cannot follow.
+ * With `receive: "index"`, `receive` writes the index after the node
+ * behind has kept the records, in a transaction of its own, and throws
+ * when the index cannot follow. (`indexed(store)` is the other way: the
+ * index is written inside the store's own transaction, and there is
+ * nothing to wrap.)
  * The seam to SQLite runs a transaction around synchronous work only, and
  * the node behind answers `receive` with a promise, so this node cannot
  * hold one transaction across both. Whoever owns the database can: wrap
@@ -606,7 +614,8 @@ function root(entry: string, who: string): Root {
   };
 }
 
-export interface FtsSearchOptions {
+/** The index itself: where it lives, what it holds. */
+export interface FtsIndexOptions {
   /** The database the index lives in; it may be the one the records live in. */
   executor: SqliteExecutor;
   /** What a record says, as its protocol reads it. */
@@ -621,6 +630,23 @@ export interface FtsSearchOptions {
   scope: string[];
   /** Name the index's tables start with (see `ftsSearchSchema`). */
   table: string;
+}
+
+export interface FtsSearchOptions extends FtsIndexOptions {
+  /**
+   * What `receive` does with the index. Required: there is no default.
+   *
+   *   - `"index"`: pass the outputs to the node behind, then index what it
+   *     accepted, in a transaction of this node's own, after the store's
+   *     (see "One transaction").
+   *   - `"pass"`: pass them to the node behind and write nothing. The
+   *     index is kept elsewhere: by `indexed(store)`, inside the store's
+   *     own transaction (`./indexed.ts`), or by a follower through another
+   *     node. A node that only reads the index says so.
+   *
+   * `backfillFts` does not read it.
+   */
+  receive: "index" | "pass";
   /**
    * The most milliseconds a read of `ftsSearch` may take, its statements
    * and its rows together. Required. Past it each search not yet answered
@@ -665,9 +691,10 @@ interface Held {
 
 /**
  * The index's two tables, and the one way anything is written to them, so
- * that `receive` and `backfillFts` index a record alike.
+ * that `receive`, `backfillFts` and `indexed` index a record alike. Not
+ * part of the package's surface: `./indexed.ts` writes through it.
  */
-function openIndex(options: FtsSearchOptions, who: string) {
+export function openIndex(options: FtsIndexOptions, who: string) {
   const { executor, textOf, scope } = options;
   if (!executor) throw new Error(`${who}: executor is required`);
   if (typeof textOf !== "function") {
@@ -725,10 +752,15 @@ function openIndex(options: FtsSearchOptions, who: string) {
   /**
    * Write changes in one transaction. A change that leaves a record's words
    * as they were writes nothing. `held` says what the index already holds
-   * for some of the URIs (absent from it: ask; `null`: nothing).
+   * for some of the URIs (absent from it: ask; `null`: nothing). `within`
+   * is a transaction already open, to write in: then none is opened here.
    */
-  function apply(changes: Change[], held?: Map<string, Held | null>): void {
-    executor.transaction((tx) => {
+  function apply(
+    changes: Change[],
+    held?: Map<string, Held | null>,
+    within?: SqliteExecutor,
+  ): void {
+    const write = (tx: SqliteExecutor) => {
       for (const { uri, words: next } of changes) {
         const found = held?.has(uri)
           ? held.get(uri) ?? undefined
@@ -762,7 +794,9 @@ function openIndex(options: FtsSearchOptions, who: string) {
           );
         }
       }
-    });
+    };
+    if (within === undefined) executor.transaction(write);
+    else write(within);
   }
 
   let codePointOrder: boolean | undefined;
@@ -929,6 +963,14 @@ export function gatedFtsSearch(
   const index = openIndex(options, "ftsSearch");
   const deadlineMs = checkDeadline(options.deadlineMs, "ftsSearch");
   const cost = checkCost(options.cost, "ftsSearch");
+  if (options.receive !== "index" && options.receive !== "pass") {
+    throw new Error(
+      `ftsSearch: receive is required: "index" (this node indexes what the node behind accepted) or "pass" (the index is kept elsewhere); got ${
+        String(options.receive)
+      }`,
+    );
+  }
+  const indexes = options.receive === "index";
   const { executor, scope, t, covers, changeFor, apply, ordersByCodePoint } =
     index;
   const { prefixSizes } = readVocabulary(executor, t, "ftsSearch");
@@ -1463,6 +1505,8 @@ export function gatedFtsSearch(
   return {
     async receive(outputs): Promise<ReceiveResult[]> {
       const results = await inner.receive(outputs);
+      // `receive: "pass"`: the index is kept elsewhere; nothing to write.
+      if (!indexes) return results;
       const changes: Change[] = [];
       outputs.forEach(([uri, payload], i) => {
         if (!results[i]?.accepted || !covers(uri)) return;
@@ -1542,7 +1586,11 @@ export function gatedFtsSearch(
           ...(status.details ?? {}),
           search: `read takes ?search= under ${
             scope.join(", ")
-          }, answered from an FTS5 index, in URI order or x-order=relevance`,
+          }, answered from an FTS5 index, in URI order or x-order=relevance; receive ${
+            indexes
+              ? "indexes what the node behind accepted"
+              : "writes no index"
+          }`,
         },
       };
     },
@@ -1592,7 +1640,7 @@ export interface BackfillResult {
  */
 export async function backfillFts(
   inner: ProtocolInterfaceNode,
-  options: FtsSearchOptions,
+  options: FtsIndexOptions,
   run: BackfillRun = {},
 ): Promise<BackfillResult> {
   const index = openIndex(options, "backfillFts");

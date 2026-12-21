@@ -74,10 +74,12 @@ Each of these answers searches and nothing else, all held to the same check
   every `batch` locators (`batch` is required: the most terms the engine takes
   in one compound `SELECT`, 5 in a Durable Object). `deadlineMs` is required,
   and is kept between statements (the SQLite seam is synchronous: a statement
-  running is not stopped, none starts past it). `backfillFts` fills an index
-  from what the node already holds, a budget at a time, reading only what its
-  scope's templates can name. An index made by another layout is refused, not
-  searched.
+  running is not stopped, none starts past it). Who writes the index is said at
+  the mount (`receive`): this node, after the store has kept the records; or the
+  store itself, in the same transaction as the records (`indexed`); or a
+  follower. `backfillFts` fills an index from what the node already holds, a
+  budget at a time, reading only what its scope's templates can name. An index
+  made by another layout is refused, not searched.
 - **postings** (`indexing` + `postingSearch`, `postings.ts`,
   `posting-search.ts`): an index kept as plain outputs under a root of its own,
   read by seeking through posting lists over ordered keys. It runs on any store

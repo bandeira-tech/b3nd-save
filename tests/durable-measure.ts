@@ -6,8 +6,8 @@
  *     B3ND_WORKERD=/path/to/workerd deno run -A tests/durable-measure.ts \
  *       [--scales=1,5] [--places=2,5,20] [--deadlines=300,500,2000] \
  *       [--typists=1,4] [--runs=3] [--json=<file>] [--wait-while=<pattern>] \
- *       [--phases=fill,writes,typing,memory,wake,explain,rows] \
- *       [--modes=plain,journal,inline,follow]
+ *       [--phases=fill,writes,typing,memory,wake,explain,rows,amid] \
+ *       [--modes=plain,journal,inline,follow] [--saves=40]
  *
  * The fixture (`tests/durable/fixture.ts`): 20 places, each holding 400
  * records at scale 1 (notes, tasks, contacts, events, bookmarks; 8,000 in
@@ -38,6 +38,14 @@
  * that length costs. Rows do not depend on the machine's load, and the
  * index holds the same rows whoever keeps it, so this phase reads the
  * `inline` objects (`--modes=inline` fills only those).
+ *
+ * `--phases=amid` is writes landing during searches: four typists search
+ * every place while one note is saved again every 500 ms (`--saves` of
+ * them a run), for each way of keeping the index. Per run it reports the
+ * rows each search read (its own, from the node's `cost`, whatever else
+ * ran beside it), the rows each save read and wrote, the searches' times,
+ * and how long after a save began a search first found it. A run of the
+ * same typists with no saves stands beside it.
  *
  * `--wait-while=<pattern>`: before each timed step, wait while a process
  * matching `pattern` runs (polled every 60 s, at most 90 minutes), so a
@@ -76,6 +84,8 @@ const PHASES = new Set(
 const MODES = new Set(
   flag("modes", "plain,journal,inline,follow").split(","),
 );
+const SAVES = Number(flag("saves", "40"));
+const SAVE_EVERY_MS = 500;
 const SEED = 1;
 const DEBOUNCE_MS = 250;
 const LIMIT = 5;
@@ -176,6 +186,21 @@ interface Search {
   rowsRead: number;
   rowsWritten: number;
   statements: number;
+  /** The read's own cost, as the node counted it. */
+  cost: {
+    rowsRead: number | null;
+    recordsRead: number;
+    statements: number;
+    statementsRefused: number;
+  } | null;
+}
+
+interface Saved {
+  saveMs: number;
+  findableMs: number;
+  afterSaveMs: number;
+  looks: number;
+  looksRowsRead: number;
 }
 
 interface Baseline {
@@ -519,6 +544,152 @@ try {
         }
       }
       out.wake = wake;
+    }
+
+    // Writes landing during searches: four typists over the most places,
+    // and one note saved again every half second.
+    if (PHASES.has("amid")) {
+      const amid: Record<string, unknown>[] = [];
+      const places = Math.max(...PLACE_COUNTS);
+      const typists = 4;
+      const note = `${placeRoot(0)}notes/n000000`;
+      for (const mode of ["inline", "follow"]) {
+        if (!MODES.has(mode)) continue;
+        for (const prefixes of Object.keys(PREFIXES)) {
+          const object = name(mode, scale, prefixes);
+          for (const saving of [false, true]) {
+            const runs: Record<string, number>[] = [];
+            let state = "";
+            for (let run = 0; run < RUNS; run++) {
+              state = await quiet();
+              const at = load();
+              await call(rt, object, "totals", { reset: true });
+              let stop = false;
+              const seen: Search[] = [];
+              const wall: number[] = [];
+              const typing = Promise.all(
+                Array.from({ length: typists }, async (_, t) => {
+                  const r = prng(SEED * 7919 + run * 104729 + t * 31);
+                  while (!stop) {
+                    for (const query of Object.values(queries())) {
+                      for (const typed of debounced(query, r)) {
+                        if (stop) return;
+                        const t0 = performance.now();
+                        const got = await call<Search>(rt, object, "search", {
+                          locators: locators(places, typed),
+                          deadlineMs: 2_000,
+                        });
+                        wall.push(performance.now() - t0);
+                        seen.push(got);
+                      }
+                    }
+                  }
+                }),
+              );
+              const saves: Saved[] = [];
+              const began = performance.now();
+              for (let k = 0; k < SAVES; k++) {
+                const due = began + k * SAVE_EVERY_MS;
+                const wait = due - performance.now();
+                if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+                if (!saving) continue;
+                // A word no other record holds, so only this save's text
+                // is found by it.
+                const token = `tok${scale}x${run}x${k}x${
+                  crypto.randomUUID().slice(0, 6)
+                }`;
+                saves.push(
+                  await call<Saved>(rt, object, "saveAndFind", {
+                    uri: note,
+                    value: {
+                      title: `draft ${k}`,
+                      body: `edited again ${token} and again`,
+                      updated: "2026-01-01",
+                    },
+                    locator: `${
+                      placeRoot(0)
+                    }{kind}/{id}?search=${token}&limit=1`,
+                    deadlineMs: 2_000,
+                    giveUpMs: 10_000,
+                  }),
+                );
+              }
+              const lasted = performance.now() - began;
+              stop = true;
+              await typing;
+              // Past the last save's being handed on, so its rows count.
+              await call(rt, object, "settle", {});
+              const total = await call<
+                { rowsRead: number; rowsWritten: number }
+              >(rt, object, "totals", { reset: true });
+              const own = (s: Search) =>
+                (s.cost?.rowsRead ?? 0) + (s.cost?.recordsRead ?? 0);
+              const searched = seen.reduce((a, s) => a + own(s), 0);
+              const looked = saves.reduce((a, s) => a + s.looksRowsRead, 0);
+              runs.push({
+                searches: seen.length,
+                perSecond: seen.length / (lasted / 1000),
+                rowsReadPerSearch: mean(seen.map(own)),
+                p50: quantile(seen.map((s) => s.ms), 0.5),
+                p95: quantile(seen.map((s) => s.ms), 0.95),
+                wallP50: quantile(wall, 0.5),
+                wallP95: quantile(wall, 0.95),
+                late: seen.filter((s) => s.late > 0).length,
+                refused: seen.reduce(
+                  (a, s) => a + (s.cost?.statementsRefused ?? 0),
+                  0,
+                ),
+                saves: saves.length,
+                rowsWrittenPerSave: saves.length
+                  ? total.rowsWritten / saves.length
+                  : 0,
+                rowsReadPerSave: saves.length
+                  ? (total.rowsRead - searched - looked) / saves.length
+                  : 0,
+                saveP50: quantile(saves.map((s) => s.saveMs), 0.5),
+                saveP95: quantile(saves.map((s) => s.saveMs), 0.95),
+                findableP50: quantile(saves.map((s) => s.findableMs), 0.5),
+                findableP95: quantile(saves.map((s) => s.findableMs), 0.95),
+                findableMax: Math.max(0, ...saves.map((s) => s.findableMs)),
+                looks: saves.length ? mean(saves.map((s) => s.looks)) : 0,
+                load1: Number(at.split(" ")[0]),
+              });
+            }
+            const pick = (k: string) => median(runs.map((x) => x[k]));
+            const row = {
+              scale,
+              mode,
+              prefixes,
+              places,
+              typists,
+              saving,
+              searches: pick("searches"),
+              perSecond: r1(pick("perSecond")),
+              rowsReadPerSearch: r1(pick("rowsReadPerSearch")),
+              p50: r1(pick("p50")),
+              p95: r1(pick("p95")),
+              wallP50: r1(pick("wallP50")),
+              wallP95: r1(pick("wallP95")),
+              late: pick("late"),
+              refused: pick("refused"),
+              saves: pick("saves"),
+              rowsWrittenPerSave: r1(pick("rowsWrittenPerSave")),
+              rowsReadPerSave: r1(pick("rowsReadPerSave")),
+              saveP50: r1(pick("saveP50")),
+              saveP95: r1(pick("saveP95")),
+              findableP50: r1(pick("findableP50")),
+              findableP95: r1(pick("findableP95")),
+              findableMax: r1(pick("findableMax")),
+              looks: r1(pick("looks")),
+              load: runs.map((x) => x.load1),
+              machine: state,
+            };
+            amid.push(row);
+            console.log("amid", JSON.stringify(row));
+          }
+        }
+      }
+      out.amid = amid;
     }
 
     // Rows per keystroke, by how many letters are typed: one search per

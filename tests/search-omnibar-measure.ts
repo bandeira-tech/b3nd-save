@@ -513,6 +513,7 @@ for (
     textOf,
     scope: [ORG],
     table,
+    receive: "index" as const,
     deadlineMs: 60_000,
     batch: 40,
     cost: null,
