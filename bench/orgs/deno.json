@@ -1,0 +1,32 @@
+{
+  "tasks": {
+    "orgs": "deno run -A driver.ts",
+    "check": "deno check driver.ts host.ts hosts.ts world.ts report.ts ceiling.ts",
+    "vendor": "deno task core && deno task move",
+    "core": "mkdir -p .cache/b3nd-core && git -C ../../../b3nd-core-read-failure archive feat/rig-read-failure mod.ts src ':(exclude)*.test.ts' | tar -x -C .cache/b3nd-core",
+    "move": "mkdir -p .cache/b3nd-move && git -C ../../../b3nd-move-nested-large archive fix/nested-bytes-large-lists src ':(exclude)*.test.ts' | tar -x -C .cache/b3nd-move"
+  },
+  "imports": {
+    "@bandeira-tech/b3nd-core": "./.cache/b3nd-core/mod.ts",
+    "@bandeira-tech/b3nd-core/types": "./.cache/b3nd-core/src/types/types.ts",
+    "@bandeira-tech/b3nd-core/rig": "./.cache/b3nd-core/src/rig/mod.ts",
+    "@bandeira-tech/b3nd-core/hash": "./.cache/b3nd-core/src/hash/hash.ts",
+    "@bandeira-tech/b3nd-core/network": "./.cache/b3nd-core/src/network/mod.ts",
+    "@bandeira-tech/b3nd-core/encoding": "./.cache/b3nd-core/src/encoding/encoding.ts",
+    "@bandeira-tech/b3nd-core/client-console": "./.cache/b3nd-core/src/client-console/mod.ts",
+    "@std/encoding": "jsr:@std/encoding@^1.0.10",
+    "@db/sqlite": "jsr:@db/sqlite@0.12",
+    "canonicalize": "npm:canonicalize@2.0.0",
+    "b3nd-move/": "./.cache/b3nd-move/src/"
+  },
+  "exclude": [".cache/", "results/"],
+  "lint": {
+    "rules": {
+      "exclude": ["require-await", "no-import-prefix", "no-unversioned-import"]
+    }
+  },
+  "compilerOptions": {
+    "strict": true,
+    "lib": ["ES2020", "DOM", "DOM.Iterable", "deno.ns"]
+  }
+}
