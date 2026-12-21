@@ -1644,3 +1644,24 @@ Deno.test("fts5 - receive is required, with no default: index, or pass when the 
     db.close();
   }
 });
+
+Deno.test("fts5 - a limit of any size is answered: the first round is sized from it, up to a cap", async () => {
+  const { db, node } = await setup(jsonText);
+  try {
+    const records: Output[] = Array.from({ length: 40 }, (_, i) => [
+      `mutable://app/n/${String(i).padStart(2, "0")}`,
+      { title: i % 2 ? "Ana dentist" : "Ana zed" },
+    ]);
+    await node.receive(records);
+    const want = records.filter((_, i) => i % 2).map(([uri]) => uri);
+    for (const limit of ["1", "5", "20", "5000", "10000000000000000000"]) {
+      const [[, answer]] = await node.read([
+        `mutable://app/n/{id}?search=dent&limit=${limit}`,
+      ]);
+      const page = (answer as unknown[]).slice(0, -1);
+      assertEquals(page, want.slice(0, Math.min(Number(limit), want.length)));
+    }
+  } finally {
+    db.close();
+  }
+});

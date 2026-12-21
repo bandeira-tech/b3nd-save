@@ -326,8 +326,16 @@ const FIRST_ROUND = 16;
  * engine runs out, and the sum does not depend on where they began.
  */
 function firstRound(want: number): number {
-  return Number.isFinite(want) ? want : FIRST_ROUND;
+  // Never more than the rounds grow to anyway: a `limit` of any size
+  // starts here and doubles, and its number is never written into SQL.
+  return Number.isFinite(want) ? Math.min(want, FIRST_ROUND_MOST) : FIRST_ROUND;
 }
+
+/**
+ * The most a first round asks for, whatever the `limit`: a page larger
+ * than this is filled by the rounds that follow, each twice the last.
+ */
+const FIRST_ROUND_MOST = 4096;
 
 /** Records walked per candidate asked of the engine, in each round. */
 const WALK_RATIO = 3;
