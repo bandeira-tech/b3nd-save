@@ -3,19 +3,22 @@
  * An FTS5 index written inside the store's own transaction.
  *
  *     const sqlite = new SqliteStore("t", executor);
- *     provisionFtsSearch(executor, "t_search", { prefixes: [] });
+ *     provisionFtsSearch(executor, "t_search", { prefixes: [], times: false });
  *     const store = indexed(sqlite, {
  *       executor,
  *       payload: (record) => record.payload,   // BYTES_ENTITY
  *       textOf,
+ *       timeOf: null,              // or the protocol's time, with times: true
  *       scope: ["mutable://app/"],
  *       table: "t_search",
  *     });
  *     const records = new SaveClient(mapToBytes, BYTES_ENTITY, store);
  *     const node = ftsSearch(records, {
- *       executor, textOf, scope: ["mutable://app/"], table: "t_search",
+ *       executor, textOf, timeOf: null, scope: ["mutable://app/"],
+ *       table: "t_search",
  *       receive: "pass",           // the index is written below, by the store
  *       deadlineMs: 2_000,
+ *       batch: 40,
  *       cost: null,
  *     });
  *
@@ -25,7 +28,8 @@
  * It wraps the store, as `journalled` does, and its `write` is the
  * store's write and the index's in ONE transaction, the store's own: the
  * records of a batch, whatever else the batch holds, and their words land
- * together or not at all. A write is found by the next search, and
+ * together or not at all; in an index that keeps times (`times: true`),
+ * each record's time with them, in the same row. A write is found by the next search, and
  * nothing follows the store: no journal, no follower, no position kept.
  *
  * ## Mounting it on a node that is already there

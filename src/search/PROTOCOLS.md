@@ -138,10 +138,13 @@ whose key is the distance from a moment the locator carries (see
 Do not fall back on a written-at time. If a store does keep one and a protocol
 wants it, the caller passes a `TimeOf` that reads it, explicitly.
 
-A search node that keeps an index (Elasticsearch, Neo4j) stores the time it got
-from `TimeOf` when the record was written, as it stores the words. Records
-indexed before it had a `TimeOf`, or under another one, keep the time they had
-(or none) until they are written again or backfilled.
+A search node that keeps an index (Elasticsearch, Neo4j, FTS5) stores the time
+it got from `TimeOf` when the record was written, as it stores the words.
+Records indexed under another `TimeOf` keep the time they had until they are
+written again or backfilled. On Elasticsearch and Neo4j, so do records indexed
+before the node had one: they are answered as records with no time. An FTS5
+index made without times refuses `x-order=recent` instead, until it is made
+again and filled (see [`OPERATING.md`](OPERATING.md#latest-first)).
 
 ## A search's answer, or its refusal
 

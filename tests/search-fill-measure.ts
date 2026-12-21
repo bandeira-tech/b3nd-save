@@ -260,6 +260,8 @@ if (ONLY.includes("fts5")) {
   const opts = (d: Interpreted) => ({
     executor,
     textOf: d.textOf,
+    // No time is kept here: the fill measured is the words'.
+    timeOf: null,
     scope: scopeOf(d),
     table: `fill_${d.declaration.name.replace(/\W/g, "_")}`,
     receive: "index" as const,
@@ -268,7 +270,10 @@ if (ONLY.includes("fts5")) {
     cost: null,
   });
   for (const d of declared) {
-    provisionFtsSearch(executor, opts(d).table, { prefixes: [1, 2, 3] });
+    provisionFtsSearch(executor, opts(d).table, {
+      prefixes: [1, 2, 3],
+      times: false,
+    });
   }
   for (const d of earlier) {
     await fill((from) => backfillFts(store, opts(d), { from, budget: BUDGET }));

@@ -6,10 +6,12 @@
  *
  * Routes (POST, JSON in and out):
  *
- *   - `/conformance/search` `{ seed, prefixes, mode }`: `searchConformance`
- *     in a Durable Object, over the node's `receive` and `read`. `mode` is
- *     how the index is kept: `inline`, a write found by the next read, or
- *     `follow`, each read once the follower is caught up.
+ *   - `/conformance/search` `{ seed, prefixes, mode, times }`:
+ *     `searchConformance` in a Durable Object, over the node's `receive`
+ *     and `read`. `mode` is how the index is kept: `inline`, a write found
+ *     by the next read, or `follow`, each read once the follower is caught
+ *     up. With `times` the node is given the check's `timeOf` and must
+ *     answer `x-order=recent`; without, it has none and must refuse it.
  *   - `/conformance/mount` `{ check, seed, prefixes }`: the checks of
  *     `mount.ts`, an inline index mounted on an operator's own node and
  *     executor (`check`: `node`, `fill`, `conformance`).
@@ -22,8 +24,10 @@
  *     without (a measure, not a check).
  *   - `/conformance/observe` `{ seed, rounds, uris, retain }`:
  *     `observeConformance` over the node's journal, in the object.
- *   - `/conformance/cost` `{ prefixes }`: what `cost` is told of each of
- *     a few reads, beside what the object's meter counted during it.
+ *   - `/conformance/cost` `{ prefixes, mode }`: what `cost` is told of
+ *     each of a few reads, `x-order=recent` among them, beside what the
+ *     object's meter counted during it, with the index kept as `mode`
+ *     says.
  *   - `/conformance/rpc` `{ seed, rounds, uris }`: the same check from the
  *     Worker, through the object's RPC stub: `receive`, `read` and
  *     `observe` cross the Durable Object boundary.
@@ -113,7 +117,7 @@ function watched(ctx) {
  * in the write's own transaction (`inline`), or by a follower of the
  * node's journal (`follow`).
  */
-function fresh(storage, textOf, prefixes, poll, mode) {
+function fresh(storage, textOf, timeOf, prefixes, poll, mode) {
   const n = ++made;
   const following = mode === "follow";
   if (!following && mode !== "inline") throw new Error(`no mode: ${mode}`);
@@ -135,6 +139,7 @@ function fresh(storage, textOf, prefixes, poll, mode) {
       : null,
     search: {
       textOf,
+      timeOf,
       scope: [APP],
       table: `c${n}_search`,
       prefixes,
@@ -156,12 +161,19 @@ async function put(node, changes) {
 
 /** Runs the checks inside one object, over its own database. */
 export class Conformance extends DurableObject {
-  async search({ seed, prefixes, mode }) {
+  async search({ seed, prefixes, mode, times }) {
     const nodes = [];
     const { storage, refused } = watched(this.ctx);
     try {
-      const report = await searchConformance(async (textOf) => {
-        const d = await fresh(storage, textOf, prefixes, 5, mode);
+      const report = await searchConformance(async (textOf, timeOf) => {
+        const d = await fresh(
+          storage,
+          textOf,
+          times ? timeOf : null,
+          prefixes,
+          5,
+          mode,
+        );
         nodes.push(d);
         return {
           // The node keeps bytes: values are written as JSON, as the
@@ -185,7 +197,11 @@ export class Conformance extends DurableObject {
             return d.node.read(locators);
           },
         };
-      }, { seed, globs: true, orders: ["relevance"] });
+      }, {
+        seed,
+        globs: true,
+        orders: times ? ["relevance", "recent"] : ["relevance"],
+      });
       return { ok: true, ...report, refused };
     } catch (e) {
       return { ok: false, error: String(e?.stack ?? e) };
@@ -217,6 +233,7 @@ export class Conformance extends DurableObject {
           },
           search: {
             textOf: (_uri, payload) => text(payload),
+            timeOf: null,
             scope: [APP],
             table: `o${n}_search`,
             prefixes: [],
@@ -247,8 +264,14 @@ export class Conformance extends DurableObject {
    * What `cost` is told of each read, beside what this object's meter
    * counted while the read ran. One read at a time, nothing else going:
    * then the meter's count is the read's, and the two can be compared.
+   * `mode` is how the index is kept (`inline` or `follow`). The index
+   * keeps times, and the last reads ask `x-order=recent`: with a limit
+   * (the engine's side and the walk of the time index), and without (the
+   * engine's side alone).
    */
-  async cost({ prefixes }) {
+  async cost({ prefixes, mode }) {
+    const following = mode === "follow";
+    if (!following && mode !== "inline") throw new Error(`no mode: ${mode}`);
     const n = ++made;
     const metered = { rowsRead: 0, rowsWritten: 0, statements: 0 };
     const told = [];
@@ -264,23 +287,31 @@ export class Conformance extends DurableObject {
         },
         cost: (cost) => told.push(cost),
         table: `k${n}`,
-        index: "follow",
-        journal: {
-          journals: JOURNALS,
-          entry: journalEntry,
-          changeOf,
-          retain: 1_000_000,
-          limit: 64,
-          poll: 5,
-        },
+        index: mode,
+        journal: following
+          ? {
+            journals: JOURNALS,
+            entry: journalEntry,
+            changeOf,
+            retain: 1_000_000,
+            limit: 64,
+            poll: 5,
+          }
+          : null,
         search: {
           textOf: (_uri, payload) => text(payload),
+          // The number a record's URI ends with, later for a higher one;
+          // every fifth record has no time.
+          timeOf: (uri) => {
+            const i = Number(uri.slice(uri.lastIndexOf("/") + 1));
+            return i % 5 === 4 ? null : 1_000 + i;
+          },
           scope: [APP],
           table: `k${n}_search`,
           prefixes,
           deadlineMs: 30_000,
         },
-        follow: { prefix: APP, batch: 16, retry: 50 },
+        follow: following ? { prefix: APP, batch: 16, retry: 50 } : null,
       });
       const outputs = [];
       for (const folder of ["a", "b", "c"]) {
@@ -294,7 +325,7 @@ export class Conformance extends DurableObject {
       for (let at = 0; at < outputs.length; at += 20) {
         await put(d.node, outputs.slice(at, at + 20));
       }
-      await d.follower.caughtUp();
+      await d.follower?.caughtUp();
       const at = (folder, query) => `${APP}cost/${folder}/{id}?search=${query}`;
       const reads = [
         [at("a", "dent&limit=5"), at("b", "dent&limit=5"), at("c", "an")],
@@ -309,13 +340,30 @@ export class Conformance extends DurableObject {
           at("b", "q"),
         ],
         [at("a", "ana%20dent&x-order=relevance&limit=4&format=records")],
+        // Latest first: a word every record holds, done by the walk of the
+        // time index; a rarer one beside it, in the same read.
+        [
+          at("a", "an&x-order=recent&limit=5&format=records"),
+          at("b", "dent&x-order=recent&limit=5"),
+        ],
+        // No limit: every match, from the engine's side alone.
+        [at("c", "zed&x-order=recent&format=records")],
       ];
       const out = [];
       for (const locators of reads) {
         told.length = 0;
         metered.rowsRead = metered.rowsWritten = metered.statements = 0;
-        await d.node.read(locators);
+        const answers = await d.node.read(locators);
         out.push({
+          // The URIs each search answered, in the order it answered them
+          // (a page with a limit ends with its cursor slot, left out).
+          answered: answers.map(([, slot]) =>
+            Array.isArray(slot)
+              ? slot.filter((row) =>
+                typeof row === "string" || row[1] instanceof Uint8Array
+              ).map((row) => typeof row === "string" ? row : row[0])
+              : null
+          ),
           plain: locators.filter((l) => !l.includes("?")).length,
           meter: { ...metered },
           told: told.length,
@@ -351,6 +399,7 @@ export class Conformance extends DurableObject {
       follow: null,
       search: {
         textOf: (_uri, payload) => text(payload),
+        timeOf: null,
         scope: [APP],
         table: `i${n}_search`,
         prefixes,
@@ -535,6 +584,7 @@ export class Conformance extends DurableObject {
         },
         search: {
           textOf: (_uri, payload) => text(payload),
+          timeOf: null,
           scope: [APP],
           table: `b${n}_search`,
           prefixes,
@@ -698,6 +748,7 @@ export class Node extends DurableObject {
       },
       search: {
         textOf: (_uri, payload) => text(payload),
+        timeOf: null,
         scope: [APP],
         table: "n_search",
         prefixes: [],

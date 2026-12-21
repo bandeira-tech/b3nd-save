@@ -17,8 +17,9 @@ and `fts5vocab(…, 'row')` over it. The tokenizer folds `ã`, `ç`, `é`, `ï` 
 is found by `sao*`, `coração` by `corac*`), prefix queries and contentless
 deletes work, and `searchConformance` passes in the object (below). Also seen
 there: `sqlite_version()` and `PRAGMA compile_options` are not authorized; a
-statement may bind at most 100 values; a `LIKE` pattern longer than 50 bytes is
-refused; a compound `SELECT` of more than 5 terms is refused.
+statement may bind at most 100 values; a `LIKE` pattern longer than about 50
+bytes is refused; a compound `SELECT` of more than 5 terms is refused (see
+[what is not proven](#what-is-not-proven)).
 
 **In production, Cloudflare's documentation says so, and nothing here has
 checked it.** The SQL storage API page lists "FTS5 module for full-text search
@@ -306,11 +307,21 @@ two idle looks of the journal, and with no write to nudge them they come at the
 poll: a long poll makes `caughtUp()` slow, not the index. A pending poll timer
 also keeps the object awake.
 
+`search.timeOf` is the protocol's time of a record, or `null` for none. With
+one, the index is made to keep times and `read` answers `x-order=recent`
+([by order](#by-order)); with `null`, `recent` is refused. An object whose index
+was made before it had a `timeOf` keeps that index as it is: it answers in URI
+order and by `relevance`, refuses `recent`, and says so in `status()`. To have
+`recent` there, drop the index's tables (`{table}_docs`, `_fts`, `_vocab`,
+`_layout`) and the follower's saved position (`{table}_follow`) before the node
+is built; the node makes the index anew and the follower fills it from the
+records.
+
 Every knob is required: `index`; with `"follow"`, the journal's layout, entry,
 retention, page and poll and the follower's prefix, batch and retry; the index's
-scope, table, `textOf`, prefix lists and deadline; `meter` and `cost`, each a
-function or `null`. The most searches one statement asks about is not a knob
-here: it is what the engine takes
+scope, table, `textOf`, `timeOf`, prefix lists and deadline; `meter` and `cost`,
+each a function or `null`. The most searches one statement asks about is not a
+knob here: it is what the engine takes
 ([A batch that fits the engine](#a-batch-that-fits-the-engine)).
 
 `cost` is told what each read cost, once per read: the index's statements, the
@@ -365,6 +376,7 @@ What it checks there:
 | check                                                                                                                          | runs                                    | result |
 | ------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------- | ------ |
 | `searchConformance`, each read once the follower is caught up                                                                  | seeds 1–6, prefix lists `[]`, `[1,2,3]` | pass   |
+| the same with a `timeOf`: `x-order=recent` among its orders                                                                    | seeds 1–6, prefix lists `[]`, `[1,2,3]` | pass   |
 | `observeConformance` over the journal, in the object                                                                           | seeds 1–4, retention unbounded and 200  | pass   |
 | `observeConformance` from a Worker, through the object's RPC stub                                                              | seeds 1–3                               | pass   |
 | a search, a `status`, over the same stub                                                                                       | 3                                       | pass   |
@@ -372,6 +384,9 @@ What it checks there:
 | an inline index mounted on an operator's node and executor (`tests/durable/mount.ts`): its checks, a fill, `searchConformance` | seeds 1–3, `[]`, `[1,2,3]`              | pass   |
 | `cost` of a read against the object's meter, row for row                                                                       | 4 reads, prefix lists `[]`, `[1,2,3]`   | pass   |
 | the checks of [Long addresses](#long-addresses), five shapes                                                                   | 9 per shape                             | pass   |
+
+The first row is now two seeds without a `timeOf` (`recent` must be refused);
+the twelve runs with prefix lists carry one.
 
 The first run found that a journalled write of more than about 30 records failed
 in the object ("too many SQL variables"): the journal's batched statements bound
@@ -646,6 +661,150 @@ inside the object.
 Not measured: more than one writer, saves in batches, and a save while a fill
 runs (following, a search is then refused; inline there is no fill).
 
+With the time kept (`timeOf`), rows written per record, one `receive` per
+record, against the same index without it (the time is not a word of the text
+either way):
+
+| mode                                          | new     | rewritten, words and time | the time alone | the words alone | deleted |
+| --------------------------------------------- | ------- | ------------------------- | -------------- | --------------- | ------- |
+| records and FTS5 in the same `receive`        | 6 → 7   | 4 → 5                     | 1 → 3          | 4 → 4           | 3 → 3   |
+| journal, follower, FTS5 (`durableSearchNode`) | 10 → 11 | 8 → 9                     | 5 → 7          | 8 → 8           | 7 → 7   |
+
+In batches of 200 a new record costs 9 → 10. The one row is the record's entry
+in the time index; its time is in the row the index already wrote. A rewrite
+that moves only the time writes that row and the entry, and leaves the FTS row;
+one that leaves the time names no time, and costs what it did. The database grew
+from 9.29 to 10.23 MB at 1× and from 45.8 to 50.2 MB at 5× (about 110 bytes a
+record: the scope token and the time, in the row and in the index beside the
+URI).
+
+### By order
+
+`B3ND_WORKERD=<binary> deno run -A tests/durable-measure.ts --phases=orders,timed-writes,ids --places=5,20`.
+Rows and bytes only: nothing in this section and the two after it is timed, so
+the machine's load does not bear on it.
+
+The objects' indexes keep times. A record's time is the day it carries (a note's
+`updated`, a task's `due`, an event's `date`); contacts and bookmarks carry
+none, 30% of the records. `scope` is the places, where the searches start
+(`mutable://app/places/{place}/`). One keystroke is one `read`, one locator per
+place, `limit=5`, `format=records`: in URI order, by `x-order=relevance` and by
+`x-order=recent`. Three words (a name, a word most records hold, a rarer one) at
+their first 1, 2 and 4 letters: `K`, `s`, `h`; `Ko`, `st`, `hu`; `Koun`, `stu`
+(the whole word), `husr`. Every order answered the same number of rows.
+
+Rows read per keystroke, the mean of the three words (the costliest in
+brackets), no prefix lists:
+
+| scale | places | letters | URI order     | relevance        | recent        |
+| ----- | ------ | ------- | ------------- | ---------------- | ------------- |
+| 1×    | 5      | 1       | 451 (451)     | 4,193 (5,412)    | 451 (451)     |
+| 1×    | 5      | 2       | 732 (1,041)   | 2,137 (5,126)    | 556 (627)     |
+| 1×    | 5      | 4       | 218 (451)     | 1,111 (3,131)    | 218 (451)     |
+| 1×    | 20     | 1       | 1,871 (2,191) | 16,772 (21,743)  | 1,711 (1,711) |
+| 1×    | 20     | 2       | 2,976 (3,840) | 8,649 (20,549)   | 2,144 (2,477) |
+| 1×    | 20     | 4       | 828 (1,711)   | 4,399 (12,489)   | 838 (1,711)   |
+| 5×    | 5      | 1       | 504 (611)     | 20,481 (26,418)  | 451 (451)     |
+| 5×    | 5      | 2       | 1,518 (2,211) | 10,818 (24,926)  | 568 (627)     |
+| 5×    | 5      | 4       | 622 (1,383)   | 7,306 (20,914)   | 652 (1,474)   |
+| 5×    | 20     | 1       | 2,084 (2,831) | 81,635 (105,787) | 1,711 (1,711) |
+| 5×    | 20     | 2       | 6,458 (9,231) | 42,912 (99,683)  | 2,474 (3,295) |
+| 5×    | 20     | 4       | 2,446 (5,488) | 29,221 (83,677)  | 2,598 (5,944) |
+
+With prefix lists `[1,2,3]` each figure is 31 rows lower where a vocabulary
+lookup is spared (1,680 for 1,711) and otherwise the same.
+
+`recent` costs what URI order costs, and less on two letters. `relevance` reads
+every candidate, so it grows with the records: 48 times `recent` on one letter
+at 5×. Where one read's rows go, 5×, 20 places (these counts include 16 rows for
+building the reader that was measured):
+
+| keystroke | order     | candidates (MATCH) | walk  | page's records | vocabulary, other | total   |
+| --------- | --------- | ------------------ | ----- | -------------- | ----------------- | ------- |
+| `s`       | URI       | 620                | 960   | 100            | 47                | 1,727   |
+| `s`       | relevance | 105,656            |       | 100            | 47                | 105,803 |
+| `s`       | recent    | 620                | 960   | 100            | 47                | 1,727   |
+| `Ko`      | URI       | 3,628              | 5,472 | 100            | 47                | 9,247   |
+| `Ko`      | relevance | 14,306             |       | 100            | 47                | 14,453  |
+| `Ko`      | recent    | 936                | 1,348 | 100            | 47                | 2,431   |
+| `Koun`    | URI       | 2,502              | 2,880 | 100            | 22                | 5,504   |
+| `Koun`    | relevance | 3,742              |       | 100            | 22                | 3,864   |
+| `Koun`    | recent    | 2,938              | 2,900 | 100            | 22                | 5,960   |
+| `husr`    | any       | 92                 | 0     | 45             | 17                | 154     |
+
+For URI order the walk is `_docs` by URI; for `recent` it is `_docs` through the
+time index, latest first. Either walk counts one row per record walked. On one
+letter both are done in their first round, which asks the engine for 16
+candidates and walks 48 records per place whatever the `limit`: the floor of 86
+rows a place is the same for both, and so is the lever (a first round sized from
+`limit`). A name of four letters (`Koun`) is the case where `relevance` is the
+cheapest: few records hold it, so reading all of them costs less than two sides
+doubling.
+
+**The scope decides what `recent` walks.** The same records with one scope entry
+above every place (`scope: ["mutable://app/places/"]`), where each record's time
+is filed under that one entry: `recent` read 10,617 / 5,836 / 3,715 rows at 1×
+and 11,018 / 18,414 / 6,130 at 5× (20 places; 1, 2, 4 letters), 2 to 7 times the
+figures above. Each place's walk then passes every other place's records, and
+stops only when the engine's side is done. URI order and `relevance` read the
+same either way.
+
+### No search word
+
+A search needs at least one word, and nothing here answers "the latest records
+under this path" for none. This is what such a read would cost if it walked the
+time index, counted over the same objects: `limit + 1` entries of the index,
+then the `limit` records. `limit=5`; rows read as index + records:
+
+| what is asked                                                  | 1×            | 5×            | a `find` over the same, today |
+| -------------------------------------------------------------- | ------------- | ------------- | ----------------------------- |
+| the latest of a place, the place a scope entry                 | 6 + 5 = 11    | 6 + 5 = 11    | 401 / 2,001                   |
+| the same for 20 places in one read                             | 120 + 100     | 120 + 100     | 8,020 / 40,020                |
+| a folder inside a place (notes, which carry a time)            | 14 + 5 = 19   | 19 + 5 = 24   | 121 / 601                     |
+| a folder inside a place whose records carry no time (contacts) | 326 + 5 = 331 | 1,606 + 5     | 81 / 401                      |
+| a place, with one scope entry above every place                | 156 + 5 = 161 | 153 + 5 = 158 | 401 / 2,001                   |
+
+At a scope entry's own prefix the cost is the page, whatever the place holds.
+Inside an entry it is the entry's records down to the page's last row: cheap for
+a folder among the latest, and worse than listing the folder for one whose
+records carry no time, since every record with a time comes first. That last row
+is the case to decide on: a path that is not a scope entry needs either an entry
+of its own or a bound on how far the walk may go.
+
+### An id in the text
+
+A record found by its id (`?search=<id>`) needs the id in its text: one word
+that no other record holds. What that costs the index, with a token of 20
+letters and digits added to each record's text and without it, the same records
+either way:
+
+| scale | prefix lists | id in the text | index bytes / record | of them FTS5's own | vocabulary rows | rows written / new record | rows read to find one by its id, `limit=5` |
+| ----- | ------------ | -------------- | -------------------- | ------------------ | --------------- | ------------------------- | ------------------------------------------ |
+| 1×    | `[]`         | no             | 370                  | 42                 | 7,546           | 10 (9 in batches)         | 0 (none holds it)                          |
+| 1×    | `[]`         | yes            | 415                  | 64                 | 15,546          | 10 (9)                    | 3                                          |
+| 1×    | `[1,2,3]`    | no             | 449                  | 119                | 7,546           | 10 (9)                    | 0                                          |
+| 1×    | `[1,2,3]`    | yes            | 506                  | 152                | 15,546          | 10 (9)                    | 3                                          |
+| 5×    | `[]`         | no             | 362                  | 38                 | 11,417          | 10 (9)                    | 0                                          |
+| 5×    | `[]`         | yes            | 411                  | 64                 | 51,417          | 10 (9)                    | 3                                          |
+| 5×    | `[1,2,3]`    | no             | 434                  | 109                | 11,417          | 10 (9)                    | 0                                          |
+| 5×    | `[1,2,3]`    | yes            | 480                  | 131                | 51,417          | 10 (9)                    | 3                                          |
+
+Index bytes are the database with the index less the same records and journal
+with none, over the records; FTS5's own are the bytes of its data table. An id
+costs 45 to 57 bytes a record (21 of them the word in the `_docs` row, the rest
+FTS5's) and one vocabulary row a record, and no row written: it is one more word
+in rows already written. The search for the whole id read 3 rows, under the
+record's place alone and in a read of 20 places alike: a word that only one
+record holds is asked of the engine by name, and the other 19 places answer no
+rows. With no id in the text the search reads nothing (the vocabulary says no
+word starts with it).
+
+Two things the table does not show. A search word is a prefix, so the first
+letters of an id typed into an omnibar start thousands of ids: the vocabulary
+grows by one row a record, and a prefix that starts more than 32 words is merged
+by the engine, as any short prefix is. And a word is cut at 64 code points
+(`MAX_WORD`): an id longer than that is found by its first 64.
+
 ### Memory and cold wake
 
 The `workerd` process's resident size, a fresh process, one object woken, one
@@ -672,4 +831,7 @@ were measured before the changes on this branch, and not again.)
   process's resident size was measured).
 - Concurrency inside one object beyond four typists and one writer saving every
   half second.
+- `recent` is measured in rows only. What its statements cost in time and CPU
+  beside URI order was not measured (the machine was shared while this was
+  written). It asks each locator alone, two statements a round.
 - D1.

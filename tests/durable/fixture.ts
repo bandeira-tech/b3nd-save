@@ -225,6 +225,24 @@ export function placeRecords(
 }
 
 /**
+ * A token that is one record's alone, as an id written into its text is:
+ * 20 letters and digits, one word to a search, from the record's URI.
+ */
+export function idToken(uri: string): string {
+  let h1 = 0xdeadbeef;
+  let h2 = 0x41c6ce57;
+  for (let i = 0; i < uri.length; i++) {
+    const ch = uri.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  const part = (h: number) => (h >>> 0).toString(36).padStart(7, "0");
+  const a = Math.imul(h1 ^ (h1 >>> 16), 2246822507);
+  const b = Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  return (part(h1) + part(h2) + part(a ^ b)).slice(0, 20);
+}
+
+/**
  * What a typist types, in four roles: a person's last name, a dense word
  * (in most notes), a rarer word, and two words (a topic, then a name).
  */

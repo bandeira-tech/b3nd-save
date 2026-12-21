@@ -237,6 +237,7 @@ function following(
     },
     search: {
       textOf: o.textOf,
+      timeOf: null,
       scope: o.scope,
       table: `${o.table}_search`,
       prefixes: o.prefixes,
@@ -329,6 +330,7 @@ export async function longSearch(
           follow: null,
           search: {
             textOf: said,
+            timeOf: null,
             scope: [l.root],
             table: `l${made}_search`,
             prefixes,
@@ -474,6 +476,7 @@ export async function longFill(
   ): FtsSearchOptions => ({
     executor,
     textOf,
+    timeOf: null,
     scope,
     table: `${table}_search`,
     receive,
@@ -482,7 +485,10 @@ export async function longFill(
     cost: null,
   });
   if (kind === "scope") {
-    provisionFtsSearch(executor, `${table}_search`, { prefixes: [] });
+    provisionFtsSearch(executor, `${table}_search`, {
+      prefixes: [],
+      times: false,
+    });
     // The node only reads: the index is filled by `backfillFts` below.
     const node = ftsSearch(records, options(jsonTitle, "pass"));
     if (((await ask(node)) as unknown[]).length !== 0) {
@@ -512,7 +518,10 @@ export async function longFill(
         },
       },
       layer: (below, declared) => {
-        provisionFtsSearch(executor, `${table}_search`, { prefixes: [] });
+        provisionFtsSearch(executor, `${table}_search`, {
+          prefixes: [],
+          times: false,
+        });
         return ftsSearch(below, options(declared.textOf, "index"));
       },
     });

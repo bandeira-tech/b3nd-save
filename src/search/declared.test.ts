@@ -127,6 +127,9 @@ function ftsOptions(
   return {
     executor,
     textOf: d.textOf,
+    // The declaration's time, or none: an index is made to keep times
+    // when its declaration names one.
+    timeOf: d.timeOf,
     scope: ["mutable://app/accounts/{account}/notes/"],
     table: tableFor(d.key),
     receive: "index",
@@ -218,7 +221,10 @@ const WAYS: {
         ledger,
         unnamed,
         layer: (below, d) => {
-          provisionFtsSearch(executor, tableFor(d.key), { prefixes: [] });
+          provisionFtsSearch(executor, tableFor(d.key), {
+            prefixes: [],
+            times: d.timeOf !== null,
+          });
           return ftsSearch(below, ftsOptions(executor, d));
         },
       });
@@ -468,6 +474,51 @@ Deno.test("declaredSearch: a declared time answers x-order=recent, a page at a t
   assertEquals(second.slice(0, 2), [`${NOTES}a`, `${NOTES}c`]);
 });
 
+Deno.test("declaredSearch (fts5): a declared time answers x-order=recent from its own index; a declaration with none refuses it", async () => {
+  const fts5 = WAYS.find((way) => way.name === "fts5")!;
+  const { node, close } = await fts5.make([appA, appB], "refuse");
+  try {
+    await node.receive(([
+      [`${NOTES}a`, { title: "Dentist", updatedAt: "2026-03-01T09:00:00Z" }],
+      [`${NOTES}b`, {
+        title: "Dentist again",
+        updatedAt: "2026-05-01T09:00:00Z",
+      }],
+      [`${NOTES}c`, { title: "Dentist forms" }],
+      [`${NOTES}d`, { title: "Dentist", updatedAt: "2026-04-01T09:00:00Z" }],
+      [`${NOTES}e`, { title: "Dentist", updatedAt: "2026-04-01T09:00:00Z" }],
+    ] as [string, unknown][]).map(([uri, payload]) => [uri, json(payload)]));
+    const asked =
+      `${NOTES}{id}?search=dent&x-order=recent&limit=2&x-search.index=app-a.notes@1`;
+    const first = await uris(node, asked) as unknown[];
+    assertEquals(first.slice(0, 2), [`${NOTES}b`, `${NOTES}d`]);
+    const [next] = first[2] as [string, unknown];
+    assert(next.includes("x-search.index=app-a.notes%401"), next);
+    assert(next.includes("x-order=recent"), next);
+    assert(
+      next.includes(`x-after=${Date.parse("2026-04-01T09:00:00Z")}`),
+      next,
+    );
+    const second = await uris(node, next) as unknown[];
+    assertEquals(second.slice(0, 2), [`${NOTES}e`, `${NOTES}a`]);
+    const [last] = second[2] as [string, unknown];
+    // The one with no time comes after all that have one.
+    assertEquals((await uris(node, last) as unknown[])[0], `${NOTES}c`);
+    // app-b declares no time: its index keeps none, and refuses the order.
+    await assertRejects(
+      () =>
+        uris(
+          node,
+          `${NOTES}{id}?search=dent&x-order=recent&x-search.index=app-b.notes@1`,
+        ),
+      SearchError,
+      "recent needs the protocol's timeOf",
+    );
+  } finally {
+    await close();
+  }
+});
+
 Deno.test("declaredSearch: unnamed pass sends a bare search to the node behind", async () => {
   // Behind it, an older node that searches under its own text.
   const older = searchable(await memoryNode(), { textOf: jsonText, page: 256 });
@@ -494,12 +545,13 @@ Deno.test("a search node that serves no declarations refuses one that names an i
   const inner = await memoryNode();
   await inner.receive(notes);
   const { db, executor } = sqlite();
-  provisionFtsSearch(executor, "plain", { prefixes: [] });
+  provisionFtsSearch(executor, "plain", { prefixes: [], times: false });
   const nodes: ProtocolInterfaceNode[] = [
     searchable(inner, { textOf: jsonText, page: 256 }),
     ftsSearch(inner, {
       executor,
       textOf: jsonText,
+      timeOf: null,
       scope: [NOTES],
       table: "plain",
       receive: "index",
@@ -1067,6 +1119,7 @@ Deno.test("declaredSearch (fts5): declared while writes go on, refused while fil
       const options = (d: Interpreted): FtsSearchOptions => ({
         executor,
         textOf: d.textOf,
+        timeOf: d.timeOf,
         scope: [CORPUS_ROOT, "mutable://app/accounts/"],
         table: tableFor(d.key),
         receive: "index",
@@ -1082,7 +1135,11 @@ Deno.test("declaredSearch (fts5): declared while writes go on, refused while fil
         ledger: memoryLedger(),
         unnamed: "refuse",
         layer: (below, d) => {
-          provisionFtsSearch(executor, tableFor(d.key), { prefixes: [] });
+          // The corpus declares a time, the app already served does not.
+          provisionFtsSearch(executor, tableFor(d.key), {
+            prefixes: [],
+            times: d.timeOf !== null,
+          });
           return ftsSearch(below, options(d));
         },
       });
@@ -1092,7 +1149,7 @@ Deno.test("declaredSearch (fts5): declared while writes go on, refused while fil
           backfillFts(records, options(d), { from, budget }),
         close: () => db.close(),
       };
-    }, { seed, orders: ["relevance"], chunk: 9, budget: 5 });
+    }, { seed, orders: ["relevance", "recent"], chunk: 9, budget: 5 });
   }
 });
 
@@ -1316,7 +1373,10 @@ Deno.test("declaredSearch: cost is told once per read, summed over the layers it
       // which reports nothing.
       layer: (below, d, cost) => {
         if (d.key === "app-b.notes@1") return scanLayer(below, d);
-        provisionFtsSearch(counted, tableFor(d.key), { prefixes: [] });
+        provisionFtsSearch(counted, tableFor(d.key), {
+          prefixes: [],
+          times: false,
+        });
         return ftsSearch(below, {
           ...ftsOptions(counted, d),
           cost: (part, asked) => {

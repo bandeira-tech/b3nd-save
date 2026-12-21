@@ -16,7 +16,7 @@
  *           index: "inline",   // or "follow", with a journal and a follower
  *           journal: null,
  *           follow: null,
- *           search: { textOf, scope: ["mutable://app/"], table: "t_search", prefixes: [], deadlineMs: 500 },
+ *           search: { textOf, timeOf: null, scope: ["mutable://app/"], table: "t_search", prefixes: [], deadlineMs: 500 },
  *         });
  *       }
  *       async read(locators) { return (await this.ready).node.read(locators); }
@@ -133,7 +133,7 @@ import {
   type FollowPosition,
   followStore,
 } from "../search/follow.ts";
-import type { TextOf } from "../search/text.ts";
+import type { TextOf, TimeOf } from "../search/text.ts";
 
 /**
  * The most terms a compound `SELECT` may hold in a Durable Object's
@@ -239,6 +239,14 @@ export interface DurableJournalOptions {
 /** The FTS5 index, as `provisionFtsSearch` and `ftsSearch` take it. */
 export interface DurableSearchOptions {
   textOf: TextOf;
+  /**
+   * A record's time, which `x-order=recent` orders by; null: none, and
+   * `recent` is refused. With one, a new index is made to keep times (one
+   * more row written per record). An index made before, without them, is
+   * left as it is and refuses `recent` until it is dropped and filled
+   * again (see `README.md`).
+   */
+  timeOf: TimeOf | null;
   scope: string[];
   table: string;
   /** FTS5 prefix lists, in letters; `[]` keeps none. */
@@ -343,7 +351,14 @@ export async function durableSearchNode(
   }
   const { search } = o;
   for (
-    const key of ["textOf", "scope", "table", "prefixes", "deadlineMs"] as const
+    const key of [
+      "textOf",
+      "timeOf",
+      "scope",
+      "table",
+      "prefixes",
+      "deadlineMs",
+    ] as const
   ) required(who, `search.${key}`, search[key]);
   if (o.index === "inline") {
     // Explicit, as every knob is: a journal given here would be ignored.
@@ -383,10 +398,14 @@ export async function durableSearchNode(
 
   const sqlite = new SqliteStore(o.table, executor);
   await sqlite.provisionEntity(sqlite.entitySupport(BYTES_ENTITY));
-  provisionFtsSearch(executor, search.table, { prefixes: search.prefixes });
+  provisionFtsSearch(executor, search.table, {
+    prefixes: search.prefixes,
+    times: search.timeOf !== null,
+  });
   const index: FtsIndexOptions = {
     executor,
     textOf: search.textOf,
+    timeOf: search.timeOf,
     scope: search.scope,
     table: search.table,
   };

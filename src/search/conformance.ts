@@ -93,8 +93,9 @@ export interface ConformanceOptions {
 export const CORPUS_TEMPLATE = "mutable://app/orgs/{org}/{account}/notes/{id}";
 
 // Words that share starts, carry accents and change case, so that prefix,
-// folding and "every word" are all exercised.
-const VOCABULARY = [
+// folding and "every word" are all exercised. Exported for the tests that
+// pin how each folds (`light.test.ts`).
+export const VOCABULARY = [
   "Ana",
   "anais",
   "Anatomia",

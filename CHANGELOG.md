@@ -148,6 +148,75 @@ Durable Object SQLite refuses a `LIKE` or `GLOB` pattern over 50 bytes. See
   and a `backfillReach` listing, with literal prefixes of 70, 100 and 120 bytes
   and a literal segment of 66 characters after a hole.
 
+### Added — search: `x-order=recent` on FTS5
+
+`ftsSearch` answers `x-order=recent` (latest first by the protocol's `TimeOf`,
+records with no time last, ties by URI; paged with `cursor=<uri>&x-after=<key>`)
+from an index that keeps times. See `src/search/OPERATING.md`, "Latest first".
+
+- **`timeOf` is required** on `FtsSearchOptions` (`ftsSearch`, `backfillFts`):
+  the protocol's `TimeOf`, or `null` for none. **`times` is required** on
+  `FtsSchemaOptions` (`ftsSearchSchema`, `provisionFtsSearch`): `true` makes the
+  index keep each record's time, `false` keeps none. Neither has a default.
+- The time is kept in the record's row of `{table}_docs` (`scope`, `recency`)
+  and in one index over it (`{table}_recent`). A page is found by the engine's
+  candidates or by a walk of that index, whichever is done first, so `recent`
+  reads about what URI order reads: 1,711 rows a keystroke of one letter over 20
+  places at 40,000 records, where `relevance` reads 81,635.
+- Rows written on Durable Object SQLite: one more per new record, one more per
+  rewrite that moves words and time, two per rewrite that moves the time alone,
+  none otherwise.
+- Each record's time is filed under the scope entry it is in. Give `scope` as
+  the prefixes searches start at.
+- An index made before, or with `times: false`, is left as it is: it answers in
+  URI order and by `relevance`, and refuses `recent` (never answers it in
+  another order) until it is dropped, provisioned with `times: true` and filled
+  by `backfillFts`. An index that keeps times is marked `FTS_LAYOUT_TIMES` (3)
+  and refuses a node with no `timeOf`.
+- `durableSearchNode` takes `search.timeOf` (required; `null` for none).
+- `searchConformance` passes with `orders: ["relevance", "recent"]` through
+  `ftsSearch`, through `declaredSearch`, behind a follower, and through
+  `durableSearchNode` in `workerd`.
+
+```ts
+// Before
+provisionFtsSearch(executor, "t_search", { prefixes: [] });
+ftsSearch(records, { executor, textOf, scope, table, deadlineMs });
+
+// After: no time kept, as before
+provisionFtsSearch(executor, "t_search", { prefixes: [], times: false });
+ftsSearch(records, {
+  executor,
+  textOf,
+  timeOf: null,
+  scope,
+  table,
+  deadlineMs,
+});
+
+// After: x-order=recent
+provisionFtsSearch(executor, "t_search", { prefixes: [], times: true });
+ftsSearch(records, { executor, textOf, timeOf, scope, table, deadlineMs });
+```
+
+### Added — search: the definition and the door, without the stores
+
+Two subpaths that import no store and nothing of Deno or Node, for a client and
+for a door in front of a search node. See `src/search/README.md`.
+
+- `@bandeira-tech/b3nd-save/search/text` (`text.ts`): `fold`, `words`,
+  `parseSearch`, `matches`, `matchesWords`, `relevance` (with `RELEVANCE_WHOLE`,
+  `RELEVANCE_WORDS`; moved from `rank.ts`, which exports them still),
+  `MAX_TERMS`, `MAX_WORD`, `SEARCH_PARAM`, and `matchRanges(text, search)`:
+  where a search's words are in a text as written, for marking it. Exact to the
+  written character; `null`, never a wrong range, for a text that cannot be
+  traced.
+- `@bandeira-tech/b3nd-save/search/door` (`door.ts`): `literalScope`,
+  `isSearch`, `indexAsked`, `withIndex`, `parseIndexKey`, `INDEX_PARAM`, moved
+  from `locator.ts`, `declared.ts` and `declaration.ts`, which export them
+  still.
+- `light.test.ts` walks each one's module graph and asserts the files reached.
+
 ### Added — a b3nd node inside a SQLite-backed Durable Object
 
 New subpath `@bandeira-tech/b3nd-save/durable`. See `src/durable/README.md`.

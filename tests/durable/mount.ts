@@ -42,7 +42,7 @@ import {
 } from "../../src/search/fts5.ts";
 import { indexed } from "../../src/search/indexed.ts";
 import type { SearchCost } from "../../src/search/cost.ts";
-import type { TextOf } from "../../src/search/text.ts";
+import type { TextOf, TimeOf } from "../../src/search/text.ts";
 import type { SqliteExecutor } from "../../src/sqlite/mod.ts";
 import { SqliteStore } from "../../src/sqlite/store.ts";
 
@@ -203,9 +203,11 @@ export interface Mounted {
  */
 export async function mount(
   storage: DurableStorage,
-  { table, textOf, prefixes }: {
+  { table, textOf, timeOf, prefixes }: {
     table: string;
     textOf: TextOf;
+    /** The records' time, kept by the index; null: it keeps none. */
+    timeOf: TimeOf | null;
     prefixes: number[];
   },
 ): Promise<Mounted> {
@@ -224,10 +226,14 @@ export async function mount(
   await sqlite.provisionEntity(sqlite.entitySupport(BYTES_ENTITY));
 
   // Mounting, the write side: where the store is made.
-  provisionFtsSearch(executor, `${table}_search`, { prefixes });
+  provisionFtsSearch(executor, `${table}_search`, {
+    prefixes,
+    times: timeOf !== null,
+  });
   const index: FtsIndexOptions = {
     executor,
     textOf,
+    timeOf,
     // Everything under the app's root is looked at; `textOf` (a
     // declaration's covers and except) says which of it has text.
     scope: ["mutable://app/"],
@@ -310,6 +316,7 @@ export async function mountCheck(
   const { node, client, ledger, indexedUris, costs } = await mount(storage, {
     table: "t",
     textOf: declared.textOf,
+    timeOf: null,
     prefixes: [],
   });
   const batch = async (outputs: Output[], through = node) => {
@@ -456,6 +463,7 @@ export async function mountFill(storage: DurableStorage): Promise<void> {
   const { node, client, index } = await mount(storage, {
     table: "f",
     textOf: declared.textOf,
+    timeOf: null,
     prefixes: [],
   });
   same((await node.read([`${SEARCH}dent`]))[0][1], [], "not indexed yet");
@@ -481,10 +489,13 @@ export async function mountConformance(
   },
 ): Promise<{ searches: number; found: number }> {
   let nested = false;
-  const report = await searchConformance(async (textOf) => {
+  // With the check's timeOf: the index mounted in the store's write keeps
+  // each record's time in that same transaction, and answers recent.
+  const report = await searchConformance(async (textOf, timeOf) => {
     const { node, ledger } = await mount(storage, {
       table: `c${++made}`,
       textOf,
+      timeOf,
       prefixes,
     });
     return {
@@ -500,7 +511,7 @@ export async function mountConformance(
       },
       read: (locators) => node.read(locators),
     };
-  }, { seed, globs: true, orders: ["relevance"], searches });
+  }, { seed, globs: true, orders: ["relevance", "recent"], searches });
   if (nested) throw new Error("a transaction was begun inside another");
   return report;
 }

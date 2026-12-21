@@ -11,6 +11,20 @@
  *       [--phases=fill,writes,typing,memory,wake,explain,rows,amid] \
  *       [--modes=plain,journal,inline,follow] [--saves=40]
  *
+ * Three more phases count rows and bytes only, and are asked for by name:
+ *
+ *   - `orders`: one keystroke of 1, 2 and 4 letters, in URI order, by
+ *     `x-order=relevance` and by `x-order=recent`, over objects whose index
+ *     keeps times (`time: "dated"`), the scope given as the places
+ *     searches start at; where one such read's rows go; what a read of the
+ *     latest records with no search word would cost over the time index;
+ *     and `recent` again with one scope entry above every place;
+ *   - `timed-writes`: rows per record write with the time kept and
+ *     without, in the same `receive` and behind the follower;
+ *   - `ids`: what a token that is each record's alone (an id in its text)
+ *     costs the index: bytes, vocabulary, rows written, and rows read to
+ *     find a record by it.
+ *
  * The fixture (`tests/durable/fixture.ts`): 20 places, each holding 400
  * records at scale 1 (notes, tasks, contacts, events, bookmarks; 8,000 in
  * all), 2,000 at scale 5 (40,000). One object per configuration, its rows
@@ -60,7 +74,9 @@
 import { fromFileUrl } from "@std/path";
 import { startWorkerd, type Workerd } from "./durable/workerd.ts";
 import {
+  idToken,
   PER_PLACE,
+  placeRecords,
   placeRoot,
   PLACES,
   queries,
@@ -198,13 +214,16 @@ function debounced(query: string, r: () => number): string[] {
   return sent;
 }
 
-function locators(places: number, typed: string): string[] {
+/** One locator per place; `order` is an `x-order`, or "uri" for none. */
+function locators(places: number, typed: string, order = "uri"): string[] {
   return Array.from(
     { length: places },
     (_, p) =>
       `${placeRoot(p)}{kind}/{id}?search=${
         encodeURIComponent(typed)
-      }&limit=${LIMIT}&format=records`,
+      }&limit=${LIMIT}&format=records${
+        order === "uri" ? "" : `&x-order=${order}`
+      }`,
   );
 }
 
@@ -288,6 +307,52 @@ async function fill(
   return { records, rowsWritten, ms };
 }
 
+/** What an object is set up as (`Bench.open`). */
+interface Setup {
+  mode: string;
+  prefixes: number[];
+  /** What a record says, and its time or none, by name. */
+  text: string;
+  time: string | null;
+  scope: string[];
+}
+
+/** The scope as the places searches start at, and as one entry above them. */
+const BY_PLACE = [`${ROOT}{place}/`];
+const WHOLE = [ROOT];
+
+const filledOnce = new Map<string, Record<string, unknown>>();
+
+/** Fill an object once per run, and say what the fill cost. */
+async function ensure(
+  rt: Workerd,
+  object: string,
+  setup: Setup,
+  scale: number,
+): Promise<Record<string, unknown>> {
+  const had = filledOnce.get(object);
+  if (had !== undefined) return had;
+  const got = await fill(rt, object, {
+    ...setup,
+    root: ROOT,
+    retain: 100_000,
+    poll: 60_000,
+  }, scale);
+  const info = await call<Record<string, unknown>>(rt, object, "info", {});
+  const out = {
+    ...got,
+    rowsWrittenPerRecord: r1(got.rowsWritten / got.records),
+    databaseSize: info.databaseSize,
+    indexed: info.indexed,
+    vocabulary: info.vocabulary,
+    ftsBytes: info.ftsBytes,
+    wordsBytes: info.wordsBytes,
+  };
+  filledOnce.set(object, out);
+  console.log(object, JSON.stringify(out));
+  return out;
+}
+
 // ── Run ──────────────────────────────────────────────────────────────
 
 const report: Record<string, unknown> = {
@@ -314,34 +379,42 @@ try {
     console.log(`\n## scale ${scale}`);
 
     // Fill: one object per mode, and the follower's with each prefix setting.
-    const every: Record<string, { mode: string; prefixes: number[] }> = {
-      [name("plain", scale, "none")]: { mode: "plain", prefixes: [] },
-      [name("journal", scale, "none")]: { mode: "journal", prefixes: [] },
-      [name("inline", scale, "none")]: { mode: "inline", prefixes: [] },
-      [name("inline", scale, "1,2,3")]: { mode: "inline", prefixes: [1, 2, 3] },
-      [name("follow", scale, "none")]: { mode: "follow", prefixes: [] },
-      [name("follow", scale, "1,2,3")]: { mode: "follow", prefixes: [1, 2, 3] },
+    // No time is kept in these, and the scope is one entry: as measured
+    // before times were kept.
+    const standard = (mode: string, prefixes: number[]): Setup => ({
+      mode,
+      prefixes,
+      text: "json",
+      time: null,
+      scope: WHOLE,
+    });
+    const every: Record<string, Setup> = {
+      [name("plain", scale, "none")]: standard("plain", []),
+      [name("journal", scale, "none")]: standard("journal", []),
+      [name("inline", scale, "none")]: standard("inline", []),
+      [name("inline", scale, "1,2,3")]: standard("inline", [1, 2, 3]),
+      [name("follow", scale, "none")]: standard("follow", []),
+      [name("follow", scale, "1,2,3")]: standard("follow", [1, 2, 3]),
     };
-    const objects = Object.fromEntries(
-      Object.entries(every).filter(([, o]) => MODES.has(o.mode)),
-    );
+    // Filled only for the phases that read them; the rows-only phases
+    // asked for by name (`orders`, `timed-writes`, `ids`) fill their own.
+    const objects: Record<string, Setup> = [
+        "fill",
+        "writes",
+        "typing",
+        "memory",
+        "wake",
+        "explain",
+        "rows",
+        "amid",
+      ].some((phase) => PHASES.has(phase))
+      ? Object.fromEntries(
+        Object.entries(every).filter(([, o]) => MODES.has(o.mode)),
+      )
+      : {};
     const filled: Record<string, unknown> = {};
     for (const [object, o] of Object.entries(objects)) {
-      const got = await fill(rt, object, {
-        mode: o.mode,
-        root: ROOT,
-        text: "json",
-        prefixes: o.prefixes,
-        retain: 100_000,
-        poll: 60_000,
-      }, scale);
-      const info = await call<Record<string, unknown>>(rt, object, "info", {});
-      filled[object] = {
-        ...got,
-        rowsWrittenPerRecord: r1(got.rowsWritten / got.records),
-        databaseSize: info.databaseSize,
-      };
-      console.log(object, JSON.stringify(filled[object]));
+      filled[object] = await ensure(rt, object, o, scale);
     }
     out.filled = filled;
 
@@ -806,6 +879,8 @@ try {
         mode: "follow",
         root: ROOT,
         text: "json",
+        time: null,
+        scope: WHOLE,
         prefixes: [],
         retain: 100,
         poll: 60_000,
@@ -813,6 +888,316 @@ try {
       await call(rt, object, "load", { from: 0, to: 1, scale, seed: SEED });
       out.writesAtRetention = await call(rt, object, "writeCost", { n: 50 });
       console.log("write at retention", JSON.stringify(out.writesAtRetention));
+    }
+
+    // Rows only, from here on: nothing below is timed.
+
+    if (PHASES.has("orders")) {
+      // Indexes that keep times. The scope is the places searches start
+      // at; one more object has one entry above every place.
+      const timed = (prefixes: number[], scope: string[]): Setup => ({
+        mode: "follow",
+        prefixes,
+        text: "prose",
+        time: "dated",
+        scope,
+      });
+      const keeping: Record<string, Setup> = {
+        [name("timed", scale, "none")]: timed([], BY_PLACE),
+        [name("timed", scale, "1,2,3")]: timed([1, 2, 3], BY_PLACE),
+        [name("timed-whole", scale, "none")]: timed([], WHOLE),
+      };
+      const kept: Record<string, unknown> = {};
+      for (const [object, o] of Object.entries(keeping)) {
+        kept[object] = await ensure(rt, object, o, scale);
+      }
+      // The same index with no time kept, for what the time adds.
+      kept[name("untimed", scale, "none")] = await ensure(
+        rt,
+        name("untimed", scale, "none"),
+        {
+          mode: "follow",
+          prefixes: [],
+          text: "prose",
+          time: null,
+          scope: BY_PLACE,
+        },
+        scale,
+      );
+
+      // One keystroke per order: a name, a word most records hold and a
+      // rarer one, at their first 1, 2 and 4 letters.
+      const roles = Object.entries(queries()).filter(([role]) =>
+        role !== "two"
+      );
+      const keystrokes: Record<string, unknown>[] = [];
+      for (const object of Object.keys(keeping)) {
+        for (const places of PLACE_COUNTS) {
+          for (const letters of [1, 2, 4]) {
+            const by: Record<string, Search[]> = {};
+            for (const order of ["uri", "relevance", "recent"]) {
+              by[order] = [];
+              for (const [, query] of roles) {
+                by[order].push(
+                  await call<Search>(rt, object, "search", {
+                    locators: locators(places, query.slice(0, letters), order),
+                    deadlineMs: 10_000,
+                  }),
+                );
+              }
+            }
+            // Every order answers the same rows, in its own order.
+            roles.forEach(([role, query], k) => {
+              const rows = Object.values(by).map((got) => got[k].rows);
+              const refused = Object.values(by).some((got) =>
+                got[k].late + got[k].other > 0
+              );
+              if (refused || new Set(rows).size !== 1) {
+                throw new Error(
+                  `${object}: ${role} ${
+                    query.slice(0, letters)
+                  } at ${places} places answered ${rows} rows by order`,
+                );
+              }
+            });
+            const row = {
+              object,
+              scale,
+              places,
+              letters,
+              typed: roles.map(([, query]) => query.slice(0, letters)),
+              rows: by.uri.map((s) => s.rows),
+              ...Object.fromEntries(
+                Object.entries(by).map(([order, got]) => [order, {
+                  rowsRead: Math.round(mean(got.map((s) => s.rowsRead))),
+                  each: got.map((s) => s.rowsRead),
+                  statements: Math.round(mean(got.map((s) => s.statements))),
+                }]),
+              ),
+            };
+            keystrokes.push(row);
+            console.log("orders", JSON.stringify(row));
+          }
+        }
+      }
+
+      // Where one read's rows go, per order, over the most places.
+      const most = Math.max(...PLACE_COUNTS);
+      const spent: Record<string, unknown>[] = [];
+      for (const [role, query] of roles) {
+        for (const letters of [1, 2, 4]) {
+          for (const order of ["uri", "relevance", "recent"]) {
+            const got = await call<{ rows: number; by: unknown }>(
+              rt,
+              name("timed", scale, "none"),
+              "explain",
+              { locators: locators(most, query.slice(0, letters), order) },
+            );
+            const row = {
+              role,
+              typed: query.slice(0, letters),
+              order,
+              places: most,
+              ...got,
+            };
+            spent.push(row);
+            console.log("orders explain", JSON.stringify(row));
+          }
+        }
+      }
+
+      // For a pending decision: the latest records under a path, no search
+      // word. Not answered by the package; counted over its time index.
+      const latest: Record<string, unknown>[] = [];
+      for (
+        const [what, object, under] of [
+          ["a place, a scope entry", name("timed", scale, "none"), roots(1)],
+          [
+            `${most} places, each a scope entry`,
+            name("timed", scale, "none"),
+            roots(most),
+          ],
+          [
+            "a folder inside a place (notes)",
+            name("timed", scale, "none"),
+            [`${placeRoot(0)}notes/`],
+          ],
+          [
+            "a folder with no time (contacts)",
+            name("timed", scale, "none"),
+            [`${placeRoot(0)}contacts/`],
+          ],
+          [
+            "a place, under one entry for every place",
+            name("timed-whole", scale, "none"),
+            roots(1),
+          ],
+        ] as const
+      ) {
+        const got = await call<Record<string, unknown>>(rt, object, "latest", {
+          roots: under,
+          limit: LIMIT,
+        });
+        const find = await call<Baseline>(rt, object, "baseline", {
+          roots: under,
+          query: "a",
+          limit: LIMIT,
+          match: "words",
+        });
+        const row = {
+          what,
+          object,
+          limit: LIMIT,
+          answered: got.answered,
+          indexRowsRead: got.indexRowsRead,
+          recordRowsRead: got.recordRowsRead,
+          rowsRead: got.rowsRead,
+          findRowsRead: find.rowsRead,
+          first: got.first,
+        };
+        latest.push(row);
+        console.log("latest", JSON.stringify(row));
+      }
+      out.orders = { filled: kept, keystrokes, explain: spent, latest };
+    }
+
+    if (PHASES.has("timed-writes")) {
+      // Rows per record write, with the time kept and without. A place of
+      // the fixture, then 50 records written one `receive` each: new,
+      // rewritten (words and time), the time alone, the words alone,
+      // deleted. The same text either way: the time is not a word.
+      const writes: Record<string, unknown> = {};
+      for (const mode of ["inline", "follow"]) {
+        for (const time of [null, "dated"]) {
+          const object = `${mode}-${time ?? "untimed"}-s${scale}-writes`;
+          await call(rt, object, "open", {
+            mode,
+            root: ROOT,
+            text: "prose",
+            time,
+            scope: BY_PLACE,
+            prefixes: [],
+            retain: 100_000,
+            poll: 60_000,
+          });
+          const loaded = await call<{ records: number; rowsWritten: number }>(
+            rt,
+            object,
+            "load",
+            { from: 0, to: 1, scale, seed: SEED },
+          );
+          writes[object] = {
+            mode,
+            time,
+            loaded: r1(loaded.rowsWritten / loaded.records),
+            ...await call<Record<string, unknown>>(rt, object, "writeCost", {
+              n: 50,
+              timed: true,
+            }),
+          };
+          console.log("timed write", object, JSON.stringify(writes[object]));
+        }
+      }
+      out.timedWrites = writes;
+    }
+
+    if (PHASES.has("ids")) {
+      // A token that is each record's alone, in its text: what it costs
+      // the index. The same records and journal with and without it, so
+      // the difference is the index's; a journal with no index beside
+      // them, for the index's own size.
+      const bare = await ensure(
+        rt,
+        name("journal", scale, "none"),
+        {
+          mode: "journal",
+          prefixes: [],
+          text: "json",
+          time: null,
+          scope: WHOLE,
+        },
+        scale,
+      );
+      // Three records to look for, in the first, a middle and the last
+      // place.
+      const sought = [0, 7, PLACES - 1].map((p, k) =>
+        placeRecords(p, scale, SEED)[k * 97].uri
+      );
+      const ids: Record<string, unknown>[] = [];
+      for (const prefixes of Object.keys(PREFIXES)) {
+        for (const text of ["prose", "prose-id"]) {
+          const object = name(
+            text === "prose" ? "noid" : "id",
+            scale,
+            prefixes,
+          );
+          const got = await ensure(rt, object, {
+            mode: "follow",
+            prefixes: PREFIXES[prefixes],
+            text,
+            time: null,
+            scope: WHOLE,
+          }, scale);
+          const records = got.records as number;
+          const write = await call<{ create: { rowsWritten: number } }>(
+            rt,
+            object,
+            "writeCost",
+            { n: 50 },
+          );
+          // A search for the whole token, under the record's place and
+          // under every place.
+          const found: Record<string, number[]> = { one: [], all: [] };
+          const answered: number[] = [];
+          for (const uri of sought) {
+            const token = idToken(uri);
+            const place = Number(/\/p(\d+)\//.exec(uri)![1]);
+            const one = await call<Search>(rt, object, "search", {
+              locators: [locators(place + 1, token)[place]],
+              deadlineMs: 10_000,
+            });
+            const all = await call<Search>(rt, object, "search", {
+              locators: locators(PLACES, token),
+              deadlineMs: 10_000,
+            });
+            if (
+              one.rows !== (text === "prose" ? 0 : 1) || all.rows !== one.rows
+            ) {
+              throw new Error(
+                `${object}: ${token} answered ${one.rows} and ${all.rows} rows`,
+              );
+            }
+            found.one.push(one.rowsRead);
+            found.all.push(all.rowsRead);
+            answered.push(one.rows);
+          }
+          const row = {
+            object,
+            scale,
+            prefixes,
+            token: text === "prose-id",
+            records,
+            indexBytesPerRecord: Math.round(
+              ((got.databaseSize as number) - (bare.databaseSize as number)) /
+                records,
+            ),
+            ftsBytesPerRecord: Math.round((got.ftsBytes as number) / records),
+            wordsBytesPerRecord: Math.round(
+              (got.wordsBytes as number) / records,
+            ),
+            databaseSize: got.databaseSize,
+            vocabulary: got.vocabulary,
+            rowsWrittenPerRecordFill: got.rowsWrittenPerRecord,
+            rowsWrittenPerNewRecord: write.create.rowsWritten,
+            answered,
+            rowsReadOnePlace: found.one,
+            rowsReadEveryPlace: found.all,
+          };
+          ids.push(row);
+          console.log("ids", JSON.stringify(row));
+        }
+      }
+      out.ids = ids;
     }
   }
 } finally {

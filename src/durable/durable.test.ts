@@ -6,7 +6,8 @@
  *     B3ND_WORKERD=/path/to/workerd deno test -A src/durable/durable.test.ts
  *
  * There it must pass `searchConformance` (each read once the follower is
- * caught up), `observeConformance` over its journal in the object, and
+ * caught up; with a `timeOf`, `x-order=recent` among its orders),
+ * `observeConformance` over its journal in the object, and
  * `observeConformance` from a Worker through the object's RPC stub.
  */
 
@@ -121,6 +122,7 @@ Deno.test("durable - every knob is required; none has a default", async () => {
       },
       search: {
         textOf: () => null,
+        timeOf: null,
         scope: ["mutable://app/"],
         table: "t_search",
         prefixes: [],
@@ -147,6 +149,7 @@ Deno.test("durable - every knob is required; none has a default", async () => {
         ["follow"],
         ["journal", "retain"],
         ["journal", "poll"],
+        ["search", "timeOf"],
         ["search", "prefixes"],
         ["search", "deadlineMs"],
         ["follow", "batch"],
@@ -203,6 +206,7 @@ Deno.test("durable - index inline: written in the write's own transaction, found
       follow: null,
       search: {
         textOf: (_uri, payload) => decoder.decode(payload as Uint8Array),
+        timeOf: null,
         scope: ["mutable://app/"],
         table: "t_search",
         prefixes: [],
@@ -304,6 +308,7 @@ Deno.test("durable - a search is refused while the index fills, and when its fil
             if (broken) throw new Error("no text today");
             return decoder.decode(payload as Uint8Array);
           },
+          timeOf: null,
           scope: ["mutable://app/"],
           table: "t_search",
           prefixes: [],
@@ -488,15 +493,28 @@ Deno.test({
       // Both ways of keeping the index: behind the follower each read
       // waits for it; inline, a write is found by the next read.
       for (const mode of ["follow", "inline"]) {
+        // With the check's timeOf: x-order=recent is answered, from an
+        // index that keeps times.
         for (const prefixes of [[], [1, 2, 3]]) {
           for (const seed of [1, 2, 3, 4, 5, 6]) {
             const { found } = await pass("/conformance/search", {
               seed,
               prefixes,
               mode,
+              times: true,
             });
             assert((found as number) > 0, `${mode} seed ${seed} found`);
           }
+        }
+        // With none: the index keeps no time, and recent is refused.
+        for (const seed of [1, 2]) {
+          const { found } = await pass("/conformance/search", {
+            seed,
+            prefixes: [],
+            mode,
+            times: false,
+          });
+          assert((found as number) > 0, `${mode} seed ${seed} found`);
         }
       }
       // An inline index mounted on an operator's own node, over an executor
@@ -581,9 +599,23 @@ Deno.test({
       // What `cost` is told of a read is what the object's meter counted
       // for it: the index's statements and their rows as the cursors say,
       // and one statement and one row of the store's per record of a page.
-      for (const prefixes of [[], [1, 2, 3]]) {
-        const { reads } = await pass("/conformance/cost", { prefixes }) as {
+      // In both ways of keeping the index, and for every order: the last
+      // two reads ask x-order=recent, whose statements are counted as any
+      // other's are.
+      for (
+        const [mode, prefixes] of [
+          ["follow", []],
+          ["follow", [1, 2, 3]],
+          ["inline", []],
+          ["inline", [1, 2, 3]],
+        ] as const
+      ) {
+        const { reads } = await pass("/conformance/cost", {
+          prefixes,
+          mode,
+        }) as {
           reads: {
+            answered: (string[] | null)[];
             plain: number;
             told: number;
             meter: {
@@ -594,9 +626,10 @@ Deno.test({
             cost: SearchCost;
           }[];
         };
-        assertEquals(reads.length, 4);
+        assertEquals(reads.length, 6);
         for (const { plain, told, meter, cost } of reads) {
           assertEquals(told, 1);
+          assertEquals(cost.statementsRefused, 0);
           assert(cost.rowsRead !== null && cost.rowsRead > 0);
           assertEquals(cost.rowsWritten, 0);
           assertEquals(meter.rowsWritten, 0);
@@ -621,6 +654,31 @@ Deno.test({
           { at: 1, rowsAnswered: 2, refused: null },
           { at: 2, rowsAnswered: 0, refused: null },
         ]);
+        // x-order=recent, as the check's timeOf says: latest first, the
+        // records with no time (every fifth) last, in URI order.
+        const latest = (folder: string, keep: (i: number) => boolean) =>
+          Array.from({ length: 40 }, (_, i) => i).filter(keep)
+            .sort((a, b) => {
+              const timed = (i: number) => i % 5 !== 4;
+              if (timed(a) !== timed(b)) return timed(a) ? -1 : 1;
+              return timed(a) ? b - a : a - b;
+            })
+            .map((i) =>
+              `mutable://app/cost/${folder}/${String(i).padStart(2, "0")}`
+            );
+        assertEquals(reads[4].answered, [
+          latest("a", () => true).slice(0, 5),
+          latest("b", (i) => i % 3 === 0).slice(0, 5),
+        ]);
+        assertEquals(reads[4].cost.slots.map((s) => s.rowsAnswered), [5, 5]);
+        assertEquals(reads[5].answered, [latest("c", (i) => i % 3 !== 0)]);
+        assertEquals(reads[5].cost.slots.map((s) => s.rowsAnswered), [26]);
+        // Each round of a recent search is counted. The word every record
+        // holds is done by the walk in its first round (6 candidates asked,
+        // 18 records walked: the six latest times, three folders each).
+        // The rarer one finds two of its six there, and is done by the
+        // engine in the round after.
+        assertEquals(reads[4].cost.rounds, 3, `${mode} recent, limit 5`);
       }
       for (const seed of [1, 2, 3]) {
         const report = await pass("/conformance/rpc", {

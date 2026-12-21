@@ -85,6 +85,7 @@ Deno.test("indexed - it refuses a store that cannot hold both in one transaction
     const options = {
       executor,
       textOf,
+      timeOf: null,
       scope: ["mutable://app/"],
       table: "t_search",
       payload: (record: { payload?: unknown }) => record.payload,
@@ -93,7 +94,10 @@ Deno.test("indexed - it refuses a store that cannot hold both in one transaction
     await sqlite.provisionEntity(sqlite.entitySupport(BYTES_ENTITY));
     // The index's tables are made first, by whoever owns the database.
     assertThrows(() => indexed(sqlite, options), Error, "layout");
-    provisionFtsSearch(executor, "t_search", { prefixes: [] });
+    provisionFtsSearch(executor, "t_search", {
+      prefixes: [],
+      times: false,
+    });
     const store = indexed(sqlite, options);
     assertEquals(
       (await store.status()).details?.indexed,

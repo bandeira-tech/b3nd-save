@@ -31,6 +31,77 @@ This is the one definition. Every way of answering below must give exactly the
 records it gives, which `conformance.ts` checks: a random corpus, written then
 partly rewritten, searched under random templates with random pages.
 
+### The one definition, for a client
+
+A client that marks what a search found, or matches records only it can read,
+has to fold and split exactly as the node does, or it marks the wrong letters.
+It does not mirror the rule by hand. `text.ts` is exported on its own, and it is
+the code every node here calls:
+
+```ts
+import {
+  fold,
+  matches,
+  matchRanges,
+  MAX_TERMS,
+  MAX_WORD,
+  parseSearch,
+  relevance,
+  SEARCH_PARAM,
+  words,
+} from "@bandeira-tech/b3nd-save/search/text";
+
+matchRanges("José Conceição, dentista", "dent conc");
+// [{ start: 5, end: 9 }, { start: 16, end: 20 }]: "Conc", "dent"
+```
+
+| export                                                 | what it is                                                                                   |
+| ------------------------------------------------------ | -------------------------------------------------------------------------------------------- |
+| `fold(text)`                                           | the text without case, accents and compatibility forms                                       |
+| `words(text)`                                          | the splitter: the distinct folded words, each cut to `MAX_WORD` code points, in order        |
+| `parseSearch(value)`                                   | the value of `?search=` as its words; refuses none and more than `MAX_TERMS` (`SearchError`) |
+| `matchesWords(words, search)`, `matches(text, search)` | the rule: every search word starts a word of the text                                        |
+| `relevance(words, search)`                             | the key of `x-order=relevance`, with `RELEVANCE_WHOLE` and `RELEVANCE_WORDS`                 |
+| `matchRanges(text, search)`                            | where the search's words are in the text as written, for marking it                          |
+| `MAX_TERMS`, `MAX_WORD`, `SEARCH_PARAM`                | 8 words a search, 64 code points a word, `"search"`                                          |
+| `jsonText`, `TextOf`, `TimeOf`, `SearchError`          | as in `@bandeira-tech/b3nd-save/search`                                                      |
+
+The module imports nothing: no store, nothing of Deno or Node, only what a
+browser's JavaScript has. `light.test.ts` walks its module graph
+(`deno info --json`) and fails when it reaches any file but `text.ts`, and runs
+the words the conformance check draws from through it, each with the fold it
+must give.
+
+`matchRanges` gives one range per word of the text that a search word starts,
+from the word's first character to the last one the search word reaches;
+`text.slice(start, end)` is what to mark. It folds and splits the whole text as
+`fold` and `words` do and maps each letter back to the characters it was written
+as, so `jose` marks "José" and `sao` marks "São". It says where the words are,
+not that the record matches: a title may hold one of two search words and the
+body the other.
+
+A range is exact to the written character. It is wider than the letters matched
+only where a written character cannot be split:
+
+- a character that folds to several letters is taken whole (`f` marks the
+  ligature "ﬁ", `k` marks "㎏");
+- characters that fold into one letter are taken together (conjoining Hangul
+  jamo, which fold into one syllable);
+- a combining mark written after the last letter reached goes with it (the
+  accent of an "é" written as `e` and U+0301);
+- one character that is two words ("½" is `1` and `2`) gives one range.
+
+It answers `null`, never a wrong range, if a text cannot be traced back to its
+characters. No such text is known: the test goes through every assigned code
+point, and compares 6,000 random texts of awkward characters (ligatures, marks,
+both sigmas, jamo, surrogate halves) with ranges worked out from `fold` alone.
+
+Words are cut at 64 code points, in a record and in a search alike. An id that
+is a run of letters and digits longer than that is found by its first 64, and
+two ids that differ only after them are one word. A separator starts a new word:
+`u-` and 64 hex characters is the word `u` and a word of exactly 64, nothing
+cut.
+
 ## Who knows a record's text
 
 The protocol, never the store. A store keeps payloads it does not read. A
@@ -79,7 +150,9 @@ Each of these answers searches and nothing else, all held to the same check
   store itself, in the same transaction as the records (`indexed`); or a
   follower. `backfillFts` fills an index from what the node already holds, a
   budget at a time, reading only what its scope's templates can name. An index
-  made by another layout is refused, not searched.
+  made by another layout is refused, not searched. Made with `times: true`, it
+  also keeps each record's time (`timeOf`) and answers `x-order=recent` by
+  walking an index kept latest first.
 - **postings** (`indexing` + `postingSearch`, `postings.ts`,
   `posting-search.ts`): an index kept as plain outputs under a root of its own,
   read by seeking through posting lists over ordered keys. It runs on any store
@@ -156,7 +229,7 @@ never sees it.
 Each row has a key, and rows come by key, largest first, then by URI ascending.
 A key is a function of the row's own record and the search, and of nothing else.
 
-- `relevance`: one number, `relevance(words, search)` in `rank.ts`:
+- `relevance`: one number, `relevance(words, search)` in `text.ts`:
   `4096 × (search words the record says whole) + 4095 − min(its distinct words, 4095)`.
   A record that says the word asked ranks above one whose words only start with
   it (`dent` finds "dent" before "dentist"). Of two that say as many whole, the
@@ -171,13 +244,13 @@ A key is a function of the row's own record and the search, and of nothing else.
 
 ### What each node computes
 
-| node                  | relevance                                                                                                                    | recent                                                            | reads per ranked page                                         |
-| --------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- | ------------------------------------------------------------- |
-| `searchable` (scan)   | `relevance` over `words(textOf(…))`: the reference                                                                           | `timeOf` of each row read, with `timeOf` given                    | the whole region, even behind `ordered: true`                 |
-| `ftsSearch`           | `relevance` over the words its side table keeps, scored here; FTS5's `bm25()` is not used                                    | refused: the index keeps no time                                  | every candidate FTS5 hands back for the words and scope token |
-| `elasticsearchSearch` | the same number in the engine: a `constant_score` of 4096 per whole word, plus a `brevity` field kept at write time; no BM25 | a `time` field (double) kept from `timeOf`, then docs without one | every doc matching the scope filter and word prefixes         |
-| `neo4jSearch`         | the same number in Cypher, from the doc's `words` list                                                                       | a `time` property kept from `timeOf`, then docs without one       | every match, from the rarest word or a walk of the range      |
-| `postingSearch`       | refused                                                                                                                      | refused                                                           | (postings are read in URI order only)                         |
+| node                  | relevance                                                                                                                    | recent                                                            | reads per ranked page                                             |
+| --------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- | ----------------------------------------------------------------- |
+| `searchable` (scan)   | `relevance` over `words(textOf(…))`: the reference                                                                           | `timeOf` of each row read, with `timeOf` given                    | the whole region, even behind `ordered: true`                     |
+| `ftsSearch`           | `relevance` over the words its side table keeps, scored here; FTS5's `bm25()` is not used                                    | the time kept from `timeOf` in an index made with `times: true`   | relevance: every candidate; recent: a walk that stops at the page |
+| `elasticsearchSearch` | the same number in the engine: a `constant_score` of 4096 per whole word, plus a `brevity` field kept at write time; no BM25 | a `time` field (double) kept from `timeOf`, then docs without one | every doc matching the scope filter and word prefixes             |
+| `neo4jSearch`         | the same number in Cypher, from the doc's `words` list                                                                       | a `time` property kept from `timeOf`, then docs without one       | every match, from the rarest word or a walk of the range          |
+| `postingSearch`       | refused                                                                                                                      | refused                                                           | (postings are read in URI order only)                             |
 
 No engine's own relevance is used, because none is a function of the record
 alone. BM25 (Elasticsearch, FTS5's `bm25()`) weighs a word by how many records
@@ -361,6 +434,16 @@ order.
 
 Wall times are a local container on one virtual machine; compare rows within a
 table, not across them.
+
+FTS5 was measured inside a Durable Object, in rows read
+([`../durable/README.md`](../durable/README.md#by-order)): 40,000 records in 20
+places, one read with a locator per place, `limit=5`. A keystroke of one letter
+read 2,084 rows in URI order, 81,635 by `relevance` and 1,711 by `recent`; of
+two letters, 6,458, 42,912 and 2,474. `relevance` reads every candidate, as on
+the other engines. `recent` does not: the index keeps each record's time in an
+index of its own, latest first under each scope entry, and a page is found by
+walking it until it is full, or by the engine when few records hold the word.
+Keeping the time costs one row written per new record.
 
 ### Omnibar
 
@@ -669,6 +752,12 @@ admits. A hole in the owner's place (`orgs/o/{account}/notes/{id}`) leaves the
 org as the prefix, which a door that admits only her root refuses. A door that
 reads the owner out of the third segment would have to guess what `{account}`
 is; a door that reads the literal prefix does not.
+
+A door needs `literalScope`, and the index a search names (`indexAsked`,
+`parseIndexKey`, `isSearch`, `withIndex`), not the code that answers searches.
+They are exported on their own, as `@bandeira-tech/b3nd-save/search/door`
+(`door.ts`), which imports `text.ts` and nothing else: no store, nothing of Deno
+or Node. The same test walks its module graph.
 
 `literalScope` narrows what a search reads; it does not decide who may read it.
 Who may read what stays the door's job. What each wrapper refuses on its own:
