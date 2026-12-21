@@ -705,9 +705,11 @@ answer always is; `isSearchRefusal(payload)` tells them apart. A node that talks
 to an engine outside the process (`elasticsearchSearch`, `neo4jSearch`) takes a
 required `deadlineMs`, and aborts the engine's request in flight when it passes.
 `ftsSearch` takes one too, and keeps it between SQLite statements, which cannot
-be stopped once started. See
-[PROTOCOLS](PROTOCOLS.md#a-searchs-answer-or-its-refusal) for the convention and
-[OPERATING](OPERATING.md#a-stalled-engine) for what each node refuses.
+be stopped once started. One more code, `spent`, is a door's and not a node's:
+what a door that meters searches answers when the asker's allowance is used up.
+It is provisional. See [PROTOCOLS](PROTOCOLS.md#a-searchs-answer-or-its-refusal)
+for the convention and [OPERATING](OPERATING.md#a-stalled-engine) for what each
+node refuses.
 
 ## Where an index lives
 

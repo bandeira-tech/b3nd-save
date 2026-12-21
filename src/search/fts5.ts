@@ -213,10 +213,10 @@ import {
   checkCost,
   costOf,
   counted,
-  nothingSpent,
+  emptyTally,
   type SearchCostSink,
   slotCost,
-  type Spent,
+  type Tally,
   tell,
 } from "./cost.ts";
 import { answerEach, checkDeadline, type Slots } from "./deadline.ts";
@@ -729,14 +729,14 @@ function openIndex(options: FtsSearchOptions, who: string) {
   let codePointOrder: boolean | undefined;
   /**
    * True when the database compares text by code point, which every walk
-   * of the index in URI order needs. Asked once; `spent` is the read that
+   * of the index in URI order needs. Asked once; `tally` is the read that
    * asks, which the statement is counted to.
    */
-  function ordersByCodePoint(spent?: Spent): boolean {
+  function ordersByCodePoint(tally?: Tally): boolean {
     if (codePointOrder === undefined) {
       try {
         const ask = () => executor.query(CODE_POINT_ORDER_SQL, []);
-        const result = spent === undefined ? ask() : counted(spent, ask);
+        const result = tally === undefined ? ask() : counted(tally, ask);
         const row = result.rows[0] as
           | { n?: unknown }
           | undefined;
@@ -804,7 +804,7 @@ const LATE = Symbol("late");
 interface Asking {
   query(sql: string, args: unknown[]): Record<string, unknown>[];
   /** What the read has spent so far. */
-  spent: Spent;
+  tally: Tally;
 }
 
 /** One search locator in URI order, as a batch answers it. */
@@ -1034,7 +1034,7 @@ export function gatedFtsSearch(
       for (;;) {
         let live = jobs.filter((job) => job.done === null);
         if (live.length === 0) break;
-        ask.spent.rounds++;
+        ask.tally.rounds++;
 
         // The engine's side: candidates in id order, each with its URI and
         // words, all of them once the engine runs out.
@@ -1135,7 +1135,7 @@ export function gatedFtsSearch(
     };
     let lastId = 0;
     for (let round = FIRST_ROUND;; round = Math.min(round * 2, 4096)) {
-      ask.spent.rounds++;
+      ask.tally.rounds++;
       const offered = ask.query(
         `SELECT "${t.fts}".rowid AS id, d.uri AS uri, d.words AS words FROM "${t.fts}" JOIN "${t.docs}" d ON d.id = "${t.fts}".rowid WHERE "${t.fts}" MATCH ? AND "${t.fts}".rowid > ? ORDER BY "${t.fts}".rowid LIMIT ?`,
         [match, lastId, round],
@@ -1160,7 +1160,7 @@ export function gatedFtsSearch(
   }
 
   /** A search as asked, or the throw that refuses the whole read. */
-  function check(locator: string, spent: Spent): SearchLocator {
+  function check(locator: string, tally: Tally): SearchLocator {
     const asked = parseSearchLocator(locator);
     refuseOrder(asked, ["relevance"], "ftsSearch");
     if (index.base(asked.lower) === null) {
@@ -1170,7 +1170,7 @@ export function gatedFtsSearch(
         }; ${locator} names records outside it`,
       );
     }
-    if (!ordersByCodePoint(spent)) {
+    if (!ordersByCodePoint(tally)) {
       throw new SearchError(
         "This database does not compare text by code point, so it cannot walk URIs in the order a search answers in",
       );
@@ -1264,19 +1264,19 @@ export function gatedFtsSearch(
   async function answer(
     asks: SearchLocator[],
     slots: Slots,
-    spent: Spent,
+    tally: Tally,
   ): Promise<void> {
     const ask: Asking = {
-      spent,
+      tally,
       query(sql, args) {
         if (slots.overdue()) throw new Overdue();
-        return counted(spent, () => executor.query(sql, args)).rows;
+        return counted(tally, () => executor.query(sql, args)).rows;
       },
     };
     /** Count the records the node behind answered for the pages. */
     const fetched = (read: Output[]): Output[] => {
       for (const [, payload] of read) {
-        if (payload !== undefined && payload !== null) spent.recordsRead++;
+        if (payload !== undefined && payload !== null) tally.recordsRead++;
       }
       return read;
     };
@@ -1401,7 +1401,7 @@ export function gatedFtsSearch(
 
     async read<T = unknown>(locators: string[]): Promise<Output<T>[]> {
       const began = performance.now();
-      const spent = nothingSpent();
+      const tally = emptyTally();
       const at: number[] = [];
       locators.forEach((locator, i) => {
         if (isSearch(locator)) at.push(i);
@@ -1413,7 +1413,7 @@ export function gatedFtsSearch(
         // A wrong search refuses the whole read, before anything is asked;
         // each other search is answered in its own slot, or refused there,
         // within the deadline.
-        const asks = at.map((i) => check(locators[i], spent));
+        const asks = at.map((i) => check(locators[i], tally));
         // An index its node knows is not whole answers nothing: every
         // search is refused, never answered from part of it.
         const refusal = asks.length === 0 ? null : standing();
@@ -1425,7 +1425,7 @@ export function gatedFtsSearch(
             "ftsSearch",
             asks.length,
             deadlineMs,
-            (slots) => answer(asks, slots, spent),
+            (slots) => answer(asks, slots, tally),
           );
         const through = passed.length > 0 ? await inner.read<T>(passed) : [];
         let p = 0;
@@ -1444,7 +1444,7 @@ export function gatedFtsSearch(
             cost,
             costOf(
               locators.length,
-              spent,
+              tally,
               payloads === null
                 ? null
                 : at.map((i, s) => slotCost(i, locators[i], payloads[s])),

@@ -215,6 +215,12 @@ first against a counting executor here, the second against the object's meter in
 statement's rows (`{ rows, rowsRead, rowsWritten }`), as `durableExecutor` does;
 one that does not leaves `rowsRead` and `rowsWritten` `null`, never a guess.
 
+When the allowance a door keeps for an asker is used up, it answers the search's
+slot with a refusal, never a shorter read or an empty page:
+`searchRefusal("spent", message, <when it resets>)`. The code is provisional,
+and only a door emits it; see
+[`PROTOCOLS.md`](PROTOCOLS.md#spent-provisional-and-a-doors-only).
+
 Behind `declaredSearch`, pass the listener `layer` is handed to each layer's
 `ftsSearch` and give `declaredSearch` its own `cost`: it is told once per read,
 with the layers' counts summed

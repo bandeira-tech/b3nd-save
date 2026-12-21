@@ -20,9 +20,9 @@
 
 import {
   describeError,
+  type EngineRefusalCode,
   type SearchRefusal,
   searchRefusal,
-  type SearchRefusalCode,
 } from "./refusal.ts";
 
 /** Refuse a missing or meaningless deadline. */
@@ -87,7 +87,7 @@ export interface Slots {
    */
   fail(
     at: readonly number[],
-    code: SearchRefusalCode,
+    code: EngineRefusalCode,
     waitingOn: string,
     error: unknown,
   ): void;

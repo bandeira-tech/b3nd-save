@@ -133,7 +133,7 @@ export function checkCost(value: unknown, who: string): SearchCostSink {
 }
 
 /** What a read's statements have cost so far. */
-export interface Spent {
+export interface Tally {
   statements: number;
   rounds: number;
   rowsDrained: number;
@@ -143,7 +143,7 @@ export interface Spent {
 }
 
 /** Nothing spent yet. */
-export function nothingSpent(): Spent {
+export function emptyTally(): Tally {
   return {
     statements: 0,
     rounds: 0,
@@ -160,12 +160,12 @@ export function nothingSpent(): Spent {
  * engine refuses handed back nothing, and its driver counted nothing.
  */
 export function counted<R extends CountedResult>(
-  spent: Spent,
+  tally: Tally,
   run: () => R,
 ): R {
-  spent.statements++;
+  tally.statements++;
   const result = run();
-  countRows(spent, result);
+  countRows(tally, result);
   return result;
 }
 
@@ -176,17 +176,17 @@ interface CountedResult {
   rowsWritten?: unknown;
 }
 
-function countRows(spent: Spent, result: CountedResult): void {
-  spent.rowsDrained += result.rows?.length ?? 0;
+function countRows(tally: Tally, result: CountedResult): void {
+  tally.rowsDrained += result.rows?.length ?? 0;
   // A statement the driver did not count leaves the sum unknown.
-  spent.rowsRead = spent.rowsRead === null ||
+  tally.rowsRead = tally.rowsRead === null ||
       typeof result.rowsRead !== "number"
     ? null
-    : spent.rowsRead + result.rowsRead;
-  spent.rowsWritten = spent.rowsWritten === null ||
+    : tally.rowsRead + result.rowsRead;
+  tally.rowsWritten = tally.rowsWritten === null ||
       typeof result.rowsWritten !== "number"
     ? null
-    : spent.rowsWritten + result.rowsWritten;
+    : tally.rowsWritten + result.rowsWritten;
 }
 
 /** True when a locator asks for a page: its answer ends in a cursor slot. */
@@ -223,7 +223,7 @@ export function slotCost(
 /** The report of a read, from what it spent and what its searches hold. */
 export function costOf(
   locators: number,
-  spent: Spent,
+  tally: Tally,
   slots: SearchSlotCost[] | null,
   searches: number,
   elapsedMs: number,
@@ -240,12 +240,12 @@ export function costOf(
     locators,
     searches,
     threw: slots === null,
-    statements: spent.statements,
-    rounds: spent.rounds,
-    rowsDrained: spent.rowsDrained,
-    rowsRead: spent.rowsRead,
-    rowsWritten: spent.rowsWritten,
-    recordsRead: spent.recordsRead,
+    statements: tally.statements,
+    rounds: tally.rounds,
+    rowsDrained: tally.rowsDrained,
+    rowsRead: tally.rowsRead,
+    rowsWritten: tally.rowsWritten,
+    recordsRead: tally.recordsRead,
     rowsAnswered,
     elapsedMs,
     refusals,

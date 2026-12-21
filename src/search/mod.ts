@@ -79,6 +79,7 @@ export {
 export { searchable, type SearchableOptions } from "./scan.ts";
 export type { SearchCost, SearchCostSink, SearchSlotCost } from "./cost.ts";
 export {
+  type EngineRefusalCode,
   isSearchRefusal,
   SEARCH_REFUSAL_CODES,
   type SearchRefusal,

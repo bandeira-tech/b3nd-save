@@ -33,6 +33,14 @@
  *     b3nd-core calls those programmer errors, and they refuse the whole
  *     read, as `SearchError` (`code: "INVALID_URI"`, a 400) for the
  *     caller's part.
+ *
+ * One code is not a node's to give. `spent` is what a DOOR in front of a
+ * node answers when the asker's search allowance is used up, in place of a
+ * quiet partial answer (a read trimmed, an empty page). It is PROVISIONAL:
+ * the convention's owner has still to confirm that it exists, and what it
+ * is called. No engine here emits it (`EngineRefusalCode` leaves it out),
+ * and it is never a wall: it says what the service will do for this asker
+ * now, nothing about who may see what. See `PROTOCOLS.md`.
  */
 
 /** Why a search was refused. */
@@ -46,7 +54,19 @@ export type SearchRefusalCode =
   /** The index the search names is not served here: never, or no longer. */
   | "unserved"
   /** The index the search names is filling, and is not answered part-filled. */
-  | "filling";
+  | "filling"
+  /**
+   * PROVISIONAL, and a door's only: the asker's search allowance is used
+   * up. `waitingOn` says when it resets. Never emitted by a search node,
+   * and never to be used for authorization.
+   */
+  | "spent";
+
+/**
+ * The codes a search node may refuse with: every code but `spent`, which
+ * only a door in front of a node answers.
+ */
+export type EngineRefusalCode = Exclude<SearchRefusalCode, "spent">;
 
 /** The codes a refusal may carry, as `isSearchRefusal` accepts them. */
 export const SEARCH_REFUSAL_CODES: readonly SearchRefusalCode[] = [
@@ -55,6 +75,7 @@ export const SEARCH_REFUSAL_CODES: readonly SearchRefusalCode[] = [
   "store",
   "unserved",
   "filling",
+  "spent",
 ];
 
 /** The payload of a search slot that was refused. */
@@ -66,6 +87,7 @@ export interface SearchRefusal {
     /**
      * For `deadline`, `engine` and `store`: what the read was waiting on
      * when it failed (`Neo4j`, `Elasticsearch (index notes)`, `the store`).
+     * For `spent`: when the asker's allowance resets, as the door says it.
      */
     waitingOn?: string;
   };

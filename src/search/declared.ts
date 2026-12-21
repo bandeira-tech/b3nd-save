@@ -101,7 +101,7 @@ import {
 import {
   checkCost,
   costOf,
-  nothingSpent,
+  emptyTally,
   type SearchCost,
   type SearchCostSink,
   slotCost,
@@ -542,27 +542,27 @@ export async function declaredSearch(
         counted: boolean,
       ) => {
         if (cost === null) return;
-        const spent = nothingSpent();
+        const tally = emptyTally();
         for (const part of parts.flat()) {
-          spent.statements += part.statements;
-          spent.rounds += part.rounds;
-          spent.rowsDrained += part.rowsDrained;
-          spent.recordsRead += part.recordsRead;
-          spent.rowsRead = spent.rowsRead === null || part.rowsRead === null
+          tally.statements += part.statements;
+          tally.rounds += part.rounds;
+          tally.rowsDrained += part.rowsDrained;
+          tally.recordsRead += part.recordsRead;
+          tally.rowsRead = tally.rowsRead === null || part.rowsRead === null
             ? null
-            : spent.rowsRead + part.rowsRead;
-          spent.rowsWritten =
-            spent.rowsWritten === null || part.rowsWritten === null
+            : tally.rowsRead + part.rowsRead;
+          tally.rowsWritten =
+            tally.rowsWritten === null || part.rowsWritten === null
               ? null
-              : spent.rowsWritten + part.rowsWritten;
+              : tally.rowsWritten + part.rowsWritten;
         }
         // A layer that reported nothing ran statements nobody counted.
-        if (!counted) spent.rowsRead = spent.rowsWritten = null;
+        if (!counted) tally.rowsRead = tally.rowsWritten = null;
         tell(
           cost,
           costOf(
             locators.length,
-            spent,
+            tally,
             out === null
               ? null
               : searches.map((i) => slotCost(i, locators[i], out[i]?.[1])),

@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Added — `spent`, a provisional refusal code for doors
+
+When an asker's search allowance is used up, a door needs something honest for
+the slot: a read trimmed or an empty page is a quiet partial answer.
+`searchRefusal("spent", message, <when the allowance resets>)` is that answer.
+`isSearchRefusal` recognises it. It is **provisional**: the convention's owner
+has still to confirm that the code exists and what it is called. Only a door
+emits it (no search node does; `EngineRefusalCode` is every code but this one),
+and it is never a wall: it states what the service will do for this asker now,
+nothing about who may see what, and must never be used for authorization. See
+`src/search/PROTOCOLS.md`.
+
 ### Added — what one read of a search cost
 
 A door in front of a search node charges the key that asked, and the executor's

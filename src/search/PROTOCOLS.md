@@ -161,10 +161,10 @@ A search slot holds one of two things:
   ```
 
 `isSearchRefusal(payload)` tells them apart (exported from
-`@bandeira-tech/b3nd-save/search`, with the `SearchRefusal` type and the
-`searchRefusal(code, message, waitingOn?)` constructor). Ask it of a search
-locator's slot only: a plain read's slot holds a record, and a record may look
-like anything.
+`@bandeira-tech/b3nd-save/search`, with the `SearchRefusal` type, the
+`searchRefusal(code, message, waitingOn?)` constructor, and `EngineRefusalCode`,
+the codes a node refuses with). Ask it of a search locator's slot only: a plain
+read's slot holds a record, and a record may look like anything.
 
 | `code`     | what happened                                                                                                                                                 | `waitingOn`                                                       | a reader                                                   |
 | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- | ---------------------------------------------------------- |
@@ -174,19 +174,25 @@ like anything.
 | `unserved` | the index the search names (`x-search.index`) is not served here: never, or retired                                                                           | absent                                                            | asks under one the message says is served                  |
 | `filling`  | the index the search is answered from is filling (the one it names; a Durable Object node's own, while its follower sweeps); it is never answered part-filled | absent                                                            | asks the version served meanwhile, or again later          |
 
+| `spent` | **provisional, and a door's only**
+([below](#spent-provisional-and-a-doors-only)): the asker's search allowance is
+used up; no search node emits it | when the allowance resets | shows the others'
+answers; asks again after `waitingOn` |
+
 `message` is for people: what happened, and, for `unserved` and `filling`, what
 the node does serve and how far the fill stands. Switch on `code`, never on
 `message`.
 
 ### Never a wall
 
-Every code describes the node's state, never the asker's rights. No refusal
-means "you may not": there is no `forbidden` code, and a door must not invent
-one. A door in front of a search node keeps the reader inside their walls by
-answering a locator outside them as nothing (an empty answer), so a miss and a
-wall read the same and a refusal never tells a reader that something they may
-not see exists. Authorization stays at the door; a refusal slot is only ever the
-node saying what state it is in.
+Every code describes the state of the service (the node's; for `spent`, the
+door's toward this asker), never the asker's rights. No refusal means "you may
+not": there is no `forbidden` code, and a door must not invent one. A door in
+front of a search node keeps the reader inside their walls by answering a
+locator outside them as nothing (an empty answer), so a miss and a wall read the
+same and a refusal never tells a reader that something they may not see exists.
+Authorization stays at the door; a refusal slot is only ever the node saying
+what state it is in.
 
 ### What reaches a browser
 
@@ -194,6 +200,53 @@ node saying what state it is in.
 behind. An operator's edge may strip or rename them before an answer leaves for
 a browser (`waitingOn: "search"`, a generic message). `code` stays as it is: it
 is the stable part a reader switches on.
+
+### `spent`: provisional, and a door's only
+
+> **Provisional.** The code below is here so that a door has something honest to
+> answer with today. The owner of this convention has not yet confirmed that it
+> exists, or that `spent` is its name. Until that is settled, treat both as
+> subject to change, and do not build on the name beyond one switch arm.
+
+A door that charges an asker for searches (see [`cost.ts`](cost.ts)) reaches a
+point where the asker's allowance is used up. What it puts in the search's slot
+then must not be a quiet partial answer. Reading fewer places than asked, or
+answering an empty page, both tell the reader "nothing matched" where the truth
+is "I did not look", and this package refuses that everywhere else. So the door
+answers the slot with a refusal:
+
+```ts
+searchRefusal(
+  "spent",
+  "This key's search allowance for the hour is used up",
+  "2026-12-21T06:00:00Z", // waitingOn: when the allowance resets
+);
+// { refused: { code: "spent", message, waitingOn } }
+```
+
+- **Only a door emits it.** No search node here ever answers `spent`: a node
+  does not know who asks, or what they may spend. `EngineRefusalCode` is every
+  code but this one, and it is the type the nodes refuse with. `isSearchRefusal`
+  recognises it, so a reader tells it from an answer as it does any other
+  refusal.
+- **`waitingOn` is when the allowance resets**, as the door words it (an
+  instant, "the next hour"). For the other codes `waitingOn` names what the node
+  waited on; here it names what the asker waits on.
+- **A reader** shows the other slots' answers, and asks again after `waitingOn`.
+  Asking sooner is answered the same.
+
+It is not a wall, and must not become one. Like `deadline` and `unserved`, it
+states the condition of the service toward this asker now: what the door will
+do, not what the asker may see. It says nothing about whether records exist
+behind a locator. A door must never use it to say "you may not", and must not
+let it show where the walls are either: once the allowance is spent, every
+search of the read is answered `spent` alike, those outside the asker's walls
+included. Were only the locators inside the walls refused, and the others
+answered as nothing ([Never a wall](#never-a-wall)), the difference would tell
+the asker which is which.
+
+Of [what reaches a browser](#what-reaches-a-browser): the `code` stays as it is,
+and `waitingOn` here names nothing internal, so an edge may pass it on.
 
 ### What throws instead
 
