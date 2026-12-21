@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Fixed — the `workerd` test harness waited forever on a wrapper script
+
+`tests/durable/workerd.ts`, handed `node_modules/.bin/workerd` (a Node script
+that starts the binary as a child) as `B3ND_WORKERD`, had its first request
+accepted and never answered: the suite waited 16 minutes at no CPU. It now
+refuses a path that names a script (or no file) before it starts anything,
+saying what to pass, and every request has a bound (`requestMs`, required), so a
+runtime that stops answering fails the test that asked. `src/durable/README.md`
+says that the `workerd` checks are skipped unless `B3ND_WORKERD` is set, so the
+pre-push hook does not cover the engine's own behaviour.
+
 ### Added — an index written in the store's own transaction, and an explicit choice of who writes it
 
 How an FTS5 index is kept is now said at every mount. See

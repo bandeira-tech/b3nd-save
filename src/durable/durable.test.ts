@@ -466,6 +466,9 @@ Deno.test({
         new URL("../../tests/durable/worker.ts", import.meta.url),
       ),
       compatibilityDate: "2026-06-01",
+      // The slowest request here is a conformance run of a few seconds;
+      // on a loaded machine it has taken over a minute.
+      requestMs: 300_000,
     });
     try {
       const pass = async (path: string, body: unknown) => {
@@ -646,6 +649,9 @@ Deno.test({
         new URL("../../tests/durable/worker.ts", import.meta.url),
       ),
       compatibilityDate: "2026-06-01",
+      // The slowest request here is a conformance run of a few seconds;
+      // on a loaded machine it has taken over a minute.
+      requestMs: 300_000,
     });
     try {
       const pass = async (path: string, body: unknown) => {

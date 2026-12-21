@@ -339,7 +339,25 @@ because the index writes on the transaction the store opened.
 ## Conformance, in `workerd`
 
 `B3ND_WORKERD=<workerd binary> deno test -A src/durable/durable.test.ts` bundles
-`tests/durable/worker.ts` and runs it in `workerd`, objects on a local disk:
+`tests/durable/worker.ts` and runs it in `workerd`, objects on a local disk.
+
+**These checks are skipped unless `B3ND_WORKERD` is set.** The pre-push hook and
+the unit job run without it, so for this folder they cover only what runs on a
+stand-in (the executor, the refusals, the long-address and mount checks over a
+local SQLite that refuses what a Durable Object refuses), never the engine
+itself. Run the line above by hand before pushing a change to `src/durable/`,
+`src/search/fts5.ts`, `src/search/indexed.ts` or `src/sqlite/store.ts`.
+
+`B3ND_WORKERD` must name the `workerd` binary itself: the file at `bin/workerd`
+of the `@cloudflare/workerd-<os>-<arch>` package, under `node_modules`. It must
+not be `node_modules/.bin/workerd`, which is a Node script that starts the
+binary as a child: driven through it, the first request was accepted and never
+answered, and the suite waited 16 minutes at no CPU. The harness now refuses a
+path that names a script before it starts anything, and gives every request a
+bound (`requestMs`), so a runtime that stops answering fails the test that asked
+with what was waited for and what to pass.
+
+What it checks there:
 
 | check                                                                                                                          | runs                                    | result |
 | ------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------- | ------ |

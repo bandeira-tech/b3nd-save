@@ -269,6 +269,8 @@ const rt = await startWorkerd({
   workerd: WORKERD,
   entry: fromFileUrl(new URL("./durable/worker.ts", import.meta.url)),
   compatibilityDate: "2026-06-01",
+  // A fill of one place at the largest size, on a loaded machine.
+  requestMs: 600_000,
 });
 try {
   for (const scale of SCALES) {
