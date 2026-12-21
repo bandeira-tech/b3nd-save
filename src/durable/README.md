@@ -379,8 +379,8 @@ up to 30,000 values. They now bind at most 100.
 
 ## Measured
 
-`B3ND_WORKERD=<binary> deno run -A tests/durable-measure.ts --runs=3`. The
-fixture (`tests/durable/fixture.ts`): 20 places of notes, tasks, contacts,
+`B3ND_WORKERD=<binary> deno run -A tests/durable-measure.ts --runs=3 --wait-while=<pattern>`.
+The fixture (`tests/durable/fixture.ts`): 20 places of notes, tasks, contacts,
 events and bookmarks, made-up words drawn by a Zipf law; 400 records a place at
 1× (8,000), 2,000 at 5× (40,000); about 320 bytes a record with its URI. One
 object per configuration. A typist types four queries a letter at a time (a
@@ -396,26 +396,32 @@ Rows are the cursor's `rowsRead`, summed over a search's statements. Times are
 inside the object (`performance.now()`, whole milliseconds in `workerd`). CPU is
 the `workerd` process's CPU time per request (an empty request: 0.1 ms). Every
 figure is the median of 3 runs, one typist, `deadlineMs` 2000, unless said.
-**The machine carried other agents' work: load average 5.6 to 22 during the
-runs** (recorded per step in the JSON); rows and bytes do not depend on it,
-times do.
+
+Measured on 2026-12-21 between 05:29 and 05:59, on a machine other work shares.
+Each timed run waited until the machine's other bench had ended, and the load
+average is recorded with every run in the JSON: **3 to 9 during the runs
+reported here** (3.1 to 3.7 for the small fixture's keystrokes, 5 to 9 for the
+large one's, 3.6 to 8.6 for the writes during searches). The small fixture was
+first measured at a load of 17 to 22 and measured again; those first times are
+not used. Rows and bytes do not depend on the load, times do.
 
 ### Rows and bytes per keystroke
 
 | scale | places | find: rows read | find: bytes | FTS5: rows read (max) | FTS5 `[1,2,3]`: rows read | FTS5: bytes |
 | ----- | ------ | --------------- | ----------- | --------------------- | ------------------------- | ----------- |
-| 1×    | 2      | 802             | 256 KB      | 149 (519)             | 135                       | 2.0 KB      |
-| 1×    | 5      | 2,005           | 634 KB      | 338 (1,091)           | 324                       | 4.8 KB      |
-| 1×    | 20     | 8,020           | 2.5 MB      | 1,334 (4,591)         | 1,320                     | 19.7 KB     |
-| 5×    | 2      | 4,002           | 1.3 MB      | 426 (1,146)           | 404                       | 1.7 KB      |
-| 5×    | 5      | 10,005          | 3.2 MB      | 995 (2,637)           | 972                       | 4.6 KB      |
-| 5×    | 20     | 40,020          | 12.7 MB     | 4,006 (10,343)        | 3,984                     | 20.3 KB     |
+| 1×    | 2      | 802             | 256 KB      | 131 (484)             | 117                       | 2.0 KB      |
+| 1×    | 5      | 2,005           | 634 KB      | 298 (1,006)           | 284                       | 4.8 KB      |
+| 1×    | 20     | 8,020           | 2.5 MB      | 1,156 (3,976)         | 1,142                     | 19.7 KB     |
+| 5×    | 2      | 4,002           | 1.3 MB      | 392 (970)             | 369                       | 1.7 KB      |
+| 5×    | 5      | 10,005          | 3.2 MB      | 924 (2,332)           | 902                       | 4.6 KB      |
+| 5×    | 20     | 40,020          | 12.7 MB     | 3,630 (9,046)         | 3,607                     | 20.3 KB     |
 
-The find reads every record of every place on every keystroke; FTS5 reads 5 to
-10 times fewer rows and answers 130 to 740 times fewer bytes. (The FTS5 columns
-above were measured before the first round was sized from `limit`;
-[below](#the-first-round-sized-from-limit) is what that changed, keystroke by
-keystroke.) Its costliest keystrokes are the first one or two letters:
+The find reads every record of every place on every keystroke; FTS5 reads 6 to
+11 times fewer rows and answers 130 to 740 times fewer bytes. Before the first
+round was sized from `limit` it read 149, 338, 1,334, 426, 995 and 4,006 rows in
+the same six rows of the table: 8 to 15 % more
+([below](#the-first-round-sized-from-limit), keystroke by keystroke). Its
+costliest keystrokes are the first one or two letters:
 
 | one search, 20 places, 5× | candidates (MATCH) | walk (`_docs`) | page's records | vocabulary, other | total |
 | ------------------------- | ------------------ | -------------- | -------------- | ----------------- | ----- |
@@ -497,32 +503,34 @@ and not FTS5's reads of its own segments: a `count(*)` over 20,000 matches read
 
 ### Time, CPU, deadlines
 
-| scale | places | find p50 / p95 ms | find CPU ms | FTS5 p50 / p95 ms | FTS5 CPU ms | FTS5 `[1,2,3]` p50 / p95 ms | FTS5 `[1,2,3]` CPU ms |
-| ----- | ------ | ----------------- | ----------- | ----------------- | ----------- | --------------------------- | --------------------- |
-| 1×    | 2      | 6 / 10            | 6.4         | 1 / 3             | 1.0         | 0 / 1                       | 0.6                   |
-| 1×    | 20     | 275 / 1,646 \*    | 123         | 9 / 41            | 11          | 10 / 29                     | 8.0                   |
-| 5×    | 2      | 39 / 57           | 39          | 3 / 18            | 4.5         | 1 / 3                       | 1.3                   |
-| 5×    | 5      | 131 / 572         | 116         | 7 / 38            | 9.1         | 2 / 12                      | 5.0                   |
-| 5×    | 20     | 363 / 505         | 338         | 24 / 142          | 30          | 8 / 32                      | 14                    |
+| scale | places | find p50 / p95 ms | find CPU ms | FTS5 p50 / p95 ms | FTS5 CPU ms | FTS5 `[1,2,3]` p50 / p95 ms | FTS5 `[1,2,3]` CPU ms | load |
+| ----- | ------ | ----------------- | ----------- | ----------------- | ----------- | --------------------------- | --------------------- | ---- |
+| 1×    | 2      | 6 / 7             | 6.4         | 1 / 3             | 1.3         | 1 / 2                       | 0.9                   | 3.1  |
+| 1×    | 5      | 14 / 16           | 15          | 1 / 7             | 2.0         | 1 / 3                       | 1.0                   | 3.2  |
+| 1×    | 20     | 58 / 89           | 60          | 5 / 26            | 7.5         | 3 / 9                       | 4.5                   | 3.3  |
+| 5×    | 2      | 34 / 56           | 35          | 2 / 14            | 4.0         | 1 / 3                       | 1.0                   | 7.1  |
+| 5×    | 5      | 78 / 114          | 79          | 5 / 31            | 7.5         | 1 / 5                       | 2.7                   | 9.0  |
+| 5×    | 20     | 339 / 380         | 312         | 21 / 129          | 30          | 10 / 54                     | 12.5                  | 7.0  |
 
-\* load average rose from 9.6 to 22 during this step.
+Four typists at once on one object, 20 places, at the client, p50 / p95 ms: at
+5×, find 1,314 / 1,350, FTS5 116 / 398, FTS5 `[1,2,3]` 29 / 105 (load 5 to 7);
+at 1×, find 246 / 275, FTS5 26 / 65, FTS5 `[1,2,3]` 12 / 27 (load 3.5).
 
-Four typists at once on one object, 5×, 20 places, at the client: find 1,488 /
-2,471 ms p50 / p95; FTS5 142 / 446; FTS5 `[1,2,3]` 40 / 118.
-
-`deadlineMs` of 300, 500 and 2000 gave the same rows and, within noise, the same
-times. Of 6,480 FTS5 searches across the three deadlines, **none was partial**;
-one configuration had a blank answer in its median run (1 of 50: 5×, 20 places,
-four typists, 300 ms), where the other typists' work inside the object counted
-against its clock. At these sizes the deadline does not bind; see
-[the clock](#the-clock) for why a deployed object may not keep it at all.
+Of the 2,160 FTS5 searches in these runs, all under `deadlineMs` 2000, **none
+was partial or blank**. Measured before the changes on this branch, `deadlineMs`
+of 300, 500 and 2000 gave the same rows and, within noise, the same times: of
+6,480 searches none was partial, and one configuration had a blank answer in its
+median run (1 of 50: 5×, 20 places, four typists, 300 ms), where the other
+typists' work inside the object counted against its clock. At these sizes the
+deadline does not bind; see [the clock](#the-clock) for why a deployed object
+may not keep it at all.
 
 ### Prefix lists
 
 | scale | database, `[]` | database, `[1,2,3]` | 1–2 letter keystrokes, 20 places: rows read | p50 ms, `[]` → `[1,2,3]` |
 | ----- | -------------- | ------------------- | ------------------------------------------- | ------------------------ |
-| 1×    | 9.30 MB        | 9.93 MB (+6.7 %)    | 2,838 → 2,807                               | 40 → 20                  |
-| 5×    | 45.8 MB        | 48.7 MB (+6.3 %)    | 3,974 → 3,943                               | 83 → 10                  |
+| 1×    | 9.30 MB        | 9.93 MB (+6.7 %)    | 2,108 → 2,077                               | 16 → 3                   |
+| 5×    | 45.8 MB        | 48.7 MB (+6.3 %)    | 3,437 → 3,406                               | 74 → 13                  |
 
 Prefix lists buy time, not rows: the merge they spare happens inside FTS5, which
 `rowsRead` does not count, and they spare the vocabulary lookup (31 rows).
@@ -538,7 +546,7 @@ with `tests/durable-measure.ts --phases=fill,writes`:
 | records and journal              | 6 (6)  | 4                      | 4                     | 4                    | 4       | 6.3 / 31.3 MB    |
 | `index: "inline"`                | 6 (6)  | 4                      | 1                     | 3                    | 3       | 7.0 / 34.7 MB    |
 | `index: "follow"`                | 10 (9) | 8                      | 5                     | 7                    | 7       | 9.3 / 45.8 MB    |
-| follow, journal at its retention | 11     | 9                      |                       |                      | 8       |                  |
+| follow, journal at its retention | 11     | 9                      | 6                     | 8                    | 8       |                  |
 
 Rows read per record write, beside them: inline 1, 4, 2, 3, 3 in the same order;
 follow 5, 8, 6, 7, 6. With prefix lists `[1,2,3]` every figure above is the same
@@ -585,6 +593,59 @@ words name it alone. Each long word is two statements (the words the index holds
 that start with it, then whether it holds the word itself), which is 20 of the
 21 for five ids.
 
+### Writes landing during searches
+
+Four typists search twenty places, each sending its next search when the last is
+answered, while one note is saved again every 500 ms with other words (an
+edit-heavy note): 40 saves a run, 20 s. Beside it, the same typists with nobody
+saving. `--phases=amid`; medians of 3 runs.
+
+Each search's rows are its own, from the node's `cost`, whatever else ran in the
+object meanwhile. "Findable" is the time from the start of a save to the first
+search that finds its new words, asked again every millisecond until it does,
+inside the object.
+
+| scale | index  | prefix lists | saving | searches a second | rows read per search | search p50 / p95 ms, in the object | at the client | rows written / read per save | findable p50 / p95 / max ms | load       |
+| ----- | ------ | ------------ | ------ | ----------------- | -------------------- | ---------------------------------- | ------------- | ---------------------------- | --------------------------- | ---------- |
+| 1×    | inline | `[]`         | no     | 105               | 1,050                | 6 / 30                             | 32 / 89       |                              |                             | 3.6 to 5.4 |
+| 1×    | inline | `[]`         | yes    | 91                | 1,053                | 6 / 36                             | 37 / 103      | 4 / 4                        | 1 / 1 / 1                   | 6.1 to 8.2 |
+| 1×    | inline | `[1,2,3]`    | no     | 189               | 1,042                | 3 / 11                             | 19 / 38       |                              |                             | 8.0 to 8.6 |
+| 1×    | inline | `[1,2,3]`    | yes    | 178               | 1,041                | 4 / 12                             | 21 / 39       | 4 / 4                        | 1 / 1 / 1                   | 8.0 to 8.2 |
+| 1×    | follow | `[]`         | no     | 102               | 1,056                | 6 / 31                             | 33 / 89       |                              |                             | 7.4 to 7.7 |
+| 1×    | follow | `[]`         | yes    | 94                | 1,051                | 6 / 32                             | 36 / 103      | 8 / 8                        | 11 / 55 / 81                | 6.3 to 6.9 |
+| 1×    | follow | `[1,2,3]`    | no     | 203               | 1,041                | 3 / 10                             | 18 / 37       |                              |                             | 7.3 to 7.8 |
+| 1×    | follow | `[1,2,3]`    | yes    | 183               | 1,040                | 4 / 11                             | 20 / 38       | 8 / 8                        | 12 / 24 / 27                | 7.0 to 7.7 |
+| 5×    | inline | `[]`         | no     | 22                | 3,609                | 20 / 131                           | 119 / 552     |                              |                             | 4.8 to 5.4 |
+| 5×    | inline | `[]`         | yes    | 22                | 3,572                | 22 / 134                           | 126 / 584     | 4 / 4                        | 1 / 1 / 1                   | 3.8 to 4.7 |
+| 5×    | inline | `[1,2,3]`    | no     | 88                | 3,483                | 6 / 25                             | 42 / 86       |                              |                             | 3.6 to 5.0 |
+| 5×    | inline | `[1,2,3]`    | yes    | 81                | 3,480                | 7 / 26                             | 46 / 92       | 4 / 4                        | 0 / 1 / 1                   | 4.7 to 6.1 |
+| 5×    | follow | `[]`         | no     | 23                | 3,586                | 21 / 133                           | 123 / 554     |                              |                             | 4.4 to 5.0 |
+| 5×    | follow | `[]`         | yes    | 22                | 3,585                | 22 / 134                           | 128 / 577     | 8 / 8                        | 57 / 224 / 537              | 4.9 to 5.4 |
+| 5×    | follow | `[1,2,3]`    | no     | 87                | 3,479                | 6 / 24                             | 42 / 87       |                              |                             | 4.7 to 5.2 |
+| 5×    | follow | `[1,2,3]`    | yes    | 80                | 3,487                | 7 / 28                             | 46 / 94       | 8 / 8                        | 28 / 85 / 87                | 4.5 to 4.9 |
+
+- **A save every half second does not move the searches.** p50 moves by 0 to 2
+  ms, p95 by 1 to 6 ms, and the typists get through 1 to 14 % fewer searches
+  (the searches that look for each save are among what they wait behind). No
+  search was cut by its deadline, and no statement was refused.
+- **A save costs what a rewrite costs**: 4 rows written and 4 read inline, 8 and
+  8 following, as in [Writes and storage](#writes-and-storage). The searches
+  around it do not change that.
+- **Inline, a save is findable by the next read**: every save was found by the
+  first search asked after it, a millisecond from its start.
+- **Following, a save waits for the follower's turn.** The follower runs in the
+  same object as the typists, between their searches, and a search holds the
+  object for as long as it takes: 11 ms p50 and 81 ms at most at 1×; 57 ms p50,
+  224 ms p95 and 537 ms at most at 5× without prefix lists, where a search's own
+  p95 is 134 ms; 28 / 85 / 87 ms with `[1,2,3]`. A person who saves and then
+  searches finds the note, in either mode, within the 250 ms an omnibar waits
+  after a key; the one case measured past that is the worst save when following
+  a large index with no prefix lists (537 ms).
+- The two modes search alike, as they should: the index is the same rows.
+
+Not measured: more than one writer, saves in batches, and a save while a fill
+runs (following, a search is then refused; inline there is no fill).
+
 ### Memory and cold wake
 
 The `workerd` process's resident size, a fresh process, one object woken, one
@@ -593,12 +654,13 @@ typist's session over 20 places: find 43.6 → 98.7 MB at 1×, 44.3 → 442.8 MB
 MB; reading 12.7 MB of records a keystroke does not fit beside much else.
 
 Cold wake, the process restarted over the same disk, then the first search of
-one object (5 places, three letters): at 5× (load 8), 29 ms to start the process
-and 15 to 19 ms to answer, the object's build taking 2 to 3 ms and reading 47
-rows (the tables checked, the follower's position); at 1× (load 17), 88 to 131
-ms and 26 to 65 ms. A restart reads the journal from the saved position and
-sweeps nothing. This is a local process start, not Cloudflare's: placement,
-isolate start and storage open there are not measured.
+one object (5 places, three letters): at 5× (load 5), 28 to 57 ms to start the
+process and 16 to 23 ms to answer, the object's build taking 2 to 3 ms and
+reading 47 rows (the tables checked, the follower's position); at 1× (load 4),
+28 to 31 ms and 10 to 12 ms. A restart reads the journal from the saved position
+and sweeps nothing. This is a local process start, not Cloudflare's: placement,
+isolate start and storage open there are not measured. (The resident sizes above
+were measured before the changes on this branch, and not again.)
 
 ## What is not proven
 
@@ -608,6 +670,6 @@ isolate start and storage open there are not measured.
   `deadlineMs` ever cuts a search there.
 - Production cold starts, eviction, and memory per isolate (only the local
   process's resident size was measured).
-- Concurrency inside one object beyond four typists, and writes landing while
-  typists search.
+- Concurrency inside one object beyond four typists and one writer saving every
+  half second.
 - D1.

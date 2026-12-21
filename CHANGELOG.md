@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Measured — writes landing during searches, and the Durable Object figures again
+
+`tests/durable-measure.ts --phases=amid`: four typists searching twenty places
+while one note is saved again every 500 ms, for each way of keeping the index,
+in `workerd`. Searches do not move (p50 by 0 to 2 ms). A save is findable by the
+next read with `index: "inline"`; following, after 11 to 57 ms at the median and
+537 ms at worst (40,000 records, no prefix lists). The rows, bytes, times and
+cold-wake figures of `src/durable/README.md` were measured again after the
+changes above, at a load average of 3 to 9. The measure's `--wait-while` no
+longer counts the measure itself, and takes `--wait-minutes` and
+`--wait-except`.
+
 ### Fixed — the `workerd` test harness waited forever on a wrapper script
 
 `tests/durable/workerd.ts`, handed `node_modules/.bin/workerd` (a Node script

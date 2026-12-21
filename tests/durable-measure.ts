@@ -7,6 +7,7 @@
  *       [--scales=1,5] [--places=2,5,20] [--deadlines=300,500,2000] \
  *       [--typists=1,4] [--runs=3] [--json=<file>] \
  *       [--wait-while=<pattern>] [--wait-minutes=150] \
+ *       [--wait-except=<text>] \
  *       [--phases=fill,writes,typing,memory,wake,explain,rows,amid] \
  *       [--modes=plain,journal,inline,follow] [--saves=40]
  *
@@ -50,7 +51,8 @@
  *
  * `--wait-while=<pattern>`: before each timed step, wait while a process
  * matching `pattern` runs (polled every 60 s, for `--wait-minutes` at most,
- * 150 unless given; this process and its parents are not counted), so a
+ * 150 unless given; this process and its parents are not counted, nor any
+ * whose command line holds `--wait-except`), so a
  * timing does not share the machine with it. Load averages are recorded
  * with every step either way.
  */
@@ -81,6 +83,7 @@ const RUNS = Number(flag("runs", "3"));
 const JSON_OUT = flag("json", "");
 const WAIT_WHILE = flag("wait-while", "");
 const WAIT_MINUTES = Number(flag("wait-minutes", "150"));
+const WAIT_EXCEPT = flag("wait-except", "");
 const PHASES = new Set(
   flag("phases", "fill,writes,typing,memory,wake,explain").split(","),
 );
@@ -126,11 +129,15 @@ async function quiet(): Promise<string> {
   const t0 = Date.now();
   for (;;) {
     const { stdout } = await new Deno.Command("pgrep", {
-      args: ["-f", WAIT_WHILE],
+      args: ["-fl", WAIT_WHILE],
       stdout: "piped",
     }).output();
+    // Not counted: this process and its parents, and whatever
+    // `--wait-except` names (a `tail -f` left following a log is not work).
     const others = new TextDecoder().decode(stdout).split("\n")
-      .map(Number).filter((pid) => pid > 0 && !own.has(pid));
+      .filter((line) => line.trim() !== "")
+      .filter((line) => !own.has(Number(line.trim().split(" ")[0])))
+      .filter((line) => WAIT_EXCEPT === "" || !line.includes(WAIT_EXCEPT));
     if (others.length === 0) {
       return Date.now() - t0 < 1000
         ? "quiet"
