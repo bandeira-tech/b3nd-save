@@ -447,7 +447,9 @@ existing node over any executor"):
   the index's statements handed back for the read, and `recordsRead` the records
   your node read for the pages: an executor that charges each drained row to the
   read that ran the statement counted `rowsDrained + recordsRead` rows for a
-  read of searches.
+  read of searches. On the write side the index drains one row per record it
+  already holds (it looks up what the record said before) and none for a new
+  one; those are the write's, not any read's.
 
 Rows written per record in a Durable Object, on top of the record's own: 3 new,
 3 rewritten with other words, none rewritten with the same, 2 rewritten to no
@@ -1282,6 +1284,16 @@ wants a miss and a wall to read alike maps its own refusals to an empty answer.
 
 ## Not covered yet
 
+- An index written in the store's own transaction (`indexed`) around a store
+  that also carries this package's journal: each wrapper needs the store itself.
+  A node that wants both follows the journal.
+- A search word neither dense nor rare (two letters, typically): FTS5's two ways
+  of finding the page both double until the engine runs out, and together read
+  more than either would alone. The index's vocabulary could say how many
+  records hold a word before a side is chosen; nothing asks it that.
+- `spent` is provisional: the refusal convention's owner has not confirmed the
+  code or its name
+  ([`PROTOCOLS.md`](PROTOCOLS.md#spent-provisional-and-a-doors-only)).
 - A deadline on postings and scan: they wait on the node behind only, and take
   no `deadlineMs`.
 - A statement of FTS5 cannot be stopped once started: the seam to SQLite is

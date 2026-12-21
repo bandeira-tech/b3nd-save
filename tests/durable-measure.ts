@@ -5,7 +5,8 @@
  *
  *     B3ND_WORKERD=/path/to/workerd deno run -A tests/durable-measure.ts \
  *       [--scales=1,5] [--places=2,5,20] [--deadlines=300,500,2000] \
- *       [--typists=1,4] [--runs=3] [--json=<file>] [--wait-while=<pattern>] \
+ *       [--typists=1,4] [--runs=3] [--json=<file>] \
+ *       [--wait-while=<pattern>] [--wait-minutes=150] \
  *       [--phases=fill,writes,typing,memory,wake,explain,rows,amid] \
  *       [--modes=plain,journal,inline,follow] [--saves=40]
  *
@@ -48,7 +49,8 @@
  * same typists with no saves stands beside it.
  *
  * `--wait-while=<pattern>`: before each timed step, wait while a process
- * matching `pattern` runs (polled every 60 s, at most 90 minutes), so a
+ * matching `pattern` runs (polled every 60 s, for `--wait-minutes` at most,
+ * 150 unless given; this process and its parents are not counted), so a
  * timing does not share the machine with it. Load averages are recorded
  * with every step either way.
  */
@@ -78,6 +80,7 @@ const TYPISTS = list("typists", "1,4");
 const RUNS = Number(flag("runs", "3"));
 const JSON_OUT = flag("json", "");
 const WAIT_WHILE = flag("wait-while", "");
+const WAIT_MINUTES = Number(flag("wait-minutes", "150"));
 const PHASES = new Set(
   flag("phases", "fill,writes,typing,memory,wake,explain").split(","),
 );
@@ -97,20 +100,45 @@ function load(): string {
   return Deno.loadavg().map((x) => x.toFixed(2)).join(" ");
 }
 
+/**
+ * This process and the ones it descends from. The pattern is on their own
+ * command lines (`--wait-while=<pattern>`), so `pgrep -f` finds them too,
+ * and a measure that counted them would wait for itself.
+ */
+async function ownProcesses(): Promise<Set<number>> {
+  const out = new Set<number>([Deno.pid]);
+  let pid = Deno.pid;
+  for (let i = 0; i < 16; i++) {
+    const { stdout } = await new Deno.Command("ps", {
+      args: ["-o", "ppid=", "-p", String(pid)],
+    }).output();
+    const parent = Number(new TextDecoder().decode(stdout).trim());
+    if (!Number.isInteger(parent) || parent <= 1) break;
+    out.add(parent);
+    pid = parent;
+  }
+  return out;
+}
+
 async function quiet(): Promise<string> {
   if (!WAIT_WHILE) return "not checked";
+  const own = await ownProcesses();
   const t0 = Date.now();
   for (;;) {
-    const { code } = await new Deno.Command("pgrep", {
+    const { stdout } = await new Deno.Command("pgrep", {
       args: ["-f", WAIT_WHILE],
-      stdout: "null",
+      stdout: "piped",
     }).output();
-    if (code !== 0) {
+    const others = new TextDecoder().decode(stdout).split("\n")
+      .map(Number).filter((pid) => pid > 0 && !own.has(pid));
+    if (others.length === 0) {
       return Date.now() - t0 < 1000
         ? "quiet"
         : `waited ${Math.round((Date.now() - t0) / 60_000)} min`;
     }
-    if (Date.now() - t0 > 90 * 60_000) return "busy after 90 min; measured";
+    if (Date.now() - t0 > WAIT_MINUTES * 60_000) {
+      return `busy after ${WAIT_MINUTES} min; measured`;
+    }
     await new Promise((r) => setTimeout(r, 60_000));
   }
 }

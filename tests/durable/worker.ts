@@ -17,6 +17,9 @@
  *     `transactionSync` inside a `transactionSync`.
  *   - `/conformance/batch` `{ counts, prefixes }`: reads of that many
  *     searches, with the statements the engine refused in each.
+ *   - `/conformance/ids` `{ records, prefixes }`: what a read of five
+ *     searches by an id of three words costs, with its one-letter word and
+ *     without (a measure, not a check).
  *   - `/conformance/observe` `{ seed, rounds, uris, retain }`:
  *     `observeConformance` over the node's journal, in the object.
  *   - `/conformance/cost` `{ prefixes }`: what `cost` is told of each of
@@ -324,6 +327,117 @@ export class Conformance extends DurableObject {
       return { ok: false, error: String(e?.stack ?? e) };
     } finally {
       await d?.stop();
+    }
+  }
+
+  /**
+   * Searches by an id shaped `c-<8 base-36>-<8 hex>`: three words, one of
+   * them a single letter that every record holds. One read of five such
+   * searches, `limit=4`, asked with all three words and with the
+   * one-letter word left out, over `records` records in twenty places:
+   * what each read cost.
+   */
+  async ids({ records, prefixes }) {
+    const n = ++made;
+    const { storage, refused } = watched(this.ctx);
+    const told = [];
+    const d = await durableSearchNode({
+      storage,
+      meter: null,
+      cost: (cost) => told.push(cost),
+      table: `i${n}`,
+      index: "inline",
+      journal: null,
+      follow: null,
+      search: {
+        textOf: (_uri, payload) => text(payload),
+        scope: [APP],
+        table: `i${n}_search`,
+        prefixes,
+        deadlineMs: 30_000,
+      },
+    });
+    try {
+      let seed = 12345;
+      const next = () => {
+        seed = (seed + 0x6d2b79f5) >>> 0;
+        let t = seed;
+        t = Math.imul(t ^ (t >>> 15), t | 1);
+        t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+        return (t ^ (t >>> 14)) >>> 0;
+      };
+      const id = () =>
+        `c-${next().toString(36).padStart(8, "0").slice(-8)}-${
+          next().toString(16).padStart(8, "0")
+        }`;
+      const places = 20;
+      const per = records / places;
+      const known = [];
+      for (let p = 0; p < places; p++) {
+        const folder = `${APP}ids/p${String(p).padStart(2, "0")}/`;
+        for (let at = 0; at < per; at += 200) {
+          const outputs = [];
+          for (let i = at; i < Math.min(per, at + 200); i++) {
+            const one = id();
+            if (i === 7) known.push({ folder, id: one });
+            outputs.push([`${folder}${one}`, `${one} item ${i % 97} of ${p}`]);
+          }
+          await put(d.node, outputs);
+        }
+      }
+      const out = [];
+      const ask = async (what, locators) => {
+        told.length = 0;
+        const answers = await d.node.read(locators);
+        const cost = told[0];
+        out.push({
+          what,
+          found: answers.reduce((a, [, slot]) => a + slot.length - 1, 0),
+          statements: cost.statements,
+          statementsRefused: cost.statementsRefused,
+          rounds: cost.rounds,
+          rowsRead: cost.rowsRead,
+          rowsDrained: cost.rowsDrained,
+          recordsRead: cost.recordsRead,
+          elapsedMs: cost.elapsedMs,
+        });
+      };
+      const words = (one, drop) =>
+        encodeURIComponent(drop ? one.slice(2) : one);
+      for (const format of ["", "&format=records"]) {
+        for (const drop of [false, true]) {
+          const which = drop ? "one-letter word dropped" : "all three words";
+          // One id, asked of five places: found in one, absent in four.
+          const { id: one } = known[0];
+          await ask(
+            `one id over five places, ${which}${format}`,
+            known.slice(0, 5).map(({ folder }) =>
+              `${folder}{id}?search=${words(one, drop)}&limit=4${format}`
+            ),
+          );
+          // Five ids, each asked of its own place: every one found.
+          await ask(
+            `five ids, each in its place, ${which}${format}`,
+            known.slice(5, 10).map(({ folder, id: own }) =>
+              `${folder}{id}?search=${words(own, drop)}&limit=4${format}`
+            ),
+          );
+          // Five ids asked of everything at once.
+          await ask(
+            `five ids over all twenty places, ${which}${format}`,
+            known.slice(10, 15).map(({ id: own }) =>
+              `${APP}ids/{place}/{id}?search=${
+                words(own, drop)
+              }&limit=4${format}`
+            ),
+          );
+        }
+      }
+      return { ok: true, records, prefixes, reads: out, refused };
+    } catch (e) {
+      return { ok: false, error: String(e?.stack ?? e) };
+    } finally {
+      await d.stop();
     }
   }
 
@@ -664,6 +778,10 @@ export default {
       if (parts[0] === "conformance" && parts[1] === "search") {
         const id = env.CONFORMANCE.idFromName(`search-${crypto.randomUUID()}`);
         return json(await env.CONFORMANCE.get(id).search(body));
+      }
+      if (parts[0] === "conformance" && parts[1] === "ids") {
+        const id = env.CONFORMANCE.idFromName(`ids-${crypto.randomUUID()}`);
+        return json(await env.CONFORMANCE.get(id).ids(body));
       }
       if (parts[0] === "conformance" && parts[1] === "mount") {
         const id = env.CONFORMANCE.idFromName(`mount-${crypto.randomUUID()}`);

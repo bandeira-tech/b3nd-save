@@ -133,7 +133,9 @@ INSERT INTO "{records}" (uri, "payload") VALUES (?, ?)[, (?, ?) …]      -- at 
 DELETE FROM "{records}" WHERE uri IN (?[, ? …])                          -- at retention
 ```
 
-Index, written (`ftsSearch` on `receive`, `backfillFts`):
+Index, written (`ftsSearch` with `receive: "index"`, `backfillFts`, and
+`indexed`, which sends the same statements inside the store's own transaction,
+after the records'):
 
 ```sql
 SELECT id, words FROM "{index}_docs" WHERE uri = ?
@@ -177,6 +179,7 @@ INSERT INTO "{index}_layout" (version) VALUES (?)
 SELECT version FROM "{index}_layout"
 SELECT name FROM sqlite_master WHERE name IN (?, ?)
 SELECT name, sql FROM sqlite_master WHERE name IN (?, ?)
+SELECT 1 AS n UNION ALL SELECT 1 AS n [UNION ALL …]   -- at mount: `batch` terms, to check the engine takes them
 CREATE TABLE IF NOT EXISTS "{index}_follow" (id INTEGER PRIMARY KEY CHECK (id = 1), position TEXT NOT NULL)
 SELECT position FROM "{index}_follow"
 INSERT INTO "{index}_follow" (id, position) VALUES (1, ?) ON CONFLICT (id) DO UPDATE SET position = excluded.position
@@ -551,6 +554,36 @@ and the database is 7.7 / 37.5 MB inline, 9.9 / 48.7 MB following.
   entry and one for the follower's saved position (once per batch it hands on),
   and one more once the journal is full and each write deletes the oldest entry.
   Writes are billed at a thousand times reads.
+
+### Searching by an id
+
+An id shaped `c-<8 base-36 characters>-<8 hex>` is three words to a search, and
+one of them is a single letter that every record holds. One read of five such
+searches, `limit=4`, over 20,000 and over 100,000 records in twenty places
+(`/conformance/ids` in the test Worker): the index's statements and the rows
+they read. The two sizes gave the same figures.
+
+| one read of                               | prefix lists | all three words        | the one-letter word left out |
+| ----------------------------------------- | ------------ | ---------------------- | ---------------------------- |
+| one id, asked of five places              | `[]`         | 6 statements, 33 rows  | 5 statements, 2 rows         |
+| five ids, each asked of its own place     | `[]`         | 22 statements, 41 rows | 21 statements, 10 rows       |
+| five ids, each asked of all twenty places | `[]`         | 22 statements, 41 rows | 21 statements, 10 rows       |
+| one id, asked of five places              | `[1,2,3]`    | 5 statements, 2 rows   | 5 statements, 2 rows         |
+| five ids, either way                      | `[1,2,3]`    | 21 statements, 10 rows | 21 statements, 10 rows       |
+
+Without prefix lists the letter costs one statement and 31 rows a read, at
+either size: the lookup of the words it starts, asked once for the batch. What
+the rows do not show is the merge behind it, since every record holds the
+letter: with it a read took 40 to 75 ms at 100,000 records and 9 to 31 ms at
+20,000, against 2 ms or less without (one run each on a loaded machine: an order
+of magnitude, not a measure). With a prefix list for one letter the word is read
+from its own list: the same statements, the same rows, about a millisecond.
+
+So leave words of one letter out of an id search, unless the index keeps a
+prefix list of that length. Leaving it out cannot lose the record: the two long
+words name it alone. Each long word is two statements (the words the index holds
+that start with it, then whether it holds the word itself), which is 20 of the
+21 for five ids.
 
 ### Memory and cold wake
 
