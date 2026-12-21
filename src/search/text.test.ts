@@ -88,7 +88,12 @@ type Flaw =
   // Pages a ranked order by URI alone, as if the key were not there.
   | "uriCursor"
   // Answers recent oldest first.
-  | "oldestFirst";
+  | "oldestFirst"
+  // A cursor slot whose locator is not the search as asked: another path,
+  // other words, an index nobody named.
+  | "cursorPath"
+  | "cursorSearch"
+  | "cursorIndex";
 
 function naive(
   textOf: Parameters<Parameters<typeof searchConformance>[0]>[0],
@@ -196,9 +201,21 @@ function naive(
           const key = keys.get(page[page.length - 1]);
           params.set("x-after", key === null ? "none" : String(key));
         }
+        // The cursor slot's locator: the search as asked, to read again.
+        let again = path;
+        if (flaw === "cursorPath") {
+          // The literal prefix the template was resolved to, not the
+          // template: the next page would be another search.
+          const hole = path.search(/[{*]/);
+          again = hole < 0 ? path : `${path.slice(0, hole)}**`;
+        }
+        if (flaw === "cursorSearch") params.set("search", search.terms[0]);
+        if (flaw === "cursorIndex") {
+          params.set("x-search.index", "app-a.notes@1");
+        }
         return [locator, [
           ...shape(page),
-          [`${path}?${params}`, { next: more ? page[page.length - 1] : null }],
+          [`${again}?${params}`, { next: more ? page[page.length - 1] : null }],
         ]];
       }));
     },
@@ -224,6 +241,9 @@ for (
     "undeleted",
     "shape",
     "silentOrder",
+    "cursorPath",
+    "cursorSearch",
+    "cursorIndex",
   ] as const
 ) {
   Deno.test(`searchConformance - a subject that is ${flaw} fails`, async () => {
@@ -247,6 +267,11 @@ for (
       // URIs where rows were asked for.
       shape: /where it asked for records/,
       silentOrder: /x-order=\w+ was answered; it must be refused/,
+      // The cursor slot's locator is the search as asked: its path (the
+      // template, hole for hole), its search, and no index nobody named.
+      cursorPath: /cursor slot that does not keep the path/,
+      cursorSearch: /cursor slot that does not keep its search/,
+      cursorIndex: /cursor slot that names app-a\.notes@1 in x-search\.index/,
     }[flaw];
     assertEquals(failed.startsWith("search conformance"), true, failed);
     assertEquals(why.test(failed), true, failed);

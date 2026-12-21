@@ -1200,7 +1200,14 @@ async function conformsAfterLiveFill(
           );
         },
       };
-    }, { seed: options.seed, globs: true, orders: options.orders });
+    }, {
+      seed: options.seed,
+      globs: true,
+      orders: options.orders,
+      // The reads below name the index for the reader: every cursor slot
+      // must name it too.
+      index: CORPUS_KEY,
+    });
   } finally {
     await made?.close();
   }
@@ -1209,6 +1216,32 @@ async function conformsAfterLiveFill(
   assert(seen.steps > 1, "the fill took more than one step");
   return seen;
 }
+
+Deno.test("declaredSearch (scan): a search that names no index, answered under a default one, is conformant and its cursor names that index", async () => {
+  for (const seed of [1, 2]) {
+    const { found } = await searchConformance(async () => {
+      const node = await declaredSearch(await memoryNode(), {
+        declarations: [corpus],
+        decoders: {},
+        cost: null,
+        ledger: memoryLedger(),
+        unnamed: { as: CORPUS_KEY },
+        layer: scanLayer,
+      });
+      return {
+        write: async (outputs) => void await node.receive(asBytes(outputs)),
+        // Read as asked: the reader names no index.
+        read: (locators) => node.read(locators),
+      };
+    }, {
+      seed,
+      globs: true,
+      orders: ["relevance", "recent"],
+      index: CORPUS_KEY,
+    });
+    assert(found > 0, `seed ${seed} found something`);
+  }
+});
 
 Deno.test("declaredSearch (fts5): declared while writes go on, refused while filling, conformant after", async () => {
   for (const seed of [1, 2, 3, 4]) {

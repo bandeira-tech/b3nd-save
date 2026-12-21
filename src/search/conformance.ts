@@ -32,11 +32,28 @@
  * Records then carry a time (`at`) that `TimeOf` reads and `TextOf` leaves
  * out; the draws for ranking come from a stream of their own, so a run
  * without `orders` asks exactly what it asked before.
+ *
+ * ## The cursor slot
+ *
+ * Every page of a search asked with a `limit` ends with a cursor slot,
+ * `[locator, { next }]`, and its locator is the search itself, to be read
+ * again for the next page. Whatever else it carries (`cursor`, `x-after`),
+ * it keeps, on every page, the last one too:
+ *
+ *   - the path as it was asked: the template or the glob, hole for hole,
+ *     never the literal prefix it was resolved to;
+ *   - `search`, as it was asked;
+ *   - `x-search.index`, the index the page was answered under: the one
+ *     the reader named; or, when the reader named none and the subject
+ *     answered under a default index (`ConformanceOptions.index`), that
+ *     index's name, so the reader learns the contract and the next page
+ *     is asked under it. A subject with no default names none.
  */
 
 import type { Output } from "@bandeira-tech/b3nd-core/types";
 import {
   AFTER_PARAM,
+  INDEX_PARAM,
   ORDER_PARAM,
   SEARCH_ORDERS,
   type SearchOrder,
@@ -87,6 +104,13 @@ export interface ConformanceOptions {
    * so the searches above ask what they asked before.
    */
   batches?: number;
+  /**
+   * The index the subject answers a search under when the search names
+   * none (`declaredSearch` with `unnamed: { as }`, say): every cursor slot
+   * must then name it in `x-search.index`. Default: none, and the cursor
+   * slot of a search that named no index must name none either.
+   */
+  index?: string;
 }
 
 /** The template every record of the corpus is written under. */
@@ -135,8 +159,50 @@ function prng(seed: number): () => number {
   };
 }
 
+/**
+ * Check a cursor slot's locator against the search it answers: see "The
+ * cursor slot". `unnamed` is the index a search naming none is answered
+ * under, or null.
+ */
+function checkCursor(
+  asked: string,
+  cursor: string,
+  unnamed: string | null,
+): void {
+  const [askedPath, askedQuery = ""] = asked.split("?");
+  const [path, query = ""] = cursor.split("?");
+  const was = new URLSearchParams(askedQuery);
+  if (!was.has("search")) return;
+  const is = new URLSearchParams(query);
+  if (path !== askedPath) {
+    throw new Error(
+      `${asked} answered a cursor slot that does not keep the path it was asked with: ${cursor}`,
+    );
+  }
+  if (is.get("search") !== was.get("search")) {
+    throw new Error(
+      `${asked} answered a cursor slot that does not keep its search: ${cursor}`,
+    );
+  }
+  const index = was.get(INDEX_PARAM) ?? unnamed;
+  if (is.get(INDEX_PARAM) !== index || is.getAll(INDEX_PARAM).length > 1) {
+    throw new Error(
+      `${asked} answered a cursor slot that names ${
+        is.getAll(INDEX_PARAM).join(" and ") || "no index"
+      } in ${INDEX_PARAM}, where the page was answered under ${
+        index ?? "none"
+      }: ${cursor}`,
+    );
+  }
+}
+
 /** The URIs of a listing answer: URIs, or `[uri, payload]` rows. */
-function urisOf(answer: unknown, locator: string, rows: "uris" | "records"): {
+function urisOf(
+  answer: unknown,
+  locator: string,
+  rows: "uris" | "records",
+  unnamed: string | null,
+): {
   uris: string[];
   next: string | null | undefined;
 } {
@@ -155,6 +221,7 @@ function urisOf(answer: unknown, locator: string, rows: "uris" | "records"): {
     ) {
       throw new Error(`${locator} asked for a page and has no cursor slot`);
     }
+    checkCursor(locator, slot[0], unnamed);
     next = slot[1].next === null ? null : slot[0];
     found = answer.slice(0, -1);
   }
@@ -222,6 +289,7 @@ export async function searchConformance(
   for (const order of orders) {
     if (!SEARCH_ORDERS.includes(order)) fail(`${order} is not an order`);
   }
+  const unnamed = options.index ?? null;
 
   // A sealed record has no text, whatever its payload holds. The time a
   // record carries is not its text.
@@ -413,7 +481,7 @@ export async function searchConformance(
       const [[, answer]] = await subject.read([at]);
       let shaped: ReturnType<typeof urisOf>;
       try {
-        shaped = urisOf(answer, at, rows);
+        shaped = urisOf(answer, at, rows, unnamed);
       } catch (e) {
         return fail((e as Error).message);
       }
@@ -549,7 +617,7 @@ export async function searchConformance(
         }
         let shaped: ReturnType<typeof urisOf>;
         try {
-          shaped = urisOf(answers[j][1], locator, asks[i].rows);
+          shaped = urisOf(answers[j][1], locator, asks[i].rows, unnamed);
         } catch (e) {
           return fail(`in a batch: ${(e as Error).message}`);
         }
