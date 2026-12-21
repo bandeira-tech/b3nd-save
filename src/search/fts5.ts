@@ -109,7 +109,10 @@
  * engine and the whole range walking; a word most records hold, with
  * `limit=20`, the other way round. So both are asked for a little, then
  * twice as much, until one is done, and the cost stays within a small
- * factor of the cheaper. (Asking the engine about each record walked
+ * factor of the cheaper. "A little" is what the page needs: the first
+ * round asks the engine for `limit + 1` candidates and walks three times
+ * as many records, so a keystroke that asks for five rows does not pay
+ * for sixteen. (Asking the engine about each record walked
  * reads no fewer rows and costs far more time: each question decodes
  * the word's whole list again.)
  *
@@ -289,10 +292,27 @@ const UNSEEN = new Map(
 export const TOKENIZER = "unicode61 remove_diacritics 2";
 
 /**
- * The first walk and the first ask of the engine take this many rows at
- * least; each round after takes twice as many as the one before.
+ * The candidates a search with no `limit` asks of the engine in its first
+ * round; each round after asks twice as many as the one before. A search
+ * with a `limit` starts from what its page needs instead (`firstRound`).
  */
 const FIRST_ROUND = 16;
+
+/**
+ * The size of a search's first round: candidates asked of the engine, and
+ * a third of the records walked. A page of `limit` rows needs `limit + 1`
+ * matches (the one more says whether others follow), so that is what the
+ * first round asks for: a search whose records mostly match is done in
+ * it, having walked three times that many records, and one that matches
+ * few is done when the engine runs out, as before. Asking for 16 whatever
+ * the limit read 86 rows a place to answer 5 rows of a word most records
+ * hold (measured in a Durable Object); sized from the limit, 36. A word
+ * neither dense nor rare is not helped: there both sides double until the
+ * engine runs out, and the sum does not depend on where they began.
+ */
+function firstRound(want: number): number {
+  return Number.isFinite(want) ? want : FIRST_ROUND;
+}
 
 /** Records walked per candidate asked of the engine, in each round. */
 const WALK_RATIO = 3;
@@ -1017,7 +1037,7 @@ export function gatedFtsSearch(
         found: [],
         from: start,
         strict: after,
-        round: Math.max(FIRST_ROUND, Number.isFinite(want) ? want : 0),
+        round: firstRound(want),
         done: matches[i] === null ? [] : null,
       };
     });

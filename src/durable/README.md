@@ -297,22 +297,82 @@ times do.
 | 5×    | 20     | 40,020          | 12.7 MB     | 4,006 (10,343)        | 3,984                     | 20.3 KB     |
 
 The find reads every record of every place on every keystroke; FTS5 reads 5 to
-10 times fewer rows and answers 130 to 740 times fewer bytes. Its costliest
-keystrokes are the first one or two letters:
+10 times fewer rows and answers 130 to 740 times fewer bytes. (The FTS5 columns
+above were measured before the first round was sized from `limit`;
+[below](#the-first-round-sized-from-limit) is what that changed, keystroke by
+keystroke.) Its costliest keystrokes are the first one or two letters:
 
 | one search, 20 places, 5× | candidates (MATCH) | walk (`_docs`) | page's records | vocabulary, other | total |
 | ------------------------- | ------------------ | -------------- | -------------- | ----------------- | ----- |
-| `s` (dense)               | 620                | 960            | 100            | 46                | 1,726 |
+| `s` (dense)               | 220                | 360            | 100            | 46                | 726   |
 | `Ko` (two letters)        | 3,628              | 5,472          | 100            | 46                | 9,246 |
-| `Kountoustru` (a name)    | 700                | 624            | 100            | 15                | 1,439 |
-| `husrous` (rare)          | 92                 | 0              | 45             | 15                | 152   |
+| `Kountoustru` (a name)    | 700                | 720            | 100            | 15                | 1,535 |
+| `husrous` (rare)          | 92                 | 18             | 45             | 15                | 170   |
 
-Per locator, the first round asks the engine for 16 candidates and walks 48
-records whatever the `limit` (`FIRST_ROUND`, `WALK_RATIO` in
-`../search/fts5.ts`), so a one-letter keystroke costs about 86 rows a place to
-answer 5. Two letters are the worst: matches neither dense enough for the walk
-nor rare enough for the engine, so both sides double for several rounds. A first
-round sized from `limit` is the lever left; it is not pulled here.
+Per locator, the first round asks the engine for `limit + 1` candidates and
+walks three times as many records (`firstRound`, `WALK_RATIO` in
+`../search/fts5.ts`): 6 and 18 for `limit=5`. A word most records hold is done
+in that round, for about 36 rows a place. Two letters are the worst: matches
+neither dense enough for the walk nor rare enough for the engine, so both sides
+double for several rounds.
+
+### The first round, sized from `limit`
+
+Before, the first round asked for 16 candidates and walked 48 records whatever
+the `limit`, so a one-letter keystroke cost about 86 rows a place to answer 5.
+Rows read per keystroke, before → after
+(`tests/durable-measure.ts --phases=fill,rows --modes=inline`): one search per
+role at 1, 2 and 4 letters, `limit=5`, `format=records`, the mean of the four
+roles. Rows do not depend on the machine's load.
+
+| scale | places | prefix lists | 1 letter      | 2 letters     | 4 letters     |
+| ----- | ------ | ------------ | ------------- | ------------- | ------------- |
+| 1×    | 2      | `[]`         | 199 → 129     | 355 → 323     | 130 → 117     |
+| 1×    | 5      | `[]`         | 451 → 276     | 822 → 761     | 291 → 273     |
+| 1×    | 20     | `[]`         | 1,831 → 1,026 | 3,380 → 3,126 | 1,119 → 1,052 |
+| 1×    | 2      | `[1,2,3]`    | 168 → 98      | 324 → 292     | 122 → 109     |
+| 1×    | 5      | `[1,2,3]`    | 420 → 245     | 791 → 730     | 283 → 265     |
+| 1×    | 20     | `[1,2,3]`    | 1,800 → 995   | 3,349 → 3,095 | 1,111 → 1,044 |
+| 5×    | 2      | `[]`         | 199 → 129     | 599 → 609     | 470 → 407     |
+| 5×    | 5      | `[]`         | 491 → 276     | 1,451 → 1,476 | 1,121 → 976   |
+| 5×    | 20     | `[]`         | 1,991 → 1,086 | 6,311 → 6,171 | 4,307 → 3,864 |
+| 5×    | 2      | `[1,2,3]`    | 168 → 98      | 568 → 578     | 462 → 399     |
+| 5×    | 5      | `[1,2,3]`    | 460 → 245     | 1,420 → 1,445 | 1,113 → 968   |
+| 5×    | 20     | `[1,2,3]`    | 1,960 → 1,055 | 6,280 → 6,140 | 4,300 → 3,856 |
+
+One letter reads 35 to 47 % fewer rows, four letters 6 to 14 % fewer. Two
+letters are where they were: 7 to 10 % fewer at 1×, within 2 % either way at 5×.
+By keystroke, 20 places at 5×, no prefix lists:
+
+| typed                                | rows read, before → after | statements, before → after |
+| ------------------------------------ | ------------------------- | -------------------------- |
+| `s`, `h`, `b` (most records in each) | 1,711 → 711               | 141 → 141                  |
+| `K` (a name's first letter)          | 2,831 → 2,211             | 155 → 185                  |
+| `st`                                 | 1,711 → 711               | 141 → 141                  |
+| `Ko`                                 | 9,231 → 9,231             | 207 → 257                  |
+| `hu`                                 | 8,431 → 8,751             | 203 → 253                  |
+| `ba`                                 | 5,871 → 5,991             | 185 → 233                  |
+| `stu`                                | 1,711 → 1,131             | 141 → 155                  |
+| `Koun`                               | 5,488 → 5,128             | 201 → 241                  |
+| `bark`                               | 9,892 → 9,039             | 216 → 265                  |
+| `husr` (rare)                        | 138 → 156                 | 67 → 69                    |
+
+What it does not do:
+
+- **Two letters.** `Ko` matches about 90 of a place's 2,000 records, on average.
+  The engine must hand all of them back before it can say which five come first,
+  and until it has, the walk goes on beside it; each side reads what it reads
+  whatever size it began at. Starting smaller only adds rounds: 50 more
+  statements for the same rows. What would help is knowing how many records hold
+  the word before choosing a side, which the index's vocabulary could say for
+  the whole index (not for one place); that is not built.
+- **A word with 6 to 15 records in a place** (`husr`): the engine used to be
+  done in a first round of 16, and now asks twice and walks 18 records
+  meanwhile.
+- **A search with no `limit`** starts at 16 candidates, as before.
+
+The statements counted include the store's, one per record of a page (100 for
+twenty places of five rows).
 
 `rowsRead` counts rows that come out of a statement, the FTS5 table's included,
 and not FTS5's reads of its own segments: a `count(*)` over 20,000 matches read

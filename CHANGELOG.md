@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Changed — an FTS5 search's first round is sized from `limit`
+
+Each locator's first round asked the engine for 16 candidates and walked 48
+records whatever the `limit`, so a one-letter keystroke with `limit=5` read
+about 86 rows a place. It now asks for `limit + 1` and walks three times as many
+(6 and 18 for `limit=5`); a search with no `limit` starts at 16, as before.
+Answers are the same (`searchConformance` passes unchanged). Measured in
+`workerd`, rows read per keystroke over 2, 5 and 20 places at two sizes: one
+letter 35 to 47 % fewer, four letters 6 to 14 % fewer, two letters unchanged (7
+to 10 % fewer on the small fixture, within 2 % either way on the large one: a
+word neither dense nor rare has both sides double until the engine runs out).
+See `src/durable/README.md`. `tests/durable-measure.ts` gains `--phases=rows`
+and `--modes=`.
+
 ### Added — `spent`, a provisional refusal code for doors
 
 When an asker's search allowance is used up, a door needs something honest for

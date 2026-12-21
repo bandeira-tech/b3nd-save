@@ -6,7 +6,8 @@
  *     B3ND_WORKERD=/path/to/workerd deno run -A tests/durable-measure.ts \
  *       [--scales=1,5] [--places=2,5,20] [--deadlines=300,500,2000] \
  *       [--typists=1,4] [--runs=3] [--json=<file>] [--wait-while=<pattern>] \
- *       [--phases=fill,writes,typing,memory,wake,explain]
+ *       [--phases=fill,writes,typing,memory,wake,explain,rows] \
+ *       [--modes=plain,journal,inline,follow]
  *
  * The fixture (`tests/durable/fixture.ts`): 20 places, each holding 400
  * records at scale 1 (notes, tasks, contacts, events, bookmarks; 8,000 in
@@ -31,6 +32,12 @@
  * an empty request's cost is reported beside it. Memory is the process's
  * resident size. Cold wake is a restart of the process over the same disk,
  * then the first search of one object.
+ *
+ * `--phases=rows` asks one search per role at 1, 2 and 4 letters, over 2,
+ * 5 and 20 places, and reports the rows each read: what a keystroke of
+ * that length costs. Rows do not depend on the machine's load, and the
+ * index holds the same rows whoever keeps it, so this phase reads the
+ * `inline` objects (`--modes=inline` fills only those).
  *
  * `--wait-while=<pattern>`: before each timed step, wait while a process
  * matching `pattern` runs (polled every 60 s, at most 90 minutes), so a
@@ -65,6 +72,9 @@ const JSON_OUT = flag("json", "");
 const WAIT_WHILE = flag("wait-while", "");
 const PHASES = new Set(
   flag("phases", "fill,writes,typing,memory,wake,explain").split(","),
+);
+const MODES = new Set(
+  flag("modes", "plain,journal,inline,follow").split(","),
 );
 const SEED = 1;
 const DEBOUNCE_MS = 250;
@@ -242,13 +252,17 @@ try {
     console.log(`\n## scale ${scale}`);
 
     // Fill: one object per mode, and the follower's with each prefix setting.
-    const objects: Record<string, { mode: string; prefixes: number[] }> = {
+    const every: Record<string, { mode: string; prefixes: number[] }> = {
       [name("plain", scale, "none")]: { mode: "plain", prefixes: [] },
       [name("journal", scale, "none")]: { mode: "journal", prefixes: [] },
       [name("inline", scale, "none")]: { mode: "inline", prefixes: [] },
+      [name("inline", scale, "1,2,3")]: { mode: "inline", prefixes: [1, 2, 3] },
       [name("follow", scale, "none")]: { mode: "follow", prefixes: [] },
       [name("follow", scale, "1,2,3")]: { mode: "follow", prefixes: [1, 2, 3] },
     };
+    const objects = Object.fromEntries(
+      Object.entries(every).filter(([, o]) => MODES.has(o.mode)),
+    );
     const filled: Record<string, unknown> = {};
     for (const [object, o] of Object.entries(objects)) {
       const got = await fill(rt, object, {
@@ -505,6 +519,54 @@ try {
         }
       }
       out.wake = wake;
+    }
+
+    // Rows per keystroke, by how many letters are typed: one search per
+    // role at 1, 2 and 4 letters, over each count of places.
+    if (PHASES.has("rows")) {
+      const rows: Record<string, unknown>[] = [];
+      for (const prefixes of Object.keys(PREFIXES)) {
+        for (const places of PLACE_COUNTS) {
+          for (const letters of [1, 2, 4]) {
+            const roles: Record<string, unknown>[] = [];
+            for (const [role, query] of Object.entries(queries())) {
+              const typed = query.slice(0, letters);
+              const got = await call<Search>(
+                rt,
+                name("inline", scale, prefixes),
+                "search",
+                { locators: locators(places, typed), deadlineMs: 2_000 },
+              );
+              if (got.late + got.other > 0) {
+                throw new Error(`${typed} over ${places} places was refused`);
+              }
+              roles.push({
+                role,
+                typed,
+                rowsRead: got.rowsRead,
+                rows: got.rows,
+                statements: got.statements,
+              });
+            }
+            const read = roles.map((r) => r.rowsRead as number);
+            const row = {
+              scale,
+              prefixes,
+              places,
+              letters,
+              rowsRead: r1(mean(read)),
+              rowsReadMax: Math.max(...read),
+              rowsReadPerPlace: r1(mean(read) / places),
+              rows: r1(mean(roles.map((r) => r.rows as number))),
+              statements: r1(mean(roles.map((r) => r.statements as number))),
+              roles,
+            };
+            rows.push(row);
+            console.log("rows", JSON.stringify({ ...row, roles: undefined }));
+          }
+        }
+      }
+      out.rows = rows;
     }
 
     // Where a search's rows go, by statement, for each role at its first
