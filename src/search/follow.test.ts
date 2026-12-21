@@ -933,6 +933,7 @@ const fts5Rig: MakeRig = async (textOf) => {
     scope: [APP],
     table: "t_search",
     deadlineMs: 30_000,
+    cost: null,
   };
   return {
     store,
@@ -1027,6 +1028,7 @@ function fts5JournalRig(retain: number): MakeRig {
       scope: [APP],
       table: "t_search",
       deadlineMs: 30_000,
+      cost: null,
     };
     return {
       store: writers[0],

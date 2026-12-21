@@ -21,6 +21,7 @@ import {
 import { fromFileUrl } from "@std/path";
 import { mapToBytes, SaveClient } from "../clients/mod.ts";
 import { BYTES_ENTITY } from "../entity.ts";
+import type { SearchCost } from "../search/cost.ts";
 import { isSearchRefusal, type SearchRefusal } from "../search/refusal.ts";
 import { SqliteStore } from "../sqlite/store.ts";
 import {
@@ -91,6 +92,12 @@ Deno.test("durable - the executor meters each statement by its cursor", () => {
       { rowsRead: 0, rowsWritten: 2 },
       { rowsRead: 2, rowsWritten: 0 },
     ]);
+    // The same counts go back with the statement's rows, for whoever ran
+    // it to count to the read it ran it for.
+    assertEquals(wrote.rowsRead, 0);
+    assertEquals(wrote.rowsWritten, 2);
+    assertEquals(read.rowsRead, 2);
+    assertEquals(read.rowsWritten, 0);
   } finally {
     db.close();
   }
@@ -141,6 +148,7 @@ Deno.test("durable - every knob is required; none has a default", async () => {
     const full = (): Record<string, unknown> => ({
       storage,
       meter: null,
+      cost: null,
       table: "t",
       journal: {
         journals: [{
@@ -174,6 +182,7 @@ Deno.test("durable - every knob is required; none has a default", async () => {
     for (
       const path of [
         ["meter"],
+        ["cost"],
         ["table"],
         ["journal", "retain"],
         ["journal", "poll"],
@@ -220,6 +229,7 @@ Deno.test("durable - a search is refused while the index fills, and when its fil
       durableSearchNode({
         storage,
         meter: null,
+        cost: null,
         table: "t",
         journal: {
           journals: [{
@@ -434,6 +444,50 @@ Deno.test({
           });
           assertEquals(report.swept, retain === 200 ? 1 : 0);
         }
+      }
+      // What `cost` is told of a read is what the object's meter counted
+      // for it: the index's statements and their rows as the cursors say,
+      // and one statement and one row of the store's per record of a page.
+      for (const prefixes of [[], [1, 2, 3]]) {
+        const { reads } = await pass("/conformance/cost", { prefixes }) as {
+          reads: {
+            plain: number;
+            told: number;
+            meter: {
+              rowsRead: number;
+              rowsWritten: number;
+              statements: number;
+            };
+            cost: SearchCost;
+          }[];
+        };
+        assertEquals(reads.length, 4);
+        for (const { plain, told, meter, cost } of reads) {
+          assertEquals(told, 1);
+          assert(cost.rowsRead !== null && cost.rowsRead > 0);
+          assertEquals(cost.rowsWritten, 0);
+          assertEquals(meter.rowsWritten, 0);
+          assertEquals(
+            meter.rowsRead,
+            cost.rowsRead + cost.recordsRead + plain,
+          );
+          assertEquals(
+            meter.statements,
+            cost.statements + cost.recordsRead + plain,
+          );
+          assertEquals(cost.threw, false);
+          assertEquals(cost.refusals, {});
+        }
+        assertEquals(reads[0].cost.recordsRead, 0);
+        assertEquals(reads[1].cost.slots.map((s) => s.rowsAnswered), [
+          5,
+          26,
+          3,
+        ]);
+        assertEquals(reads[2].cost.slots, [
+          { at: 1, rowsAnswered: 2, refused: null },
+          { at: 2, rowsAnswered: 0, refused: null },
+        ]);
       }
       for (const seed of [1, 2, 3]) {
         const report = await pass("/conformance/rpc", {

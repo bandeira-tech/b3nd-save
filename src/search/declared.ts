@@ -9,8 +9,9 @@
  *       decoders: {},
  *       unnamed: "refuse",
  *       ledger,                        // where content hashes are kept
- *       layer: (below, d) =>
- *         ftsSearch(below, { executor, textOf: d.textOf, scope, table: tableFor(d.key), deadlineMs: 2_000 }),
+ *       cost: null,                    // or a function told what each read cost
+ *       layer: (below, d, cost) =>
+ *         ftsSearch(below, { executor, textOf: d.textOf, scope, table: tableFor(d.key), deadlineMs: 2_000, cost }),
  *     });
  *
  *     // An app is installed: its declaration gets an index of its own,
@@ -67,6 +68,20 @@
  *   - `x-search.index` on a locator that is not a search is refused;
  *   - every other locator goes to `records`.
  *
+ * ## What a read cost
+ *
+ * `cost` is told once per read, as `ftsSearch`'s is (`./cost.ts`), with
+ * the array the read was given. A read is answered by one layer per index
+ * it names, and each layer counts its own statements; `layer` is handed
+ * the listener to give its strategy (`ftsSearch`'s `cost`), and what the
+ * layers of one read report is summed into the one report: statements,
+ * rounds, rows drained, read and written, records read. The slots are
+ * this node's own count of what each search was answered or refused with,
+ * its own refusals (`unserved`, `filling`) among them. A layer whose
+ * strategy reports nothing (a scan, a search node beside the store) adds
+ * nothing to the sums, and `rowsRead` and `rowsWritten` are then `null`:
+ * the read ran statements nobody counted.
+ *
  * Nothing here judges who may read what, or who may declare. That is the
  * door's, and the install flow's, in front.
  */
@@ -83,6 +98,15 @@ import {
   type Interpreted,
   parseIndexKey,
 } from "./declaration.ts";
+import {
+  checkCost,
+  costOf,
+  nothingSpent,
+  type SearchCost,
+  type SearchCostSink,
+  slotCost,
+  tell,
+} from "./cost.ts";
 import type { FollowBackfillResult } from "./follow.ts";
 import { INDEX_PARAM, isSearch } from "./locator.ts";
 import { SearchError } from "./text.ts";
@@ -128,14 +152,25 @@ export interface DeclaredSearchOptions {
   declarations: IndexDeclaration[];
   /** The decoders declarations may name. Required; may be empty. */
   decoders: Record<string, Decoder>;
-  /** A search node for one declaration, in front of `below`. */
+  /**
+   * A search node for one declaration, in front of `below`. `cost` is
+   * what to give the strategy as its own `cost`, so that the layer's part
+   * of each read is counted into this node's report; null when this node
+   * tells nobody. A strategy that takes no `cost` leaves it.
+   */
   layer: (
     below: ProtocolInterfaceNode,
     declared: Interpreted,
+    cost: SearchCostSink,
   ) => ProtocolInterfaceNode;
   unnamed: Unnamed;
   /** Where the content hash of each version served is kept. */
   ledger: DeclarationLedger;
+  /**
+   * Told what each read cost, summed over the layers it asked
+   * (`./cost.ts`). Required: `null` tells nobody.
+   */
+  cost: SearchCostSink;
 }
 
 /** Where an index stands. */
@@ -278,6 +313,16 @@ export async function declaredSearch(
 ): Promise<DeclaredSearch> {
   const who = "declaredSearch";
   const { declarations, decoders, layer, unnamed, ledger } = options ?? {};
+  const cost = checkCost(options?.cost, who);
+  /**
+   * What the layers asked by a read in flight have reported, by the array
+   * each was asked with. A layer tells its listener before its read
+   * settles, so a report is here by the time the read is gathered.
+   */
+  const reported = new WeakMap<readonly string[], SearchCost[]>();
+  const gather: SearchCostSink = cost === null
+    ? null
+    : (part, asked) => void reported.get(asked)?.push(part);
   if (!Array.isArray(declarations)) {
     throw new Error(`${who}: declarations is required (it may be empty)`);
   }
@@ -377,7 +422,7 @@ export async function declaredSearch(
     const hash = await declarationHash(declared.declaration);
     await checkHash(declared.key, hash);
     const below = new Link(top);
-    const node = layer(below, declared);
+    const node = layer(below, declared, gather);
     entries.set(declared.key, {
       declared,
       hash,
@@ -485,12 +530,55 @@ export async function declaredSearch(
     },
 
     read<T = unknown>(locators: string[]): Promise<Output<T>[]> {
+      const began = performance.now();
+      const searches = cost === null ? [] : locators.flatMap((
+        locator,
+        i,
+      ) => isSearch(locator) ? [i] : []);
+      /** Tell `cost` of this read: `out` is its answer, or null: it threw. */
+      const account = (
+        out: Output<T>[] | null,
+        parts: SearchCost[][],
+        counted: boolean,
+      ) => {
+        if (cost === null) return;
+        const spent = nothingSpent();
+        for (const part of parts.flat()) {
+          spent.statements += part.statements;
+          spent.rounds += part.rounds;
+          spent.rowsDrained += part.rowsDrained;
+          spent.recordsRead += part.recordsRead;
+          spent.rowsRead = spent.rowsRead === null || part.rowsRead === null
+            ? null
+            : spent.rowsRead + part.rowsRead;
+          spent.rowsWritten =
+            spent.rowsWritten === null || part.rowsWritten === null
+              ? null
+              : spent.rowsWritten + part.rowsWritten;
+        }
+        // A layer that reported nothing ran statements nobody counted.
+        if (!counted) spent.rowsRead = spent.rowsWritten = null;
+        tell(
+          cost,
+          costOf(
+            locators.length,
+            spent,
+            out === null
+              ? null
+              : searches.map((i) => slotCost(i, locators[i], out[i]?.[1])),
+            searches.length,
+            performance.now() - began,
+          ),
+          locators,
+        );
+      };
       // A locator the caller got wrong refuses the whole read, before
       // anything is sent. An index not served refuses its own slot.
       let routes: (Route | SearchRefusal)[];
       try {
         routes = locators.map(route);
       } catch (e) {
+        account(null, [], true);
         return Promise.reject(e);
       }
       return track(
@@ -518,10 +606,20 @@ export async function declaredSearch(
             else groups.set(id, { node: r.node, search, at: [i] });
           });
           const list = [...groups.values()];
+          // What each group is sent, and what its layer reports of it.
+          const sent = list.map(({ at }) =>
+            at.map((i) => (routes[i] as Route).send)
+          );
+          const parts = sent.map((asked) => {
+            const part: SearchCost[] = [];
+            if (cost !== null) reported.set(asked, part);
+            return part;
+          });
           const settled = await Promise.allSettled(
-            list.map(({ node, at }) =>
-              node.read<T>(at.map((i) => (routes[i] as Route).send))
-            ),
+            list.map(({ node }, g) => node.read<T>(sent[g])),
+          );
+          const counted = list.every(({ search }, g) =>
+            !search || parts[g].length > 0
           );
           // A plain read's failure, and a locator a layer finds wrong, throw
           // as they would alone. A layer failing any other way refuses its
@@ -553,6 +651,7 @@ export async function declaredSearch(
               ];
             });
           });
+          account(thrown === null ? out : null, parts, counted);
           if (thrown !== null) throw (thrown as { error: unknown }).error;
           return out;
         })(),
@@ -610,7 +709,7 @@ export async function declaredSearch(
         const hash = await declarationHash(declared.declaration);
         await checkHash(key, hash);
         const below = new Link(top);
-        const node = layer(below, declared);
+        const node = layer(below, declared, gather);
         entries.set(key, {
           declared,
           hash,

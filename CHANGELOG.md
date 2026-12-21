@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+### Added — what one read of a search cost
+
+A door in front of a search node charges the key that asked, and the executor's
+meter cannot say whose a statement was: a batch shares its statements. See
+`src/search/OPERATING.md#charging-a-read` and `src/search/cost.ts`.
+
+- **Breaking (on these branches only):** `ftsSearch`, `durableSearchNode` and
+  `declaredSearch` take a required `cost`: a function told what each read cost,
+  or `null` to tell nobody. It is called once per read, answered or thrown,
+  after the answer is built and before `read` settles, with the array `read` was
+  given, so a door finds whom to charge. A throw or a rejection of the listener
+  is dropped; it runs outside the read's deadline.
+- The report (`SearchCost`): locators, searches, statements, rounds, rows
+  drained, rows read and written (by the driver's count, `null` where it gives
+  none, never estimated), records read from the node behind, rows answered,
+  elapsed ms, refusals by code, and per search only what is exactly its own
+  (rows answered, the code it was refused with).
+- `SqliteExecutorResult` gains optional `rowsRead` and `rowsWritten`, the
+  driver's own count for a statement; `durableExecutor` fills them from the
+  cursor.
+- `declaredSearch`'s `layer` is handed the listener to give its strategy; the
+  layers' counts of one read are summed into one report.
+- Checked in `workerd`: a read's `rowsRead` plus one row per record of its pages
+  is what the object's meter counted for it.
+
 ### Fixed — long addresses inside a Durable Object
 
 Durable Object SQLite refuses a `LIKE` or `GLOB` pattern over 50 bytes. See

@@ -11,6 +11,7 @@
  *         this.ready = durableSearchNode({
  *           storage: ctx.storage,
  *           meter: null,
+ *           cost: null,
  *           table: "t",
  *           journal: { journals, entry, changeOf, retain: 10_000, limit: 500, poll: 60_000 },
  *           search: { textOf, scope: ["mutable://app/"], table: "t_search", prefixes: [], deadlineMs: 500 },
@@ -31,9 +32,12 @@
  *
  * Each statement's cursor says how many rows it read and wrote; those are
  * the numbers a Durable Object is billed by. The executor hands them to
- * `meter`, statement by statement, and to nobody else. What a statement
- * is for is not the meter's business (see `SqliteExecutor`): to cost a
- * read, wrap the node and sum what the meter saw during it.
+ * `meter`, statement by statement, and back with the statement's rows
+ * (`SqliteExecutorResult.rowsRead`, `rowsWritten`). What a statement is
+ * for is not the meter's business (see `SqliteExecutor`), and the meter
+ * cannot say which read a statement belonged to when two are in flight.
+ * The search node can: it counts its own statements read by read, and
+ * tells `cost` (`../search/cost.ts`).
  *
  * ## The node
  *
@@ -103,6 +107,7 @@ import {
   gatedFtsSearch,
   provisionFtsSearch,
 } from "../search/fts5.ts";
+import { checkCost, type SearchCostSink } from "../search/cost.ts";
 import { type SearchRefusal, searchRefusal } from "../search/refusal.ts";
 import {
   alreadyKept,
@@ -162,8 +167,14 @@ export function durableExecutor(
     query(sql, args = []) {
       const cursor = storage.sql.exec(sql, ...args);
       const rows = cursor.toArray();
-      meter?.({ rowsRead: cursor.rowsRead, rowsWritten: cursor.rowsWritten });
-      return { rows, rowCount: cursor.rowsWritten };
+      const cost = {
+        rowsRead: cursor.rowsRead,
+        rowsWritten: cursor.rowsWritten,
+      };
+      meter?.(cost);
+      // The same counts go back with the rows, so that whoever ran the
+      // statement can count it to the read it ran it for.
+      return { rows, rowCount: cursor.rowsWritten, ...cost };
     },
     transaction(fn) {
       if (depth > 0) return fn(executor);
@@ -222,6 +233,13 @@ export interface DurableSearchNodeOptions {
   storage: DurableStorage;
   /** See `durableExecutor`. */
   meter: SqlMeter;
+  /**
+   * Told what each read of the node cost: the index's statements and
+   * their rows (read and written as this object's cursors count them),
+   * the rows answered, by search where that is exact. Required: `null`
+   * tells nobody. See `../search/cost.ts`.
+   */
+  cost: SearchCostSink;
   /** The records' table prefix (`SqliteStore`). */
   table: string;
   journal: DurableJournalOptions;
@@ -254,7 +272,9 @@ export async function durableSearchNode(
 ): Promise<DurableSearchNode> {
   const who = "durableSearchNode";
   const o = options ?? ({} as DurableSearchNodeOptions);
-  for (const key of ["meter", "table", "journal", "search", "follow"]) {
+  for (
+    const key of ["meter", "cost", "table", "journal", "search", "follow"]
+  ) {
     required(who, key, (o as unknown as Record<string, unknown>)[key]);
   }
   if (!isValidIdentifier(o.table)) {
@@ -314,6 +334,7 @@ export async function durableSearchNode(
     scope: search.scope,
     table: search.table,
     deadlineMs: search.deadlineMs,
+    cost: checkCost(o.cost, who),
   };
   const saved = executor.query(`SELECT position FROM "${positions}"`).rows[0];
   const position: FollowPosition | null = saved === undefined
@@ -346,7 +367,11 @@ export async function durableSearchNode(
   const follower = followStore({
     store: reader,
     prefix: follow.prefix,
-    target: ftsSearch(alreadyKept(reader, follow.prefix), ftsOptions),
+    // The follower's own node answers no read: nobody to tell.
+    target: ftsSearch(alreadyKept(reader, follow.prefix), {
+      ...ftsOptions,
+      cost: null,
+    }),
     backfill: ({ from, budget }) =>
       backfillFts(reader, ftsOptions, { from, budget }),
     position,

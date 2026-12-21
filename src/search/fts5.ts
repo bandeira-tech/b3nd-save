@@ -11,6 +11,7 @@
  *       scope: ["mutable://app/orgs/"],
  *       table: "notes_search",
  *       deadlineMs: 2_000,
+ *       cost: null,
  *     });
  *     await node.read(["mutable://app/orgs/acme/{account}/notes/{id}?search=dent&limit=20"]);
  *
@@ -188,6 +189,15 @@
  * and a round's statement can cost as much as the rounds before it (they
  * double). The read of the node behind is awaited, and is cut at the
  * deadline itself.
+ *
+ * ## What a read cost
+ *
+ * A batch shares its statements, so what one read cost cannot be worked
+ * out from the executor's meter by anyone outside. The node counts its
+ * own statements read by read and tells `cost` once per read: statements,
+ * rounds, the rows they drained, read and wrote, the records the node
+ * behind answered for the pages, and per search only what is exactly its
+ * own (rows answered, the code it was refused with). See `./cost.ts`.
  */
 
 import type {
@@ -199,6 +209,16 @@ import { IDENTIFIER_PATTERN, isValidIdentifier } from "../identifiers.ts";
 import type { SqliteExecutor } from "../sqlite/mod.ts";
 import { upperBound } from "../template/template.ts";
 import { scopeReach } from "./reach.ts";
+import {
+  checkCost,
+  costOf,
+  counted,
+  nothingSpent,
+  type SearchCostSink,
+  slotCost,
+  type Spent,
+  tell,
+} from "./cost.ts";
 import { answerEach, checkDeadline, type Slots } from "./deadline.ts";
 import type { SearchRefusal } from "./refusal.ts";
 import {
@@ -582,6 +602,14 @@ export interface FtsSearchOptions {
    * read it.
    */
   deadlineMs: number;
+  /**
+   * Told what each read of `ftsSearch` cost: its statements, the rows they
+   * drained, read and wrote, the rows answered, by search where that is
+   * exact (`./cost.ts`). Required: `null` tells nobody. It is called once
+   * per read, after the answer is built, and cannot break the read.
+   * `backfillFts` does not read it.
+   */
+  cost: SearchCostSink;
 }
 
 /** One change to the index: new words for a URI, or none. */
@@ -701,12 +729,15 @@ function openIndex(options: FtsSearchOptions, who: string) {
   let codePointOrder: boolean | undefined;
   /**
    * True when the database compares text by code point, which every walk
-   * of the index in URI order needs. Asked once.
+   * of the index in URI order needs. Asked once; `spent` is the read that
+   * asks, which the statement is counted to.
    */
-  function ordersByCodePoint(): boolean {
+  function ordersByCodePoint(spent?: Spent): boolean {
     if (codePointOrder === undefined) {
       try {
-        const row = executor.query(CODE_POINT_ORDER_SQL, []).rows[0] as
+        const ask = () => executor.query(CODE_POINT_ORDER_SQL, []);
+        const result = spent === undefined ? ask() : counted(spent, ask);
+        const row = result.rows[0] as
           | { n?: unknown }
           | undefined;
         codePointOrder = Number(row?.n) === 1;
@@ -765,8 +796,16 @@ class Overdue extends Error {}
 /** A search the deadline left without an answer. */
 const LATE = Symbol("late");
 
-/** Read the clock before a statement: throws `Overdue` past the deadline. */
-type Tick = () => void;
+/**
+ * One read's statements. Before each the clock is read, and past the
+ * deadline `Overdue` is thrown instead; each one run is counted to the
+ * read (`./cost.ts`).
+ */
+interface Asking {
+  query(sql: string, args: unknown[]): Record<string, unknown>[];
+  /** What the read has spent so far. */
+  spent: Spent;
+}
 
 /** One search locator in URI order, as a batch answers it. */
 interface Job {
@@ -814,6 +853,7 @@ export function gatedFtsSearch(
 ): ProtocolInterfaceNode {
   const index = openIndex(options, "ftsSearch");
   const deadlineMs = checkDeadline(options.deadlineMs, "ftsSearch");
+  const cost = checkCost(options.cost, "ftsSearch");
   const { executor, scope, t, covers, changeFor, apply, ordersByCodePoint } =
     index;
   const { prefixSizes } = readVocabulary(executor, t, "ftsSearch");
@@ -825,13 +865,13 @@ export function gatedFtsSearch(
    */
   function resolve(
     terms: Iterable<string>,
-    tick: Tick,
+    ask: Asking,
   ): Map<string, string | null | Failed> {
     const out = new Map<string, string | null | Failed>();
     for (const term of terms) {
       if (out.has(term)) continue;
       try {
-        out.set(term, resolveOne(term, tick));
+        out.set(term, resolveOne(term, ask));
       } catch (e) {
         if (e instanceof Overdue) throw e;
         // A word whose lookup fails fails the searches that hold it.
@@ -842,7 +882,7 @@ export function gatedFtsSearch(
   }
 
   /** What one search word is asked as; see `resolve`. */
-  function resolveOne(term: string, tick: Tick): string | null {
+  function resolveOne(term: string, ask: Asking): string | null {
     const token = indexed(term);
     const prefix = `${quoted(token)}*`;
     if (!PLAIN.test(token) || prefixSizes.has(token.length)) {
@@ -859,11 +899,10 @@ export function gatedFtsSearch(
       args.push(end);
     }
     args.push(EXPANSION);
-    tick();
-    const rows = executor.query(
+    const rows = ask.query(
       `SELECT term, doc FROM "${t.vocab}" WHERE ${range} LIMIT ?`,
       args,
-    ).rows as { term: unknown; doc: unknown }[];
+    ) as { term: unknown; doc: unknown }[];
     const longer = rows.map((row) => String(row.term));
     if (
       longer.length >= EXPANSION ||
@@ -878,11 +917,10 @@ export function gatedFtsSearch(
       const cheap = MERGE_PER_WORD * (longer.length + 1) -
         rows.reduce((sum, row) => sum + Number(row.doc), 0);
       if (cheap > 0) {
-        tick();
-        const own = executor.query(
+        const own = ask.query(
           `SELECT count(*) AS n FROM (SELECT rowid FROM "${t.fts}" WHERE "${t.fts}" MATCH ? LIMIT ?)`,
           [quoted(token), cheap],
-        ).rows as { n: unknown }[];
+        ) as { n: unknown }[];
         if (Number(own[0]?.n) < cheap) {
           return prefix;
         }
@@ -890,11 +928,10 @@ export function gatedFtsSearch(
     }
     if (longer.length === 0) {
       // Only the word itself can match: one row says whether any does.
-      tick();
-      const held = executor.query(
+      const held = ask.query(
         `SELECT rowid FROM "${t.fts}" WHERE "${t.fts}" MATCH ? LIMIT 1`,
         [quoted(token)],
-      ).rows;
+      );
       return held.length === 0 ? null : quoted(token);
     }
     return `(${[token, ...longer].map(quoted).join(" OR ")})`;
@@ -936,17 +973,16 @@ export function gatedFtsSearch(
   function union<R>(
     jobs: Job[],
     part: (job: Job, q: number) => Part,
-    tick: Tick,
+    ask: Asking,
   ): Map<Job, R[]> {
     const out = new Map<Job, R[]>(jobs.map((job) => [job, []]));
     for (let at = 0; at < jobs.length; at += BATCH_STATEMENT) {
       const chunk = jobs.slice(at, at + BATCH_STATEMENT);
       const parts = chunk.map((job, q) => part(job, q));
-      tick();
-      const rows = executor.query(
+      const rows = ask.query(
         parts.map((p) => `SELECT * FROM (${p.sql})`).join(" UNION ALL "),
         parts.flatMap((p) => p.args),
-      ).rows as (R & { q: unknown })[];
+      ) as (R & { q: unknown })[];
       for (const row of rows) out.get(chunk[Number(row.q)])!.push(row);
     }
     return out;
@@ -963,7 +999,7 @@ export function gatedFtsSearch(
   function findAll(
     asks: SearchLocator[],
     matches: (string | null)[],
-    tick: Tick,
+    ask: Asking,
   ): (string[] | typeof LATE)[] {
     const jobs = asks.map((asked, i): Job => {
       const want = asked.limit === undefined ? Infinity : asked.limit + 1;
@@ -998,6 +1034,7 @@ export function gatedFtsSearch(
       for (;;) {
         let live = jobs.filter((job) => job.done === null);
         if (live.length === 0) break;
+        ask.spent.rounds++;
 
         // The engine's side: candidates in id order, each with its URI and
         // words, all of them once the engine runs out.
@@ -1008,7 +1045,7 @@ export function gatedFtsSearch(
               `SELECT ${q} AS q, "${t.fts}".rowid AS id, d.uri AS uri, d.words AS words FROM "${t.fts}" JOIN "${t.docs}" d ON d.id = "${t.fts}".rowid WHERE "${t.fts}" MATCH ? AND "${t.fts}".rowid > ${job.lastId} ORDER BY "${t.fts}".rowid LIMIT ${job.round}`,
             args: [job.match],
           }),
-          tick,
+          ask,
         );
         for (const job of live) {
           const rows = offered.get(job)!;
@@ -1051,7 +1088,7 @@ export function gatedFtsSearch(
               }`,
             args,
           };
-        }, tick);
+        }, ask);
         for (const job of live) {
           const rows = walked.get(job)!.sort((a, b) =>
             compareUris(a.uri, b.uri)
@@ -1087,7 +1124,7 @@ export function gatedFtsSearch(
   function ranked(
     asked: SearchLocator,
     match: string | null,
-    tick: Tick,
+    ask: Asking,
   ): { uri: string; key: number }[] {
     if (match === null) return [];
     const want = asked.limit === undefined ? Infinity : asked.limit + 1;
@@ -1098,11 +1135,11 @@ export function gatedFtsSearch(
     };
     let lastId = 0;
     for (let round = FIRST_ROUND;; round = Math.min(round * 2, 4096)) {
-      tick();
-      const offered = executor.query(
+      ask.spent.rounds++;
+      const offered = ask.query(
         `SELECT "${t.fts}".rowid AS id, d.uri AS uri, d.words AS words FROM "${t.fts}" JOIN "${t.docs}" d ON d.id = "${t.fts}".rowid WHERE "${t.fts}" MATCH ? AND "${t.fts}".rowid > ? ORDER BY "${t.fts}".rowid LIMIT ?`,
         [match, lastId, round],
-      ).rows as { id: number; uri: string; words: string }[];
+      ) as { id: number; uri: string; words: string }[];
       for (const { uri, words: stored } of offered) {
         if (compareUris(uri, asked.lower) < 0) continue;
         if (asked.upper !== null && compareUris(uri, asked.upper) >= 0) {
@@ -1123,7 +1160,7 @@ export function gatedFtsSearch(
   }
 
   /** A search as asked, or the throw that refuses the whole read. */
-  function check(locator: string): SearchLocator {
+  function check(locator: string, spent: Spent): SearchLocator {
     const asked = parseSearchLocator(locator);
     refuseOrder(asked, ["relevance"], "ftsSearch");
     if (index.base(asked.lower) === null) {
@@ -1133,7 +1170,7 @@ export function gatedFtsSearch(
         }; ${locator} names records outside it`,
       );
     }
-    if (!ordersByCodePoint()) {
+    if (!ordersByCodePoint(spent)) {
       throw new SearchError(
         "This database does not compare text by code point, so it cannot walk URIs in the order a search answers in",
       );
@@ -1149,11 +1186,11 @@ export function gatedFtsSearch(
    */
   function hitsOf(
     asks: SearchLocator[],
-    tick: Tick,
+    ask: Asking,
   ): (Hit[] | Failed | typeof LATE)[] {
     const resolved = resolve(
       asks.flatMap((asked) => asked.search.terms),
-      tick,
+      ask,
     );
     const out: (Hit[] | Failed | typeof LATE)[] = new Array(asks.length);
     const matches = asks.map((asked) => matchOf(asked, resolved));
@@ -1164,7 +1201,7 @@ export function gatedFtsSearch(
       else if (asked.order === null) plain.push(i);
       else {
         try {
-          out[i] = ranked(asked, match, tick);
+          out[i] = ranked(asked, match, ask);
         } catch (e) {
           out[i] = e instanceof Overdue ? LATE : new Failed(e);
         }
@@ -1173,7 +1210,7 @@ export function gatedFtsSearch(
     const found = inURIOrder(
       plain.map((i) => asks[i]),
       plain.map((i) => matches[i] as string | null),
-      tick,
+      ask,
     );
     plain.forEach((i, k) => out[i] = found[k]);
     return out;
@@ -1188,19 +1225,19 @@ export function gatedFtsSearch(
   function inURIOrder(
     asks: SearchLocator[],
     matches: (string | null)[],
-    tick: Tick,
+    ask: Asking,
   ): (Hit[] | Failed | typeof LATE)[] {
     const hits = (uris: string[] | typeof LATE): Hit[] | typeof LATE =>
       uris === LATE ? LATE : uris.map((uri) => ({ uri, key: null }));
     if (asks.length === 0) return [];
     try {
-      return findAll(asks, matches, tick).map(hits);
+      return findAll(asks, matches, ask).map(hits);
     } catch (e) {
       if (asks.length === 1) return [new Failed(e)];
     }
     return asks.map((asked, i) => {
       try {
-        return hits(findAll([asked], [matches[i]], tick)[0]);
+        return hits(findAll([asked], [matches[i]], ask)[0]);
       } catch (e) {
         return new Failed(e);
       }
@@ -1224,9 +1261,24 @@ export function gatedFtsSearch(
    * node behind: past the deadline nothing more is started, the searches
    * answered keep their answers and the rest are refused (`expire`).
    */
-  async function answer(asks: SearchLocator[], slots: Slots): Promise<void> {
-    const tick: Tick = () => {
-      if (slots.overdue()) throw new Overdue();
+  async function answer(
+    asks: SearchLocator[],
+    slots: Slots,
+    spent: Spent,
+  ): Promise<void> {
+    const ask: Asking = {
+      spent,
+      query(sql, args) {
+        if (slots.overdue()) throw new Overdue();
+        return counted(spent, () => executor.query(sql, args)).rows;
+      },
+    };
+    /** Count the records the node behind answered for the pages. */
+    const fetched = (read: Output[]): Output[] => {
+      for (const [, payload] of read) {
+        if (payload !== undefined && payload !== null) spent.recordsRead++;
+      }
+      return read;
     };
     interface Item {
       i: number;
@@ -1239,7 +1291,7 @@ export function gatedFtsSearch(
     while (round.length > 0) {
       let found: (Hit[] | Failed | typeof LATE)[];
       try {
-        found = hitsOf(round.map((item) => item.at), tick);
+        found = hitsOf(round.map((item) => item.at), ask);
       } catch (e) {
         if (!(e instanceof Overdue)) throw e;
         return slots.expire("FTS5");
@@ -1282,9 +1334,8 @@ export function gatedFtsSearch(
       let together = true;
       if (wanted.length > 0) {
         try {
-          const read = await slots.wait(
-            "the node behind",
-            () => inner.read(wanted),
+          const read = fetched(
+            await slots.wait("the node behind", () => inner.read(wanted)),
           );
           for (const [uri, payload] of read) rowsOf.set(uri, payload);
         } catch {
@@ -1298,9 +1349,11 @@ export function gatedFtsSearch(
         else {
           if (slots.overdue()) return slots.expire("the node behind");
           try {
-            records = page.length === 0 ? [] : await slots.wait(
-              "the node behind",
-              () => inner.read(page.map((h) => h.uri)),
+            records = page.length === 0 ? [] : fetched(
+              await slots.wait(
+                "the node behind",
+                () => inner.read(page.map((h) => h.uri)),
+              ),
             );
           } catch (e) {
             slots.fail([item.i], "store", "the node behind", e);
@@ -1347,30 +1400,61 @@ export function gatedFtsSearch(
     },
 
     async read<T = unknown>(locators: string[]): Promise<Output<T>[]> {
-      const passed = locators.filter((locator) => !isSearch(locator));
-      // A wrong search refuses the whole read, before anything is asked;
-      // each other search is answered in its own slot, or refused there,
-      // within the deadline.
-      const asks = locators.filter(isSearch).map(check);
-      // An index its node knows is not whole answers nothing: every
-      // search is refused, never answered from part of it.
-      const refusal = asks.length === 0 ? null : standing();
-      const answers: unknown[] = asks.length === 0
-        ? []
-        : refusal !== null
-        ? asks.map(() => refusal)
-        : await answerEach(
-          "ftsSearch",
-          asks.length,
-          deadlineMs,
-          (slots) => answer(asks, slots),
+      const began = performance.now();
+      const spent = nothingSpent();
+      const at: number[] = [];
+      locators.forEach((locator, i) => {
+        if (isSearch(locator)) at.push(i);
+      });
+      /** The searches' payloads, once the read has its answer. */
+      let answered: unknown[] | null = null;
+      try {
+        const passed = locators.filter((_, i) => !at.includes(i));
+        // A wrong search refuses the whole read, before anything is asked;
+        // each other search is answered in its own slot, or refused there,
+        // within the deadline.
+        const asks = at.map((i) => check(locators[i], spent));
+        // An index its node knows is not whole answers nothing: every
+        // search is refused, never answered from part of it.
+        const refusal = asks.length === 0 ? null : standing();
+        const answers: unknown[] = asks.length === 0
+          ? []
+          : refusal !== null
+          ? asks.map(() => refusal)
+          : await answerEach(
+            "ftsSearch",
+            asks.length,
+            deadlineMs,
+            (slots) => answer(asks, slots, spent),
+          );
+        const through = passed.length > 0 ? await inner.read<T>(passed) : [];
+        let p = 0;
+        let s = 0;
+        const out = locators.map((locator, i): Output<T> =>
+          at.includes(i) ? [locator, answers[s++] as T] : through[p++]
         );
-      const through = passed.length > 0 ? await inner.read<T>(passed) : [];
-      let p = 0;
-      let s = 0;
-      return locators.map((locator): Output<T> =>
-        isSearch(locator) ? [locator, answers[s++] as T] : through[p++]
-      );
+        answered = answers;
+        return out;
+      } finally {
+        // After the answer is built, or the throw is on its way: the
+        // listener can change neither.
+        if (cost !== null) {
+          const payloads = answered;
+          tell(
+            cost,
+            costOf(
+              locators.length,
+              spent,
+              payloads === null
+                ? null
+                : at.map((i, s) => slotCost(i, locators[i], payloads[s])),
+              at.length,
+              performance.now() - began,
+            ),
+            locators,
+          );
+        }
+      }
     },
     observe: (locators, signal) => inner.observe(locators, signal),
 

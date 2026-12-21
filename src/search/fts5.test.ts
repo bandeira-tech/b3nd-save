@@ -20,6 +20,7 @@ import {
   scopeToken,
 } from "./fts5.ts";
 import { jsonText, SearchError, type TextOf, words } from "./text.ts";
+import type { SearchCost } from "./cost.ts";
 
 function executorOf(db: Database): SqliteExecutor {
   let depth = 0;
@@ -83,6 +84,7 @@ async function setup(
     scope,
     table: "t_search",
     deadlineMs: 30_000,
+    cost: null,
   };
   const node = ftsSearch(inner, options);
   return { db, executor, inner, options, node };
@@ -670,6 +672,7 @@ Deno.test("fts5 - the engine is asked only about records under the search's own 
     scope: ["mutable://app/"],
     table: "t_search",
     deadlineMs: 30_000,
+    cost: null,
   });
   try {
     const records: Output[] = [];
@@ -751,6 +754,7 @@ Deno.test("fts5 - one transaction around receive takes back the records when the
       scope: ["mutable://app/"],
       table: "t_search",
       deadlineMs: 30_000,
+      cost: null,
     });
     const kept = async (uri: string) => (await inner.read([uri]))[0][1];
 
@@ -1072,6 +1076,370 @@ Deno.test("fts5 - a batch's shared statement that fails is asked again per searc
     assertEquals((answers[2][1] as Output[])[0][0], "mutable://app/c/1");
     // The shared statement was tried first.
     assert(statements.some((sql) => sql.includes("UNION ALL")));
+  } finally {
+    db.close();
+  }
+});
+
+// ── What a read cost ─────────────────────────────────────────────────
+
+/** One statement an executor ran: what it touched, and what it drained. */
+interface Ran {
+  sql: string;
+  drained: number;
+  rowsRead: number;
+}
+
+/**
+ * `executor`, saying of each statement how many rows it read and wrote
+ * (as a Durable Object's cursor does; here one more than it drained), and
+ * keeping a log of them all.
+ */
+function counting(executor: SqliteExecutor): SqliteExecutor & { ran: Ran[] } {
+  const ran: Ran[] = [];
+  const wrapped: SqliteExecutor & { ran: Ran[] } = {
+    ran,
+    query(sql, args) {
+      const result = executor.query(sql, args);
+      const rowsRead = result.rows.length + 1;
+      ran.push({ sql, drained: result.rows.length, rowsRead });
+      return { ...result, rowsRead, rowsWritten: 0 };
+    },
+    transaction: (fn) => executor.transaction(() => fn(wrapped)),
+  };
+  return wrapped;
+}
+
+const sum = (list: number[]) => list.reduce((a, b) => a + b, 0);
+
+Deno.test("fts5 - cost is required, with no default; null tells nobody, and backfillFts does not read it", async () => {
+  const { db, inner, options } = await setup(jsonText);
+  try {
+    const { cost: _cost, ...without } = options;
+    assertThrows(
+      () => ftsSearch(inner, without as FtsSearchOptions),
+      Error,
+      "cost is required",
+    );
+    assertThrows(
+      () => ftsSearch(inner, { ...options, cost: 1 as unknown as null }),
+      Error,
+      "cost is required",
+    );
+    ftsSearch(inner, { ...options, cost: null });
+    await backfillFts(inner, without as FtsSearchOptions);
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("fts5 - cost: one report per read, of the statements the read ran and the rows its searches were answered", async () => {
+  const { db, executor, inner, options } = await setup(jsonText);
+  try {
+    const records: Output[] = [];
+    for (const folder of ["a", "b", "c"]) {
+      for (let i = 0; i < 30; i++) {
+        records.push([
+          `mutable://app/${folder}/${String(i).padStart(2, "0")}`,
+          { title: i % 3 === 0 ? "Ana dentist" : "Ana zed" },
+        ]);
+      }
+    }
+    await ftsSearch(inner, options).receive(records);
+
+    const metered = counting(executor);
+    const store = new SqliteStore("t", metered);
+    const behind = new SaveClient(mapJson, BYTES_ENTITY, store);
+    const told: [SearchCost, readonly string[]][] = [];
+    const node = ftsSearch(behind, {
+      ...options,
+      executor: metered,
+      cost: (cost, locators) => told.push([cost, locators]),
+    });
+
+    // A read of searches alone: every row the executor drained during it
+    // is in the report.
+    const locators = [
+      "mutable://app/a/{id}?search=dent&limit=4",
+      "mutable://app/b/{id}?search=dent&limit=4&format=records",
+      "mutable://app/c/{id}?search=an&format=records",
+      "mutable://app/a/{id}?search=nothing",
+    ];
+    metered.ran.length = 0;
+    const answers = await node.read(locators);
+    // The listener has been told by the time the read returns, once, with
+    // the array the read was given.
+    assertEquals(told.length, 1);
+    const [cost, asked] = told[0];
+    assert(asked === locators, "the array read was given, itself");
+
+    const index = metered.ran.filter((s) => !s.sql.includes('"t_bytes_data"'));
+    const behindRan = metered.ran.filter((s) =>
+      s.sql.includes('"t_bytes_data"')
+    );
+    assertEquals(cost.locators, 4);
+    assertEquals(cost.searches, 4);
+    assertEquals(cost.threw, false);
+    assertEquals(cost.statements, index.length);
+    assertEquals(cost.rowsDrained, sum(index.map((s) => s.drained)));
+    assertEquals(cost.rowsRead, sum(index.map((s) => s.rowsRead)));
+    assertEquals(cost.rowsWritten, 0);
+    // The rows of the pages are the node behind's: one row a record.
+    assertEquals(cost.recordsRead, 4 + 30);
+    assertEquals(cost.recordsRead, sum(behindRan.map((s) => s.drained)));
+    assertEquals(
+      cost.rowsDrained + cost.recordsRead,
+      sum(metered.ran.map((s) => s.drained)),
+      "what an executor that charges each drained row sees for the read",
+    );
+    assert(cost.rounds >= 1);
+    assert(cost.elapsedMs >= 0);
+    assertEquals(cost.refusals, {});
+    // By search, only what is its own: its rows (the cursor slot is not
+    // one), in the order asked.
+    assertEquals(cost.slots, [
+      { at: 0, rowsAnswered: 4, refused: null },
+      { at: 1, rowsAnswered: 4, refused: null },
+      { at: 2, rowsAnswered: 30, refused: null },
+      { at: 3, rowsAnswered: 0, refused: null },
+    ]);
+    assertEquals(cost.rowsAnswered, 38);
+    assertEquals((answers[0][1] as unknown[]).length, 5);
+    // The batch shared its statements: fewer than one search alone, times four.
+    told.length = 0;
+    await node.read([locators[0]]);
+    assert(
+      cost.statements < 4 * told[0][0].statements,
+      "statements are shared",
+    );
+
+    // Plain locators pass to the node behind: they are counted among the
+    // locators and nowhere else, and each search keeps its place.
+    told.length = 0;
+    await node.read([
+      "mutable://app/a/00",
+      "mutable://app/a/{id}?search=zed&limit=2",
+      "mutable://app/b/01",
+    ]);
+    const mixed = told[0][0];
+    assertEquals(mixed.locators, 3);
+    assertEquals(mixed.searches, 1);
+    assertEquals(mixed.recordsRead, 0);
+    assertEquals(mixed.slots, [{ at: 1, rowsAnswered: 2, refused: null }]);
+
+    // A read of no search at all is still one report, of nothing spent.
+    told.length = 0;
+    await node.read(["mutable://app/a/00"]);
+    assertEquals(told[0][0].statements, 0);
+    assertEquals(told[0][0].rowsRead, 0);
+    assertEquals(told[0][0].slots, []);
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("fts5 - cost: rows read and written are null when the executor does not count them, never a guess", async () => {
+  const { db, inner, options } = await setup(jsonText);
+  try {
+    await ftsSearch(inner, options).receive([
+      ["mutable://app/notes/1", { title: "Ana dentist" }],
+    ]);
+    const told: SearchCost[] = [];
+    const node = ftsSearch(inner, { ...options, cost: (c) => told.push(c) });
+    await node.read(["mutable://app/notes/{id}?search=dent&format=records"]);
+    assertEquals(told[0].rowsRead, null);
+    assertEquals(told[0].rowsWritten, null);
+    assert(told[0].statements > 0);
+    assert(told[0].rowsDrained > 0);
+    assertEquals(told[0].recordsRead, 1);
+    assertEquals(told[0].rowsAnswered, 1);
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("fts5 - cost: a listener that throws, rejects or dawdles changes nothing of the read", async () => {
+  const { db, inner, options } = await setup(jsonText);
+  try {
+    await ftsSearch(inner, options).receive([
+      ["mutable://app/notes/1", { title: "Ana dentist" }],
+    ]);
+    const asking = ["mutable://app/notes/{id}?search=dent"];
+    const want: Output[] = [["mutable://app/notes/{id}?search=dent", [
+      "mutable://app/notes/1",
+    ]]];
+    const throwing = ftsSearch(inner, {
+      ...options,
+      cost: () => {
+        throw new Error("the meter is down");
+      },
+    });
+    assertEquals(await throwing.read(asking), want);
+    const rejecting = ftsSearch(inner, {
+      ...options,
+      cost: () => Promise.reject(new Error("the meter is down")),
+    });
+    assertEquals(await rejecting.read(asking), want);
+    // A promise it returns is not awaited: the read is back before it ends.
+    let done = false;
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => release = resolve);
+    const dawdling = ftsSearch(inner, {
+      ...options,
+      cost: async () => {
+        await held;
+        done = true;
+      },
+    });
+    assertEquals(await dawdling.read(asking), want);
+    assertEquals(done, false);
+    release();
+    await held;
+    // It is told after the answer is built, outside the deadline: a
+    // listener that takes its time cannot turn an answer into a refusal.
+    const slow = ftsSearch(inner, {
+      ...options,
+      deadlineMs: 50,
+      cost: () => {
+        const until = performance.now() + 80;
+        while (performance.now() < until) { /* a listener burning time */ }
+      },
+    });
+    assertEquals(await slow.read(asking), want);
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("fts5 - cost: a read that throws is told too, with what it spent; refusals are counted by code", async () => {
+  const { db, executor, inner, options } = await setup(jsonText);
+  try {
+    await ftsSearch(inner, options).receive([
+      ["mutable://app/notes/1", { title: "Ana dentist" }],
+      ["mutable://app/notes/2", { title: "Ana zebra" }],
+    ]);
+    const told: SearchCost[] = [];
+    // The node behind fails one plain locator, and rows of one folder; the
+    // engine fails a word.
+    const failing = Object.create(inner) as typeof inner;
+    failing.read = (locators) =>
+      locators.includes("mutable://app/broken")
+        ? Promise.reject(new Error("disk I/O error"))
+        : inner.read(locators);
+    const engine: SqliteExecutor = {
+      ...executor,
+      query(sql, args) {
+        if ((args ?? []).some((a) => String(a).includes("zebra"))) {
+          throw new Error("fts5: syntax error");
+        }
+        return executor.query(sql, args);
+      },
+    };
+    const node = ftsSearch(failing, {
+      ...options,
+      executor: engine,
+      cost: (c) => told.push(c),
+    });
+
+    // The caller's grammar: thrown before anything is asked.
+    await assertRejects(
+      () => node.read(["mutable://app/notes/{id}?search="]),
+      SearchError,
+    );
+    assertEquals(told.length, 1);
+    assertEquals(told[0].threw, true);
+    assertEquals(told[0].slots, []);
+    assertEquals(told[0].rowsAnswered, 0);
+    assertEquals(told[0].searches, 1);
+
+    // A plain locator that fails throws the read after its searches ran:
+    // what they spent is still told.
+    told.length = 0;
+    await assertRejects(() =>
+      node.read([
+        "mutable://app/notes/{id}?search=dent",
+        "mutable://app/broken",
+      ])
+    );
+    assertEquals(told.length, 1);
+    assertEquals(told[0].threw, true);
+    assert(told[0].statements > 0, "the search's statements are counted");
+    assert(told[0].rowsDrained > 0);
+    assertEquals(told[0].slots, []);
+
+    // A search refused in its slot is counted by its code, and the read
+    // answers.
+    told.length = 0;
+    await node.read([
+      "mutable://app/notes/{id}?search=dent",
+      "mutable://app/notes/{id}?search=zebra",
+      "mutable://app/notes/{id}?search=zebra&limit=1",
+    ]);
+    assertEquals(told[0].threw, false);
+    assertEquals(told[0].refusals, { engine: 2 });
+    assertEquals(told[0].slots, [
+      { at: 0, rowsAnswered: 1, refused: null },
+      { at: 1, rowsAnswered: 0, refused: "engine" },
+      { at: 2, rowsAnswered: 0, refused: "engine" },
+    ]);
+    // The statements that failed were asked, and are counted as asked.
+    assert(told[0].statements >= 2);
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("fts5 - cost: two reads in flight are each told their own", async () => {
+  const { db, executor, inner, options } = await setup(jsonText);
+  try {
+    const records: Output[] = [];
+    for (let i = 0; i < 40; i++) {
+      records.push([`mutable://app/a/${String(i).padStart(2, "0")}`, {
+        title: "Ana dentist",
+      }]);
+      records.push([`mutable://app/b/${i}`, { title: "zed" }]);
+    }
+    await ftsSearch(inner, options).receive(records);
+    const metered = counting(executor);
+    const told = new Map<readonly string[], SearchCost>();
+    const node = ftsSearch(
+      new SaveClient(mapJson, BYTES_ENTITY, new SqliteStore("t", metered)),
+      {
+        ...options,
+        executor: metered,
+        cost: (cost, locators) => told.set(locators, cost),
+      },
+    );
+    const dense = ["mutable://app/a/{id}?search=dent&format=records"];
+    const rare = ["mutable://app/b/{id}?search=zed&limit=1&format=records"];
+    // Alone, each in turn. (A node's first read also asks, once, how the
+    // database orders text: that statement is the first read's.)
+    await node.read(rare);
+    const first = told.get(rare)!;
+    await node.read(dense);
+    await node.read(rare);
+    assertEquals(first.statements, told.get(rare)!.statements + 1);
+    const alone = { dense: told.get(dense)!, rare: told.get(rare)! };
+    // Together: their statements take turns between awaits, and each
+    // report still holds its own read's and no other's.
+    told.clear();
+    metered.ran.length = 0;
+    await Promise.all([node.read(dense), node.read(rare)]);
+    for (
+      const [asked, was] of [[dense, alone.dense], [rare, alone.rare]] as const
+    ) {
+      const now = told.get(asked)!;
+      assertEquals(now.statements, was.statements);
+      assertEquals(now.rowsDrained, was.rowsDrained);
+      assertEquals(now.rowsRead, was.rowsRead);
+      assertEquals(now.recordsRead, was.recordsRead);
+      assertEquals(now.slots, was.slots);
+    }
+    assertEquals(
+      alone.dense.rowsDrained + alone.dense.recordsRead +
+        alone.rare.rowsDrained + alone.rare.recordsRead,
+      sum(metered.ran.map((s) => s.drained)),
+    );
   } finally {
     db.close();
   }

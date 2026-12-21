@@ -194,6 +194,10 @@ const executor = durableExecutor(ctx.storage, (cost) => {
 });
 ```
 
+The same counts go back with each statement's rows
+(`{ rows, rowsRead, rowsWritten }`), which is how the search node counts the
+statements of one read apart from another's.
+
 `sql.exec` is synchronous, as the `SqliteExecutor` seam is, so every store and
 index in this package runs on it unchanged. A transaction is `transactionSync`,
 and one asked for inside it joins it. `meter` is required (`null` counts
@@ -217,7 +221,16 @@ for a single writer, the object itself:
 
 Every knob is required: the journal's layout, entry, retention, page and poll;
 the index's scope, table, `textOf`, prefix lists and deadline; the follower's
-prefix, batch and retry.
+prefix, batch and retry; `meter` and `cost`, each a function or `null`.
+
+`cost` is told what each read cost, once per read: the index's statements, the
+rows they drained, and the rows they read and wrote as this object's cursors
+counted them, with the rows answered by search
+([`../search/OPERATING.md`](../search/OPERATING.md#charging-a-read)). The meter
+cannot say that: it sees statements, not reads, and a batch of searches shares
+its statements. Checked in `workerd`, one read at a time: the meter's rows for a
+read are `cost.rowsRead` plus one row per record the store read for the pages
+(`cost.recordsRead`), and one more per plain locator.
 
 While the follower sweeps (the first time the node runs, and whenever the
 journal let go of entries it had not read), the index is not whole: a search is
@@ -242,6 +255,7 @@ keeps the object awake.
 | `observeConformance` over the journal, in the object              | seeds 1–4, retention unbounded and 200  | pass   |
 | `observeConformance` from a Worker, through the object's RPC stub | seeds 1–3                               | pass   |
 | a search, a `status`, over the same stub                          | 3                                       | pass   |
+| `cost` of a read against the object's meter, row for row          | 4 reads, prefix lists `[]`, `[1,2,3]`   | pass   |
 | the checks of [Long addresses](#long-addresses), five shapes      | 9 per shape                             | pass   |
 
 The first run found that a journalled write of more than about 30 records failed

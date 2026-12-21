@@ -8,6 +8,16 @@
 export interface SqliteExecutorResult {
   rows: Record<string, unknown>[];
   rowCount?: number;
+  /**
+   * Rows the statement read, as the driver counts them, where it does: a
+   * Durable Object's cursor says so (`rowsRead`, what it is billed by).
+   * Absent when the driver does not say. Nothing in this package works it
+   * out from anything else: a search's cost report says `null` for a read
+   * whose statements came back without it (`search/cost.ts`).
+   */
+  rowsRead?: number;
+  /** Rows the statement wrote, as the driver counts them; see `rowsRead`. */
+  rowsWritten?: number;
 }
 
 /**

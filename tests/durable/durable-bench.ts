@@ -110,6 +110,7 @@ export class Bench extends DurableObject {
       const d = await durableSearchNode({
         storage,
         meter: this.#meter,
+        cost: null,
         table: TABLE,
         journal: {
           journals: journals(c.root),
@@ -155,6 +156,7 @@ export class Bench extends DurableObject {
         scope: [this.#config.root],
         table: SEARCH_TABLE,
         deadlineMs: 2_000,
+        cost: null,
       });
     }
     this.#built = { node, executor, follower: null };
@@ -176,6 +178,7 @@ export class Bench extends DurableObject {
         scope: [this.#config.root],
         table: SEARCH_TABLE,
         deadlineMs,
+        cost: null,
       });
       this.#readers.set(deadlineMs, r);
     }
@@ -419,6 +422,7 @@ export class Bench extends DurableObject {
         scope: [this.#config.root],
         table: SEARCH_TABLE,
         deadlineMs: 10_000,
+        cost: null,
       },
     );
     const answers = await reader.read(locators);

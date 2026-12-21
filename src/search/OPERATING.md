@@ -121,6 +121,9 @@ const options: FtsSearchOptions = {
   // The most a read may take; kept between statements (see "A stalled
   // engine"). backfillFts does not read it.
   deadlineMs: 2_000,
+  // Told what each read cost, or null to tell nobody (see "Charging a
+  // read"). backfillFts does not read it.
+  cost: null,
 };
 const records = new SaveClient(mapToBytes, BYTES_ENTITY, store);
 const node = ftsSearch(records, options);
@@ -138,6 +141,84 @@ search with a hole in the owner's place is refused (see [Doors](#doors)).
 
 The database must compare text by code point, which SQLite does by default; the
 wrapper checks once and refuses searches when it does not.
+
+### Charging a read
+
+A door in front of the node charges the key that asked. The executor's meter
+says what each statement cost and not whose it was: a batch of searches shares
+its statements (one per round for every locator, each word looked up once), and
+reads in flight take turns between their awaits. The join that is exact for a
+plain read, one reader and one locator at a time
+(`src/sqlite/meter-above-the-store.test.ts`), would undo the batch here. So the
+node counts its own statements, read by read, and tells `cost`:
+
+```ts
+import {
+  ftsSearch,
+  type FtsSearchOptions,
+  type SearchCost,
+} from "@bandeira-tech/b3nd-save/search";
+import type { ProtocolInterfaceNode } from "@bandeira-tech/b3nd-core/types";
+
+declare const records: ProtocolInterfaceNode;
+declare const options: FtsSearchOptions; // as above
+declare function charge(key: string, cost: SearchCost): void;
+
+// The door keeps who asked by the array it reads with.
+const asking = new WeakMap<readonly string[], string>();
+const node = ftsSearch(records, {
+  ...options,
+  cost: (cost, locators) => {
+    const key = asking.get(locators);
+    if (key !== undefined) charge(key, cost);
+  },
+});
+
+async function read(key: string, locators: string[]) {
+  asking.set(locators, key);
+  return await node.read(locators); // `cost` has been told by now
+}
+```
+
+`cost` is required; `null` tells nobody. It is told once per `read`, answered or
+thrown, after the answer is built and before `read` settles, with the array
+`read` was given. It cannot change the read: it runs outside the deadline, what
+it throws is dropped, and a promise it returns is not awaited.
+
+| field                                      | what it counts                                                                                                    |
+| ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------- |
+| `locators`, `searches`                     | locators asked, and the searches among them                                                                       |
+| `statements`, `rounds`                     | statements the index was asked for the read (those the engine refused included), and rounds of asking             |
+| `rowsDrained`                              | rows those statements handed back: what an executor that charges each drained row sees for them                   |
+| `rowsRead`, `rowsWritten`                  | rows they read and wrote by the driver's own count (`SqliteExecutorResult.rowsRead`); `null` when it does not say |
+| `recordsRead`                              | records the node behind answered for the pages' rows                                                              |
+| `rowsAnswered`                             | rows answered, over every search (cursor slots are not rows)                                                      |
+| `elapsedMs`                                | from the call to the answer, the node behind included                                                             |
+| `refusals`                                 | searches refused in their slots, counted by code                                                                  |
+| `threw`                                    | the read threw instead of answering; what it spent before is still counted                                        |
+| `slots[]`: `at`, `rowsAnswered`, `refused` | per search, only what is exactly its own: the rows it was answered, the code it was refused with                  |
+
+What is shared, and cannot be split by locator: `statements`, `rounds`,
+`rowsDrained`, `rowsRead`, `rowsWritten`, `recordsRead` and `elapsedMs`. One
+statement asks about every locator still going, a search word is looked up once
+for the batch, the rows of every page are one read of the node behind (a URI two
+pages share is read once), and a cursor counts rows per statement, not per part
+of one.
+
+What is not this node's: the rows of the pages are read by the node behind, and
+a plain locator passes to it untouched. Over a `SqliteStore` a record read is
+one statement, one row read and one row drained, so the rows an executor drains
+for the searches of a read are `rowsDrained + recordsRead`, and the rows a
+Durable Object bills are `rowsRead + recordsRead`. Both sums were checked: the
+first against a counting executor here, the second against the object's meter in
+`workerd`. An executor reports its cursor's counts by handing them back with the
+statement's rows (`{ rows, rowsRead, rowsWritten }`), as `durableExecutor` does;
+one that does not leaves `rowsRead` and `rowsWritten` `null`, never a guess.
+
+Behind `declaredSearch`, pass the listener `layer` is handed to each layer's
+`ftsSearch` and give `declaredSearch` its own `cost`: it is told once per read,
+with the layers' counts summed
+([`DECLARATIONS.md`](DECLARATIONS.md#how-one-node-serves-several-declarations)).
 
 ### Short searches
 
@@ -1010,8 +1091,10 @@ wants a miss and a wall to read alike maps its own refusals to an empty answer.
   shows it.
 - `… has layout …, this code reads layout 2`: a new version met an old index.
   Rebuild it.
-- Rows read and written per search and per write, at the node that serves them
-  (wrap the node; see the note on `SqliteExecutor`).
+- What each read cost, from `cost` (see [Charging a read](#charging-a-read)):
+  statements, rows drained, read and written, refusals by code. Rows per write,
+  at the node that serves them (wrap the node; see the note on
+  `SqliteExecutor`).
 - The backfill mark: `null` once, then kept.
 - A follower's `lag()`: `pending` and `oldestPendingMs` growing, `lastError`
   set, or `observing` false. A refused change stays pending, so one the search

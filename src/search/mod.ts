@@ -77,6 +77,7 @@ export {
   timeKey,
 } from "./rank.ts";
 export { searchable, type SearchableOptions } from "./scan.ts";
+export type { SearchCost, SearchCostSink, SearchSlotCost } from "./cost.ts";
 export {
   isSearchRefusal,
   SEARCH_REFUSAL_CODES,

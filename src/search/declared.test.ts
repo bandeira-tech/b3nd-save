@@ -51,6 +51,7 @@ import { searchable } from "./scan.ts";
 import { fetchExecutor } from "../../tests/helpers/elasticsearch-search-executor.ts";
 import { jsonText, SearchError } from "./text.ts";
 import { isSearchRefusal, type SearchRefusal } from "./refusal.ts";
+import type { SearchCost } from "./cost.ts";
 
 /** The refusal in a slot, or a failure naming what the slot holds. */
 function refusalIn(payload: unknown): SearchRefusal["refused"] {
@@ -129,6 +130,7 @@ function ftsOptions(
     scope: ["mutable://app/accounts/{account}/notes/"],
     table: tableFor(d.key),
     deadlineMs: 30_000,
+    cost: null,
   };
 }
 
@@ -190,6 +192,7 @@ const WAYS: {
       const node = await declaredSearch(records, {
         declarations,
         decoders: {},
+        cost: null,
         ledger,
         unnamed,
         layer: scanLayer,
@@ -209,6 +212,7 @@ const WAYS: {
       const node = await declaredSearch(records, {
         declarations,
         decoders: {},
+        cost: null,
         ledger,
         unnamed,
         layer: (below, d) => {
@@ -274,6 +278,7 @@ if (ES_URL) {
         const node = await declaredSearch(records, {
           declarations,
           decoders: {},
+          cost: null,
           ledger,
           unnamed,
           layer: (below, d) =>
@@ -429,6 +434,7 @@ Deno.test("declaredSearch: a declared time answers x-order=recent, a page at a t
   const node = await declaredSearch(await memoryNode(), {
     declarations: [appA],
     decoders: {},
+    cost: null,
     ledger: memoryLedger(),
     unnamed: "refuse",
     layer: (below, d) =>
@@ -466,6 +472,7 @@ Deno.test("declaredSearch: unnamed pass sends a bare search to the node behind",
   const node = await declaredSearch(older, {
     declarations: [appB],
     decoders: {},
+    cost: null,
     ledger: memoryLedger(),
     unnamed: "pass",
     layer: scanLayer,
@@ -494,6 +501,7 @@ Deno.test("a search node that serves no declarations refuses one that names an i
       scope: [NOTES],
       table: "plain",
       deadlineMs: 30_000,
+      cost: null,
     }),
   ];
   for (const node of nodes) {
@@ -515,7 +523,12 @@ Deno.test("a search node that serves no declarations refuses one that names an i
 
 Deno.test("declaredSearch: a key declared twice, or an unserved unnamed, is refused at mount", async () => {
   const records = await memoryNode();
-  const base = { decoders: {}, layer: scanLayer, ledger: memoryLedger() };
+  const base = {
+    decoders: {},
+    layer: scanLayer,
+    ledger: memoryLedger(),
+    cost: null,
+  };
   await assertRejects(
     () =>
       declaredSearch(records, {
@@ -541,6 +554,7 @@ Deno.test("declaredSearch: a key declared twice, or an unserved unnamed, is refu
     () =>
       declaredSearch(records, {
         decoders: {},
+        cost: null,
         layer: scanLayer,
         declarations: [appA],
         unnamed: "refuse",
@@ -767,6 +781,7 @@ Deno.test("declaredSearch: a fill step holds back the writes it covers, and only
   const node = await declaredSearch(records, {
     declarations: [],
     decoders: {},
+    cost: null,
     ledger: memoryLedger(),
     unnamed: "refuse",
     layer: scanLayer,
@@ -845,6 +860,7 @@ Deno.test("declaredSearch: a ledger kept as records, across a restart", async ()
   const first = await declaredSearch(records, {
     declarations: [],
     decoders: {},
+    cost: null,
     ledger,
     unnamed: "refuse",
     layer: scanLayer,
@@ -867,6 +883,7 @@ Deno.test("declaredSearch: a ledger kept as records, across a restart", async ()
       declaredSearch(records, {
         declarations: [rewritten],
         decoders: {},
+        cost: null,
         ledger,
         unnamed: "refuse",
         layer: scanLayer,
@@ -877,6 +894,7 @@ Deno.test("declaredSearch: a ledger kept as records, across a restart", async ()
   const second = await declaredSearch(records, {
     declarations: [],
     decoders: {},
+    cost: null,
     ledger,
     unnamed: "refuse",
     layer: scanLayer,
@@ -906,6 +924,7 @@ Deno.test("declaredSearch: a sealed note is found through the companion its app 
   const node = await declaredSearch(records, {
     declarations: [parseDeclaration(stored)],
     decoders: {},
+    cost: null,
     ledger: memoryLedger(),
     unnamed: "refuse",
     layer: scanLayer,
@@ -1047,11 +1066,13 @@ Deno.test("declaredSearch (fts5): declared while writes go on, refused while fil
         scope: [CORPUS_ROOT, "mutable://app/accounts/"],
         table: tableFor(d.key),
         deadlineMs: 30_000,
+        cost: null,
       });
       // A node already serving another app's index.
       const node = await declaredSearch(records, {
         declarations: [appB],
         decoders: {},
+        cost: null,
         ledger: memoryLedger(),
         unnamed: "refuse",
         layer: (below, d) => {
@@ -1120,6 +1141,7 @@ Deno.test({
         const node = await declaredSearch(records, {
           declarations: [],
           decoders: {},
+          cost: null,
           ledger: memoryLedger(),
           unnamed: "refuse",
           layer: (below, d) => inFront(below, elasticsearchSearch(options(d))),
@@ -1166,6 +1188,7 @@ async function twoEngines(
   const node = await declaredSearch(records, {
     declarations: [appA, appB],
     decoders: {},
+    cost: null,
     ledger: memoryLedger(),
     unnamed: "refuse",
     layer: (below, d) =>
@@ -1259,4 +1282,125 @@ Deno.test("declaredSearch: a layer that throws refuses its own searches; one tha
     SearchError,
     "finds the locator wrong",
   );
+});
+
+Deno.test("declaredSearch: cost is told once per read, summed over the layers it asked; a layer that reports nothing leaves the rows unknown", async () => {
+  const { db, executor } = sqlite();
+  try {
+    // An executor that counts, as a Durable Object's does.
+    const counted: SqliteExecutor = {
+      query(sql, args) {
+        const result = executor.query(sql, args);
+        return { ...result, rowsRead: result.rows.length, rowsWritten: 0 };
+      },
+      transaction: (fn) => executor.transaction(() => fn(counted)),
+    };
+    const store = new SqliteStore("t", counted);
+    await store.provisionEntity(store.entitySupport(BYTES_ENTITY));
+    const records = new SaveClient(mapToBytes, BYTES_ENTITY, store);
+    const told: [SearchCost, readonly string[]][] = [];
+    const layered: SearchCost[] = [];
+    const node = await declaredSearch(records, {
+      declarations: [appA, appB],
+      decoders: {},
+      ledger: memoryLedger(),
+      unnamed: "refuse",
+      cost: (cost, locators) => told.push([cost, locators]),
+      // app-a's index is FTS5 and counts its statements; app-b's is a scan,
+      // which reports nothing.
+      layer: (below, d, cost) => {
+        if (d.key === "app-b.notes@1") return scanLayer(below, d);
+        provisionFtsSearch(counted, tableFor(d.key), { prefixes: [] });
+        return ftsSearch(below, {
+          ...ftsOptions(counted, d),
+          cost: (part, asked) => {
+            layered.push(part);
+            cost?.(part, asked);
+          },
+        });
+      },
+    });
+    await node.receive(notes);
+
+    // One index, which counts: one report, holding its layer's.
+    const a = [
+      `${NOTES}{id}?search=dentist&x-search.index=app-a.notes@1`,
+      `${NOTES}1`,
+      `${NOTES}{id}?search=tuesday&format=records&limit=1&x-search.index=app-a.notes@1`,
+      `${NOTES}{id}?search=dentist&x-search.index=app-c.notes@1`,
+    ];
+    const answers = await node.read(a);
+    assertEquals(told.length, 1);
+    const [cost, asked] = told[0];
+    assert(asked === a, "the array the read was given, itself");
+    assertEquals(layered.length, 1);
+    assertEquals(cost.locators, 4);
+    assertEquals(cost.searches, 3);
+    assertEquals(cost.threw, false);
+    assertEquals(cost.statements, layered[0].statements);
+    assertEquals(cost.rowsDrained, layered[0].rowsDrained);
+    assertEquals(cost.rowsRead, layered[0].rowsRead);
+    assert(cost.rowsRead !== null && cost.rowsRead > 0);
+    assertEquals(cost.recordsRead, 1);
+    // The slots are this node's own: its refusal of an index not served
+    // is among them, each search at its place in the read.
+    assertEquals(cost.slots, [
+      { at: 0, rowsAnswered: 2, refused: null },
+      { at: 2, rowsAnswered: 1, refused: null },
+      { at: 3, rowsAnswered: 0, refused: "unserved" },
+    ]);
+    assertEquals(cost.refusals, { unserved: 1 });
+    assertEquals(cost.rowsAnswered, 3);
+    assertEquals((answers[0][1] as unknown[]).length, 2);
+
+    // Two indexes in one read: the one that counts is summed; the one
+    // that reports nothing leaves rows read and written unknown.
+    told.length = 0;
+    layered.length = 0;
+    await node.read([
+      `${NOTES}{id}?search=dentist&x-search.index=app-a.notes@1`,
+      `${NOTES}{id}?search=dentist&x-search.index=app-b.notes@1`,
+    ]);
+    assertEquals(told.length, 1);
+    assertEquals(told[0][0].statements, layered[0].statements);
+    assertEquals(told[0][0].rowsRead, null);
+    assertEquals(told[0][0].rowsWritten, null);
+    assertEquals(told[0][0].slots, [
+      { at: 0, rowsAnswered: 2, refused: null },
+      { at: 1, rowsAnswered: 1, refused: null },
+    ]);
+
+    // A read the caller got wrong is told too, as thrown.
+    told.length = 0;
+    await assertRejects(
+      () => node.read([`${NOTES}{id}?search=dentist`]),
+      SearchError,
+    );
+    assertEquals(told.length, 1);
+    assertEquals(told[0][0].threw, true);
+    assertEquals(told[0][0].slots, []);
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("declaredSearch: cost is required, with no default", async () => {
+  const records = await memoryNode();
+  const options = {
+    declarations: [],
+    decoders: {},
+    ledger: memoryLedger(),
+    unnamed: "refuse" as const,
+    layer: scanLayer,
+  };
+  await assertRejects(
+    () =>
+      declaredSearch(
+        records,
+        options as unknown as Parameters<typeof declaredSearch>[1],
+      ),
+    Error,
+    "cost is required",
+  );
+  await declaredSearch(records, { ...options, cost: null });
 });

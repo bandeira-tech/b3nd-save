@@ -224,6 +224,7 @@ function following(
   return durableSearchNode({
     storage,
     meter: null,
+    cost: null,
     table: o.table,
     journal: {
       journals: o.journals,
@@ -324,6 +325,7 @@ export async function longSearch(
           scope: [l.root],
           table: `${table}_search`,
           deadlineMs: 30_000,
+          cost: null,
         });
       }
       return {
@@ -463,6 +465,7 @@ export async function longFill(
     scope,
     table: `${table}_search`,
     deadlineMs: 30_000,
+    cost: null,
   });
   if (kind === "scope") {
     provisionFtsSearch(executor, `${table}_search`, { prefixes: [] });
@@ -484,6 +487,7 @@ export async function longFill(
     const node = await declaredSearch(records, {
       declarations: [],
       decoders: {},
+      cost: null,
       unnamed: "refuse",
       ledger: {
         recorded: (key) => Promise.resolve(hashes.get(key) ?? null),

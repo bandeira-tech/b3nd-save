@@ -11,6 +11,8 @@
  *     the follower is caught up.
  *   - `/conformance/observe` `{ seed, rounds, uris, retain }`:
  *     `observeConformance` over the node's journal, in the object.
+ *   - `/conformance/cost` `{ prefixes }`: what `cost` is told of each of
+ *     a few reads, beside what the object's meter counted during it.
  *   - `/conformance/rpc` `{ seed, rounds, uris }`: the same check from the
  *     Worker, through the object's RPC stub: `receive`, `read` and
  *     `observe` cross the Durable Object boundary.
@@ -54,6 +56,7 @@ function fresh(ctx, textOf, prefixes, poll) {
   return durableSearchNode({
     storage: ctx.storage,
     meter: null,
+    cost: null,
     table: `c${n}`,
     journal: {
       journals: JOURNALS,
@@ -129,6 +132,7 @@ export class Conformance extends DurableObject {
         d = await durableSearchNode({
           storage: this.ctx.storage,
           meter: null,
+          cost: null,
           table: `o${n}`,
           journal: {
             journals: JOURNALS,
@@ -160,6 +164,91 @@ export class Conformance extends DurableObject {
         };
       }, { seed, rounds, uris });
       return { ok: true, ...report };
+    } catch (e) {
+      return { ok: false, error: String(e?.stack ?? e) };
+    } finally {
+      await d?.stop();
+    }
+  }
+
+  /**
+   * What `cost` is told of each read, beside what this object's meter
+   * counted while the read ran. One read at a time, nothing else going:
+   * then the meter's count is the read's, and the two can be compared.
+   */
+  async cost({ prefixes }) {
+    const n = ++made;
+    const metered = { rowsRead: 0, rowsWritten: 0, statements: 0 };
+    const told = [];
+    let d;
+    try {
+      d = await durableSearchNode({
+        storage: this.ctx.storage,
+        meter: (c) => {
+          metered.rowsRead += c.rowsRead;
+          metered.rowsWritten += c.rowsWritten;
+          metered.statements++;
+        },
+        cost: (cost) => told.push(cost),
+        table: `k${n}`,
+        journal: {
+          journals: JOURNALS,
+          entry: journalEntry,
+          changeOf,
+          retain: 1_000_000,
+          limit: 64,
+          poll: 5,
+        },
+        search: {
+          textOf: (_uri, payload) => text(payload),
+          scope: [APP],
+          table: `k${n}_search`,
+          prefixes,
+          deadlineMs: 30_000,
+        },
+        follow: { prefix: APP, batch: 16, retry: 50 },
+      });
+      const outputs = [];
+      for (const folder of ["a", "b", "c"]) {
+        for (let i = 0; i < 40; i++) {
+          outputs.push([
+            `${APP}cost/${folder}/${String(i).padStart(2, "0")}`,
+            i % 3 === 0 ? "ana dentist" : "ana zed",
+          ]);
+        }
+      }
+      for (let at = 0; at < outputs.length; at += 20) {
+        await put(d.node, outputs.slice(at, at + 20));
+      }
+      await d.follower.caughtUp();
+      const at = (folder, query) => `${APP}cost/${folder}/{id}?search=${query}`;
+      const reads = [
+        [at("a", "dent&limit=5"), at("b", "dent&limit=5"), at("c", "an")],
+        [
+          at("a", "dent&limit=5&format=records"),
+          at("b", "zed&format=records"),
+          at("c", "a&limit=3&format=records"),
+        ],
+        [
+          `${APP}cost/a/00`,
+          at("a", "zed&limit=2&format=records"),
+          at("b", "q"),
+        ],
+        [at("a", "ana%20dent&x-order=relevance&limit=4&format=records")],
+      ];
+      const out = [];
+      for (const locators of reads) {
+        told.length = 0;
+        metered.rowsRead = metered.rowsWritten = metered.statements = 0;
+        await d.node.read(locators);
+        out.push({
+          plain: locators.filter((l) => !l.includes("?")).length,
+          meter: { ...metered },
+          told: told.length,
+          cost: told[0],
+        });
+      }
+      return { ok: true, reads: out };
     } catch (e) {
       return { ok: false, error: String(e?.stack ?? e) };
     } finally {
@@ -228,6 +317,7 @@ export class Node extends DurableObject {
     this.#ready = durableSearchNode({
       storage: ctx.storage,
       meter: null,
+      cost: null,
       table: "n",
       journal: {
         journals: JOURNALS,
@@ -315,6 +405,10 @@ export default {
       if (parts[0] === "conformance" && parts[1] === "search") {
         const id = env.CONFORMANCE.idFromName(`search-${crypto.randomUUID()}`);
         return json(await env.CONFORMANCE.get(id).search(body));
+      }
+      if (parts[0] === "conformance" && parts[1] === "cost") {
+        const id = env.CONFORMANCE.idFromName(`cost-${crypto.randomUUID()}`);
+        return json(await env.CONFORMANCE.get(id).cost(body));
       }
       if (parts[0] === "conformance" && parts[1] === "observe") {
         const id = env.CONFORMANCE.idFromName(`observe-${crypto.randomUUID()}`);

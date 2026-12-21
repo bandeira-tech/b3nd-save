@@ -160,9 +160,9 @@ the reader never chose.
 
 ## How one node serves several declarations
 
-`layer(below, declared)` builds one search node per declaration, in front of the
-node below it: the first in front of `records`, the next in front of that, and
-so on.
+`layer(below, declared, cost)` builds one search node per declaration, in front
+of the node below it: the first in front of `records`, the next in front of
+that, and so on.
 
 - **Strategies fit unchanged.** Any strategy that stands in front of a node
   (`searchable`, `ftsSearch`) fits as it is, given `declared.textOf`.
@@ -174,6 +174,16 @@ so on.
   nothing of another's.
 - **Writes.** A write reaches `records` once. Each index then indexes what its
   own declaration covers.
+- **What a read cost.** `declaredSearch` takes a required `cost` (`null` tells
+  nobody), told once per read with the array the read was given
+  ([`OPERATING.md`](OPERATING.md#charging-a-read)). A read is answered by one
+  layer per index it names, each counting its own statements, so `layer` is
+  handed the listener to give its strategy (`ftsSearch(below, { …, cost })`),
+  and the layers' counts of one read are summed into one report. The slots are
+  the node's own count of what each search was answered or refused with, its own
+  `unserved` and `filling` among them. A layer whose strategy reports nothing (a
+  scan, a node beside the store) adds nothing to the sums, and `rowsRead` and
+  `rowsWritten` are then `null`.
 - **Reads.** A search goes straight to its own layer. That layer reads rows
   through the layers below, which pass rows through untouched. Every other
   locator goes to `records`.
