@@ -18,6 +18,7 @@ import {
   type DurableStorage,
   type SqlCost,
 } from "./mod.ts";
+import { fromFileUrl } from "@std/path";
 import { startWorkerd } from "../../tests/durable/workerd.ts";
 
 /**
@@ -189,6 +190,9 @@ Deno.test({
   async fn() {
     const rt = await startWorkerd({
       workerd: WORKERD!,
+      entry: fromFileUrl(
+        new URL("../../tests/durable/worker.ts", import.meta.url),
+      ),
       compatibilityDate: "2026-06-01",
     });
     try {

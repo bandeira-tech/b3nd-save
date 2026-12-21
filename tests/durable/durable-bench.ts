@@ -22,6 +22,7 @@ import { durableExecutor, durableSearchNode } from "../../src/durable/mod.ts";
 import { mapToBytes, SaveClient } from "../../src/clients/mod.ts";
 import { BYTES_ENTITY } from "../../src/entity.ts";
 import { journalled } from "../../src/journal.ts";
+import { cursorOf } from "../../src/observe/mod.ts";
 import { SqliteStore } from "../../src/sqlite/store.ts";
 import { ftsSearch, provisionFtsSearch } from "../../src/search/fts5.ts";
 import { isSearchRefusal } from "../../src/search/refusal.ts";
@@ -31,12 +32,20 @@ import {
   parseSearch,
   words,
 } from "../../src/search/text.ts";
-import { placeRecords, ROOT } from "./fixture.ts";
+import { placeRecords } from "./fixture.ts";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-const JOURNALS = [{ scope: ROOT, prefix: "mutable://ops/journal/places/" }];
+/** One journal over the object's root, outside it. */
+const JOURNAL = "mutable://ops/journal/bench/";
+const journals = (root) => [{ scope: root, prefix: JOURNAL }];
+
+/**
+ * What a record says, by the name a configuration gives (`config.text`).
+ * A Worker that bundles this object may add its own.
+ */
+export const TEXTS = { json: jsonText };
 const journalEntry = (change) => ({
   payload: encoder.encode(JSON.stringify({ uri: change.uri, op: change.op })),
 });
@@ -44,6 +53,9 @@ const changeOf = ([, payload]) => JSON.parse(decoder.decode(payload)).uri;
 
 const TABLE = "b";
 const SEARCH_TABLE = "b_search";
+
+/** Case-insensitive substring, NFC: a client's plain "includes". */
+const fold = (text) => text.normalize("NFC").toLowerCase();
 
 function bytesOf(payload) {
   if (payload instanceof Uint8Array) return payload.byteLength;
@@ -100,7 +112,7 @@ export class Bench extends DurableObject {
         meter: this.#meter,
         table: TABLE,
         journal: {
-          journals: JOURNALS,
+          journals: journals(c.root),
           entry: journalEntry,
           changeOf,
           retain: c.retain,
@@ -108,13 +120,13 @@ export class Bench extends DurableObject {
           poll: c.poll,
         },
         search: {
-          textOf: jsonText,
-          scope: [ROOT],
+          textOf: TEXTS[c.text],
+          scope: [this.#config.root],
           table: SEARCH_TABLE,
           prefixes: c.prefixes,
           deadlineMs: 2_000,
         },
-        follow: { prefix: ROOT, batch: 200, retry: 1_000 },
+        follow: { prefix: c.root, batch: 200, retry: 1_000 },
       });
       this.#built = {
         node: d.node,
@@ -128,7 +140,7 @@ export class Bench extends DurableObject {
     await sqlite.provisionEntity(sqlite.entitySupport(BYTES_ENTITY));
     const store = c.mode === "journal"
       ? journalled(sqlite, {
-        journals: JOURNALS,
+        journals: journals(c.root),
         entry: journalEntry,
         retain: c.retain,
       })
@@ -139,8 +151,8 @@ export class Bench extends DurableObject {
       provisionFtsSearch(executor, SEARCH_TABLE, { prefixes: c.prefixes });
       node = ftsSearch(client, {
         executor,
-        textOf: jsonText,
-        scope: [ROOT],
+        textOf: TEXTS[this.#config.text],
+        scope: [this.#config.root],
         table: SEARCH_TABLE,
         deadlineMs: 2_000,
       });
@@ -160,8 +172,8 @@ export class Bench extends DurableObject {
       );
       r = ftsSearch(records, {
         executor,
-        textOf: jsonText,
-        scope: [ROOT],
+        textOf: TEXTS[this.#config.text],
+        scope: [this.#config.root],
         table: SEARCH_TABLE,
         deadlineMs,
       });
@@ -170,8 +182,40 @@ export class Bench extends DurableObject {
     return r;
   }
 
+  /**
+   * Wait until the follower has handed on every journal entry written so
+   * far: its saved resume point is the journal's head, nothing pending.
+   * The head is read past the meter. (`caughtUp()` waits for two idle
+   * looks, which come at the poll: a minute here.)
+   */
+  async #settled() {
+    const follower = this.#built.follower;
+    if (!follower) return;
+    const head = this.ctx.storage.sql.exec(
+      `SELECT uri FROM "${TABLE}_bytes_data" WHERE uri >= ? AND uri < ? ORDER BY uri DESC LIMIT 1`,
+      JOURNAL,
+      JOURNAL + "\uffff",
+    ).toArray()[0]?.uri;
+    if (head === undefined) return;
+    const t0 = performance.now();
+    for (;;) {
+      const lag = follower.lag();
+      if (
+        lag.resume !== null && lag.pending === 0 && !lag.sweeping &&
+        cursorOf(lag.resume) >= head
+      ) return;
+      if (performance.now() - t0 > 120_000) {
+        throw new Error(`not settled: ${JSON.stringify(lag)}`);
+      }
+      await new Promise((r) => setTimeout(r, 2));
+    }
+  }
+
   /** Configure this object once; later calls answer what it holds. */
   async open(config) {
+    if (typeof TEXTS[config?.text] !== "function") {
+      throw new Error(`open: config.text names no TextOf: ${config?.text}`);
+    }
     if (this.#config === null) {
       this.ctx.storage.sql.exec(
         `INSERT INTO bench_config (id, config) VALUES (1, ?)`,
@@ -200,13 +244,26 @@ export class Bench extends DurableObject {
         records += outputs.length;
       }
     }
-    if (this.#built.follower) await this.#built.follower.caughtUp();
+    await this.#settled();
     return { records, ms: performance.now() - t0, ...this.#take() };
+  }
+
+  /** Write records a driver sends: `[uri, JSON value]`, one receive. */
+  async put({ records }) {
+    this.#take();
+    const outputs = records.map(([uri, value]) => [
+      uri,
+      value === null ? null : encoder.encode(JSON.stringify(value)),
+    ]);
+    const results = await this.#built.node.receive(outputs);
+    const refused = results.find((x) => !x.accepted);
+    if (refused) throw new Error(`refused: ${refused.error}`);
+    return { records: outputs.length, ...this.#take() };
   }
 
   async settle() {
     const t0 = performance.now();
-    if (this.#built.follower) await this.#built.follower.caughtUp();
+    await this.#settled();
     return { ms: performance.now() - t0, ...this.#take() };
   }
 
@@ -216,14 +273,16 @@ export class Bench extends DurableObject {
    * each write is followed until the index holds it, and that work counts.
    */
   async writeCost({ n }) {
-    const place = `${ROOT}w${crypto.randomUUID().slice(0, 8)}/notes/`;
+    const place = `${this.#config.root}w${
+      crypto.randomUUID().slice(0, 8)
+    }/notes/`;
     const one = async (uri, value) => {
       const payload = value === null
         ? null
         : encoder.encode(JSON.stringify(value));
       const [result] = await this.#built.node.receive([[uri, payload]]);
       if (!result.accepted) throw new Error(`refused: ${result.error}`);
-      if (this.#built.follower) await this.#built.follower.caughtUp();
+      await this.#settled();
     };
     const phase = async (f) => {
       this.#take();
@@ -280,7 +339,7 @@ export class Bench extends DurableObject {
    * What the search replaces: one unpaged `<root>**?fn=find` per place,
    * every record read whole and matched where it lands.
    */
-  async baseline({ roots, query, limit }) {
+  async baseline({ roots, query, limit, match }) {
     const { executor } = this.#built;
     const records = new SaveClient(
       mapToBytes,
@@ -300,8 +359,12 @@ export class Bench extends DurableObject {
       for (const [uri, payload] of list ?? []) {
         rows++;
         bytes += encoder.encode(uri).byteLength + bytesOf(payload);
-        const text = jsonText(uri, payload);
-        if (text !== null && matchesWords(words(text), search)) kept.push(uri);
+        const text = TEXTS[this.#config.text](uri, payload);
+        if (text === null) continue;
+        const hit = match === "substring"
+          ? fold(text).includes(fold(query.trim()))
+          : matchesWords(words(text), search);
+        if (hit) kept.push(uri);
       }
       matched += Math.min(kept.length, limit);
     }

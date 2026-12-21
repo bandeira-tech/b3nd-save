@@ -1,0 +1,503 @@
+/**
+ * What FTS5 search costs inside a SQLite-backed Durable Object, run in
+ * `workerd`, against what it replaces: one unpaged `<root>**?fn=find` per
+ * place, matched where it lands.
+ *
+ *     B3ND_WORKERD=/path/to/workerd deno run -A tests/durable-measure.ts \
+ *       [--scales=1,5] [--places=2,5,20] [--deadlines=300,500,2000] \
+ *       [--typists=1,4] [--runs=3] [--json=<file>] [--wait-while=<pattern>]
+ *
+ * The fixture (`tests/durable/fixture.ts`): 20 places, each holding 400
+ * records at scale 1 (notes, tasks, contacts, events, bookmarks; 8,000 in
+ * all), 2,000 at scale 5 (40,000). One object per configuration, its rows
+ * counted by each statement's cursor (`rowsRead`, `rowsWritten`: what a
+ * Durable Object is billed by).
+ *
+ * A typist types four queries a letter at a time (a person's name, a word
+ * most records hold, a rarer one, two words), with gaps drawn per key
+ * (most 80 to 220 ms, some pauses of 280 to 900 ms); a search is sent only
+ * when 250 ms pass after a key, as an omnibar's debounce does. Each search
+ * is one `read` holding one locator per place,
+ * `<place>{kind}/{id}?search=…&limit=5&format=records`. Typists run at
+ * once, each sending its next search when the last is answered; the gaps
+ * decide which searches are sent, not when.
+ *
+ * Measured per search: rows read and written, rows and bytes answered,
+ * time inside the object, time at the client, and whether the deadline cut
+ * it (partial: some locators refused with `deadline`; blank: all). CPU ms
+ * per request is the `workerd` process's CPU time over the requests of a
+ * run (with the Worker in front and the RPC to the object), less nothing:
+ * an empty request's cost is reported beside it. Memory is the process's
+ * resident size. Cold wake is a restart of the process over the same disk,
+ * then the first search of one object.
+ *
+ * `--wait-while=<pattern>`: before each timed step, wait while a process
+ * matching `pattern` runs (polled every 60 s, at most 90 minutes), so a
+ * timing does not share the machine with it. Load averages are recorded
+ * with every step either way.
+ */
+
+import { fromFileUrl } from "@std/path";
+import { startWorkerd, type Workerd } from "./durable/workerd.ts";
+import {
+  PER_PLACE,
+  placeRoot,
+  PLACES,
+  queries,
+  ROOT,
+} from "./durable/fixture.ts";
+
+const flag = (name: string, fallback: string): string =>
+  Deno.args.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3) ??
+    fallback;
+const list = (name: string, fallback: string) =>
+  flag(name, fallback).split(",").filter(Boolean).map(Number);
+
+const WORKERD = Deno.env.get("B3ND_WORKERD");
+if (!WORKERD) throw new Error("B3ND_WORKERD must name a workerd binary");
+const SCALES = list("scales", "1,5");
+const PLACE_COUNTS = list("places", "2,5,20");
+const DEADLINES = list("deadlines", "300,500,2000");
+const TYPISTS = list("typists", "1,4");
+const RUNS = Number(flag("runs", "3"));
+const JSON_OUT = flag("json", "");
+const WAIT_WHILE = flag("wait-while", "");
+const SEED = 1;
+const DEBOUNCE_MS = 250;
+const LIMIT = 5;
+const PREFIXES: Record<string, number[]> = { none: [], "1,2,3": [1, 2, 3] };
+
+// ── Machine ──────────────────────────────────────────────────────────
+
+function load(): string {
+  return Deno.loadavg().map((x) => x.toFixed(2)).join(" ");
+}
+
+async function quiet(): Promise<string> {
+  if (!WAIT_WHILE) return "not checked";
+  const t0 = Date.now();
+  for (;;) {
+    const { code } = await new Deno.Command("pgrep", {
+      args: ["-f", WAIT_WHILE],
+      stdout: "null",
+    }).output();
+    if (code !== 0) {
+      return Date.now() - t0 < 1000
+        ? "quiet"
+        : `waited ${Math.round((Date.now() - t0) / 60_000)} min`;
+    }
+    if (Date.now() - t0 > 90 * 60_000) return "busy after 90 min; measured";
+    await new Promise((r) => setTimeout(r, 60_000));
+  }
+}
+
+async function ps(pid: number): Promise<{ cpuMs: number; rssMb: number }> {
+  const { stdout } = await new Deno.Command("ps", {
+    args: ["-o", "time=,rss=", "-p", String(pid)],
+  }).output();
+  const [time, rss] = new TextDecoder().decode(stdout).trim().split(/\s+/);
+  const parts = time.split(":").map(Number);
+  const seconds = parts.reduce((acc, x) => acc * 60 + x, 0);
+  return { cpuMs: seconds * 1000, rssMb: Number(rss) / 1024 };
+}
+
+// ── Numbers ──────────────────────────────────────────────────────────
+
+function quantile(xs: number[], q: number): number {
+  if (xs.length === 0) return NaN;
+  const s = [...xs].sort((a, b) => a - b);
+  return s[Math.min(s.length - 1, Math.floor(q * s.length))];
+}
+const median = (xs: number[]) => quantile(xs, 0.5);
+const mean = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / xs.length;
+const r1 = (x: number) => Math.round(x * 10) / 10;
+
+// ── Typing ───────────────────────────────────────────────────────────
+
+function prng(seed: number): () => number {
+  let s = seed >>> 0;
+  return () => {
+    s = (s + 0x6d2b79f5) >>> 0;
+    let t = s;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** What a debounced omnibar sends while `query` is typed. */
+function debounced(query: string, r: () => number): string[] {
+  const sent: string[] = [];
+  for (let i = 1; i <= query.length; i++) {
+    const last = i === query.length;
+    const gap = r() < 0.7 ? 80 + r() * 140 : 280 + r() * 620;
+    const typed = query.slice(0, i);
+    if ((last || gap >= DEBOUNCE_MS) && typed.trim().length > 0) {
+      sent.push(typed);
+    }
+  }
+  return sent;
+}
+
+function locators(places: number, typed: string): string[] {
+  return Array.from(
+    { length: places },
+    (_, p) =>
+      `${placeRoot(p)}{kind}/{id}?search=${
+        encodeURIComponent(typed)
+      }&limit=${LIMIT}&format=records`,
+  );
+}
+
+const roots = (places: number) =>
+  Array.from({ length: places }, (_, p) => placeRoot(p));
+
+interface Search {
+  ms: number;
+  answered: number;
+  late: number;
+  other: number;
+  rows: number;
+  bytes: number;
+  rowsRead: number;
+  rowsWritten: number;
+  statements: number;
+}
+
+interface Baseline {
+  ms: number;
+  readMs: number;
+  rows: number;
+  bytes: number;
+  matched: number;
+  rowsRead: number;
+  rowsWritten: number;
+}
+
+// ── Objects ──────────────────────────────────────────────────────────
+
+const name = (mode: string, scale: number, prefixes: string) =>
+  `${mode}-s${scale}-p${prefixes.replaceAll(",", "")}`;
+
+async function call<T>(
+  rt: Workerd,
+  object: string,
+  method: string,
+  arg: unknown,
+): Promise<T> {
+  return await rt.post(`/bench/${object}/${method}`, [arg]) as T;
+}
+
+async function fill(
+  rt: Workerd,
+  object: string,
+  config: unknown,
+  scale: number,
+) {
+  await call(rt, object, "open", config);
+  let rowsWritten = 0;
+  let records = 0;
+  let ms = 0;
+  for (let p = 0; p < PLACES; p++) {
+    const got = await call<
+      { records: number; rowsWritten: number; ms: number }
+    >(
+      rt,
+      object,
+      "load",
+      { from: p, to: p + 1, scale, seed: SEED },
+    );
+    rowsWritten += got.rowsWritten;
+    records += got.records;
+    ms += got.ms;
+  }
+  return { records, rowsWritten, ms };
+}
+
+// ── Run ──────────────────────────────────────────────────────────────
+
+const report: Record<string, unknown> = {
+  workerd: "local workerd, SQLite-backed Durable Objects on a local disk",
+  started: new Date().toISOString(),
+  load: load(),
+  runs: RUNS,
+  fixture: { places: PLACES, perPlace: PER_PLACE, root: ROOT },
+  queries: queries(),
+  scales: {},
+};
+
+const rt = await startWorkerd({
+  workerd: WORKERD,
+  entry: fromFileUrl(new URL("./durable/worker.ts", import.meta.url)),
+  compatibilityDate: "2026-06-01",
+});
+try {
+  for (const scale of SCALES) {
+    const out: Record<string, unknown> = {};
+    (report.scales as Record<string, unknown>)[scale] = out;
+    console.log(`\n## scale ${scale}`);
+
+    // Fill: one object per mode, and the follower's with each prefix setting.
+    const objects: Record<string, { mode: string; prefixes: number[] }> = {
+      [name("plain", scale, "none")]: { mode: "plain", prefixes: [] },
+      [name("journal", scale, "none")]: { mode: "journal", prefixes: [] },
+      [name("inline", scale, "none")]: { mode: "inline", prefixes: [] },
+      [name("follow", scale, "none")]: { mode: "follow", prefixes: [] },
+      [name("follow", scale, "1,2,3")]: { mode: "follow", prefixes: [1, 2, 3] },
+    };
+    const filled: Record<string, unknown> = {};
+    for (const [object, o] of Object.entries(objects)) {
+      const got = await fill(rt, object, {
+        mode: o.mode,
+        root: ROOT,
+        text: "json",
+        prefixes: o.prefixes,
+        retain: 100_000,
+        poll: 60_000,
+      }, scale);
+      const info = await call<Record<string, unknown>>(rt, object, "info", {});
+      filled[object] = {
+        ...got,
+        rowsWrittenPerRecord: r1(got.rowsWritten / got.records),
+        databaseSize: info.databaseSize,
+      };
+      console.log(object, JSON.stringify(filled[object]));
+    }
+    out.filled = filled;
+
+    // Rows per record write, on the filled objects.
+    const writes: Record<string, unknown> = {};
+    for (const object of Object.keys(objects)) {
+      writes[object] = await call(rt, object, "writeCost", { n: 50 });
+      console.log("write", object, JSON.stringify(writes[object]));
+    }
+    out.writes = writes;
+
+    // The plumbing alone: an empty request, through the Worker to an object.
+    {
+      const pid = rt.pid();
+      const before = await ps(pid);
+      const n = 300;
+      for (let i = 0; i < n; i++) {
+        await call(rt, name("plain", scale, "none"), "settle", {});
+      }
+      const after = await ps(pid);
+      out.emptyRequestCpuMs = r1((after.cpuMs - before.cpuMs) / n);
+      console.log("empty request CPU ms", out.emptyRequestCpuMs);
+    }
+
+    // Typing: FTS5 per prefix setting and deadline, the baseline per place count.
+    const typing: Record<string, unknown>[] = [];
+    for (const places of PLACE_COUNTS) {
+      for (const typists of TYPISTS) {
+        const configs: {
+          kind: "fts5" | "find";
+          prefixes: string;
+          deadlineMs: number | null;
+        }[] = [
+          { kind: "find", prefixes: "none", deadlineMs: null },
+          ...Object.keys(PREFIXES).flatMap((prefixes) =>
+            DEADLINES.map((deadlineMs) => ({
+              kind: "fts5" as const,
+              prefixes,
+              deadlineMs,
+            }))
+          ),
+        ];
+        for (const c of configs) {
+          const object = name("follow", scale, c.prefixes);
+          const runs: Record<string, number>[] = [];
+          const short: { rowsRead: number[]; ms: number[] } = {
+            rowsRead: [],
+            ms: [],
+          };
+          let state = "";
+          for (let run = 0; run < RUNS; run++) {
+            state = await quiet();
+            const at = load();
+            const pid = rt.pid();
+            const before = await ps(pid);
+            const seen: (Search | Baseline)[] = [];
+            const wall: number[] = [];
+            await Promise.all(
+              Array.from({ length: typists }, async (_, t) => {
+                const r = prng(SEED * 7919 + run * 104729 + t * 31);
+                for (const query of Object.values(queries())) {
+                  for (const typed of debounced(query, r)) {
+                    const t0 = performance.now();
+                    const got = c.kind === "find"
+                      ? await call<Baseline>(rt, object, "baseline", {
+                        roots: roots(places),
+                        query: typed,
+                        limit: LIMIT,
+                        match: "words",
+                      })
+                      : await call<Search>(rt, object, "search", {
+                        locators: locators(places, typed),
+                        deadlineMs: c.deadlineMs,
+                      });
+                    wall.push(performance.now() - t0);
+                    seen.push(got);
+                    if (c.kind === "fts5" && typed.trim().length <= 2) {
+                      short.rowsRead.push(got.rowsRead);
+                      short.ms.push(got.ms);
+                    }
+                  }
+                }
+              }),
+            );
+            const after = await ps(pid);
+            const searches = seen as Search[];
+            runs.push({
+              requests: seen.length,
+              rowsRead: mean(seen.map((s) => s.rowsRead)),
+              rowsReadMax: Math.max(...seen.map((s) => s.rowsRead)),
+              bytes: mean(seen.map((s) => s.bytes)),
+              rows: mean(seen.map((s) => s.rows)),
+              p50: quantile(seen.map((s) => s.ms), 0.5),
+              p95: quantile(seen.map((s) => s.ms), 0.95),
+              wallP50: quantile(wall, 0.5),
+              wallP95: quantile(wall, 0.95),
+              cpuMs: (after.cpuMs - before.cpuMs) / seen.length,
+              rssMb: after.rssMb,
+              partial: c.kind === "find"
+                ? 0
+                : searches.filter((s) => s.late > 0 && s.answered > 0).length,
+              blank: c.kind === "find"
+                ? 0
+                : searches.filter((s) => s.answered === 0).length,
+              other: c.kind === "find"
+                ? 0
+                : searches.reduce((a, s) => a + s.other, 0),
+              load1: Number(at.split(" ")[0]),
+            });
+          }
+          const pick = (k: string) => median(runs.map((x) => x[k]));
+          const row = {
+            scale,
+            places,
+            typists,
+            kind: c.kind,
+            prefixes: c.kind === "find" ? "-" : c.prefixes,
+            deadlineMs: c.deadlineMs,
+            requests: runs[0].requests,
+            rowsRead: r1(pick("rowsRead")),
+            rowsReadMax: pick("rowsReadMax"),
+            bytes: Math.round(pick("bytes")),
+            rows: r1(pick("rows")),
+            p50: r1(pick("p50")),
+            p95: r1(pick("p95")),
+            wallP50: r1(pick("wallP50")),
+            wallP95: r1(pick("wallP95")),
+            cpuMs: r1(pick("cpuMs")),
+            rssMb: r1(pick("rssMb")),
+            partial: pick("partial"),
+            blank: pick("blank"),
+            other: pick("other"),
+            shortRowsRead: short.rowsRead.length
+              ? r1(mean(short.rowsRead))
+              : null,
+            shortP50: short.ms.length ? r1(median(short.ms)) : null,
+            load: runs.map((x) => x.load1),
+            machine: state,
+          };
+          typing.push(row);
+          console.log(JSON.stringify(row));
+        }
+      }
+    }
+    out.typing = typing;
+
+    // Memory: a fresh process, one object woken, one typist's session of
+    // one way of answering over the most places; the process's resident
+    // size before and after.
+    const memory: Record<string, unknown>[] = [];
+    const most = Math.max(...PLACE_COUNTS);
+    for (const kind of ["find", "fts5"] as const) {
+      const object = name("follow", scale, "none");
+      const rss: { idle: number; after: number }[] = [];
+      for (let run = 0; run < RUNS; run++) {
+        await quiet();
+        await rt.restart();
+        await call(rt, object, "info", {});
+        const idle = (await ps(rt.pid())).rssMb;
+        const r = prng(SEED * 7919 + run * 104729);
+        for (const query of Object.values(queries())) {
+          for (const typed of debounced(query, r)) {
+            if (kind === "find") {
+              await call(rt, object, "baseline", {
+                roots: roots(most),
+                query: typed,
+                limit: LIMIT,
+                match: "words",
+              });
+            } else {
+              await call(rt, object, "search", {
+                locators: locators(most, typed),
+                deadlineMs: 2_000,
+              });
+            }
+          }
+        }
+        rss.push({ idle, after: (await ps(rt.pid())).rssMb });
+      }
+      const row = {
+        kind,
+        places: most,
+        idleRssMb: r1(median(rss.map((x) => x.idle))),
+        afterRssMb: r1(median(rss.map((x) => x.after))),
+        load: load(),
+      };
+      memory.push(row);
+      console.log("memory", JSON.stringify(row));
+    }
+    out.memory = memory;
+
+    // Cold wake: restart the process over the same disk, then one search.
+    const wake: Record<string, unknown>[] = [];
+    for (const prefixes of Object.keys(PREFIXES)) {
+      const object = name("follow", scale, prefixes);
+      for (let run = 0; run < RUNS; run++) {
+        const state = await quiet();
+        const at = load();
+        await rt.restart();
+        const t0 = performance.now();
+        const first = await call<Search>(rt, object, "search", {
+          locators: locators(5, queries().name.slice(0, 3)),
+          deadlineMs: 2_000,
+        });
+        const firstMs = performance.now() - t0;
+        const info = await call<{ wake: Record<string, number> }>(
+          rt,
+          object,
+          "info",
+          {},
+        );
+        const { rssMb } = await ps(rt.pid());
+        const row = {
+          prefixes,
+          processStartMs: r1(rt.startMs()),
+          firstSearchMs: r1(firstMs),
+          wakeToAnswerMs: r1(rt.startMs() + firstMs),
+          buildMs: r1(info.wake.buildMs),
+          buildRowsRead: info.wake.rowsRead,
+          buildRowsWritten: info.wake.rowsWritten,
+          firstSearchRowsRead: first.rowsRead,
+          rssMb: r1(rssMb),
+          load: at,
+          machine: state,
+        };
+        wake.push(row);
+        console.log("wake", JSON.stringify(row));
+      }
+    }
+    out.wake = wake;
+  }
+} finally {
+  await rt.stop();
+}
+
+report.finished = new Date().toISOString();
+if (JSON_OUT) {
+  await Deno.writeTextFile(JSON_OUT, JSON.stringify(report, null, 2));
+}

@@ -6,7 +6,11 @@
  * The binary is the caller's: `B3ND_WORKERD` names it (the `workerd`
  * package, or `wrangler`'s). Nothing here finds or installs one.
  *
- *     const rt = await startWorkerd({ workerd: Deno.env.get("B3ND_WORKERD")! });
+ *     const rt = await startWorkerd({
+ *       workerd: Deno.env.get("B3ND_WORKERD")!,
+ *       entry: fromFileUrl(new URL("./worker.ts", import.meta.url)),
+ *       compatibilityDate: "2026-06-01",
+ *     });
  *     const report = await rt.post("/conformance/search", { seed: 1, prefixes: [] });
  *     await rt.stop();
  *
@@ -33,6 +37,11 @@ export interface Workerd {
 export interface WorkerdOptions {
   /** Path of the `workerd` binary. */
   workerd: string;
+  /**
+   * Path of the Worker's main module: `tests/durable/worker.ts`, or a
+   * module that re-exports its objects and its default handler.
+   */
+  entry: string;
   /** Workers compatibility date. */
   compatibilityDate: string;
 }
@@ -40,7 +49,7 @@ export interface WorkerdOptions {
 const HERE = fromFileUrl(new URL(".", import.meta.url));
 
 /** The Worker as one module, by `deno bundle`; the runtime's own left out. */
-async function bundle(out: string): Promise<void> {
+async function bundle(entry: string, out: string): Promise<void> {
   const { code, stderr } = await new Deno.Command(Deno.execPath(), {
     args: [
       "bundle",
@@ -53,7 +62,7 @@ async function bundle(out: string): Promise<void> {
       "cloudflare:*",
       "-o",
       out,
-      `${HERE}worker.ts`,
+      entry,
     ],
     stdout: "null",
     stderr: "piped",
@@ -100,12 +109,13 @@ export async function startWorkerd(
   options: WorkerdOptions,
 ): Promise<Workerd> {
   if (!options?.workerd) throw new Error("startWorkerd: workerd is required");
+  if (!options.entry) throw new Error("startWorkerd: entry is required");
   if (!options.compatibilityDate) {
     throw new Error("startWorkerd: compatibilityDate is required");
   }
   const dir = await Deno.makeTempDir({ prefix: "b3nd-workerd-" });
   await Deno.mkdir(`${dir}/store`);
-  await bundle(`${dir}/worker.js`);
+  await bundle(options.entry, `${dir}/worker.js`);
   const port = freePort();
   await Deno.writeTextFile(
     `${dir}/config.capnp`,
@@ -168,7 +178,16 @@ export async function startWorkerd(
     } catch {
       // Already gone.
     }
+    // A request in flight holds it past SIGTERM; then it is killed.
+    const killer = setTimeout(() => {
+      try {
+        c.kill("SIGKILL");
+      } catch {
+        // Already gone.
+      }
+    }, 5_000);
     await c.status;
+    clearTimeout(killer);
     const err = await drained;
     if (/uncaught|fatal/i.test(err)) console.error(err.slice(0, 4000));
   }
