@@ -107,6 +107,104 @@ agents' work.
   `matches` (the b3nd definition: every search word starts a word of the record,
   folded).
 
+## Round 5: today's fixes (before → after)
+
+`bench/search-arena` merged `fix/search-deadline-gaps` (be599d6: `deadlineMs`
+required on `ftsSearch`, `page` required on scan and postings, an Elasticsearch
+`_msearch` item that fails refuses only its own search, Neo4j `status()` bounded
+by the deadline) and `fix/search-engine-load` (cfba40e: one Neo4j plan for every
+batch size, and `warmNeo4jSearch`). These merges are on the bench branch only;
+`feat/search` is untouched. The arena now:
+
+- gives `ftsSearch` its 2 s deadline;
+- warms each Neo4j index when its fill ends (the node is not ready until it
+  has), and warms every index as soon as the failure drill unpauses Neo4j
+  (`POST /arena/warm`);
+- runs the Elasticsearch followers with `refresh: false` (`--es-refresh=false`;
+  round 3 and the 22:52 run used `true`). That trades up to about a second of
+  findability lag for Elasticsearch CPU.
+
+Runs: `results/round5/engines-s1-r{1,2,3}.json` and `engines-s5-r1.json`. Same
+suite as round 3 and the 22:52 run
+(`results/scale1-2026-12-20T21-52-33-628Z.json`): A1, A2, B0, B-FTS5, B-ES and
+B-Neo4j, every failure drill, the fifth app, 240 s, nested-large bytes. Only one
+5× run: a second would begin by wiping a 5× Neo4j graph, which ran Neo4j out of
+transaction memory in round 2.
+
+**Load.** Round 3 ran at a median of 7, the 22:52 run at 22. Round 5's 1× runs
+ran at medians of 13, 20 and 10, and run 2 peaked at 51. A2, the control, was
+twice as slow as in round 3 at 1× (16 / 152 against 7.9 / 82 ms), so the 1×
+latency columns compare machines more than code. The 5× run (median 10.5) had A2
+back at round 3's numbers (7.0 / 78 against 7.7 / 70), and it is the fair before
+→ after.
+
+### 5× (round 3 → round 5)
+
+|              | e2e p50 / p95 ms       | node p95 ms | heavy e2e p95 | complete / partial / blank | ack → findable p50 / p95 / max ms    | delete → gone p50 | new app findable s (fill) | received       |
+| ------------ | ---------------------- | ----------- | ------------- | -------------------------- | ------------------------------------ | ----------------- | ------------------------- | -------------- |
+| A2 (control) | 7.7 / 70 → 7.0 / 78    | 21 → 14     | 139 → 109     | 207/0/0 → 211/0/0          | 0.9 / 7.4 / 24 → 0.7 / 14 / 57       | 1.5 → 1.2         | 0.7 → 0.5                 | 13.7 → 12.5 KB |
+| B-FTS5       | 17 / 97 → 13 / 96      | 73 → 71     | 175 → 153     | 207/0/0 → 211/0/0          | 1.6 / 20 / 59 → 1.4 / 14 / 84        | 2.4 → 2.3         | 6.9 → 2.8 (0.01 → 0.00)   | 17.6 → 18.0 KB |
+| B-ES         | 23 / 275 → 22 / 211    | 248 → 184   | 383 → 239     | 230/0/0 → 232/0/0          | 43 / 477 / 922 → 645 / 1,064 / 1,501 | 41 → 1,028        | 9.3 → 5.4 (6.9 → 2.9)     | 17.7 → 16.9 KB |
+| B-Neo4j      | 36 / 225 → 28 / 242    | 218 → 214   | 353 → 379     | 201/4/6 → 210/0/0          | 43 / 172 / 3,936 → 37 / 274 / 472    | 43 → 38           | 10.5 → 6.3 (8.5 → 3.7)    | 17.2 → 18.0 KB |
+| B0           | 213 / 1,388 → 52 / 341 | 476 → 195   | 1,454 → 475   | 230/0/0 → 235/0/0          | 3.9 / 262 / 380 → 1.8 / 76 / 159     | 2.7 → 1.6         | 2.0 → 0.7                 | 8.1 → 1.6 MB   |
+
+### 1× (round 3 → the 22:52 run → round 5, median of 3)
+
+|              | e2e p50 / p95 ms                     | node p95 ms       | heavy e2e p95       | complete / partial / blank (round 5: 3 runs summed) | ack → findable p50 / p95 ms            | new app findable s (fill)             |
+| ------------ | ------------------------------------ | ----------------- | ------------------- | --------------------------------------------------- | -------------------------------------- | ------------------------------------- |
+| A2 (control) | 7.9 / 82 → 41 / 231 → 16 / 152       | 25 → 43 → 35      | 179 → 266 → 243     | 157/0/0 → 197/0/0 → 589/0/0                         | 0.9 / 20 → 9.6 / 127 → 2.0 / 21        | 0.3 → 1.3 → 2.4                       |
+| B-FTS5       | 12 / 103 → 73 / 292 → 23 / 284       | 75 → 213 → 161    | 202 → 377 → 350     | 157/0/0 → 195/0/0 → 578/0/0                         | 1.7 / 24 → 13 / 110 → 4.0 / 98         | 0.7 → 2.0 → 5.6                       |
+| B-ES         | 27 / 255 → 317 / 1,826 → 41 / 387    | 205 → 1,742 → 354 | 286 → 1,928 → 387   | 175/0/0 → 184/10/23 → 629/1/8                       | 44 / 493 → 1,084 / 4,965 → 752 / 1,669 | 2.2 → 20.3 → 26.8 (0.8 → 10.0 → 13.5) |
+| B-Neo4j      | 37 / 342 → 240 / 1,624 → 59 / 569    | 315 → 1,592 → 525 | 416 → 1,473 → 1,064 | 154/0/0 → 100/6/86 → 562/0/1                        | 44 / 399 → 497 / 3,447 → 48 / 456      | 2.9 → 20.3 → 24.0 (1.7 → 10.9 → 17.6) |
+| B0           | 219 / 2,132 → 276 / 1,090 → 79 / 798 | 758 → 607 → 390   | 2,648 → 1,369 → 950 | 177/0/0 → 215/0/0 → 646/0/0                         | 11 / 880 → 40 / 613 → 9.5 / 192        | void → 0.3 → 1.4                      |
+
+### Failure drills
+
+Keystrokes shown in each 15 s window, complete / partial / blank:
+
+| what failed                | round 3, 1× | 22:52 run  | round 5, 1× (r1, r2, r3) | round 3, 5× | round 5, 5× |
+| -------------------------- | ----------- | ---------- | ------------------------ | ----------- | ----------- |
+| A2's events backend killed | 5 / 14 / 0  | 2 / 14 / 0 | 4/17/0, 4/15/0, 3/15/0   | 4 / 18 / 0  | 3 / 18 / 0  |
+| B-FTS5's node killed       | 2 / 0 / 19  | 1 / 0 / 20 | 4/0/18, 3/0/18, 7/0/15   | 4 / 0 / 17  | 6 / 0 / 17  |
+| Neo4j paused (B-Neo4j)     | 4 / 0 / 15  | 5 / 2 / 15 | 5/0/16, 6/2/24, 8/0/15   | 6 / 0 / 13  | 7 / 0 / 15  |
+
+- **Neo4j's warm-up after the unpause** took 0.2 to 3.8 s at 1× (0.9 s at 5×),
+  most of it the contacts index (0.16 to 2.7 s). The followers drained 0.2 to
+  1.0 s after it. While Neo4j is paused every search is still refused at the 2 s
+  deadline (B-Neo4j has no other engine to answer from), as in round 3.
+- **B-FTS5's restart to ready** was 1.8 to 4.3 s (4.1 s at 5×), against 1.1 and
+  3.4 s in round 3, at twice the load.
+- **Warm-ups after the fills** took 3 to 1,939 ms per index (contacts the
+  slowest in most runs). They ran before the node said it was ready, so no
+  reader's search waited for a compile.
+
+### Correctness
+
+Every B engine answered exactly in every run: 6,790 of 6,790 targets, at both
+scales, for B-FTS5, B-ES and B-Neo4j, as before. A2 was exact too. A1 and B0
+still match substrings (3,413 to 3,493 equal).
+
+### What changed
+
+- **Neo4j stopped refusing in steady state.** At 5× it was 201 complete, 4
+  partial and 6 blank in round 3; in round 5 it was 210 / 0 / 0. One plan for
+  every batch, compiled once and warmed after the fill, ends the searches that
+  spent their deadline compiling. At 1×, under a load of 10 to 51, one blank in
+  562. Its p95 did not move (225 → 242 ms at 5×); its freshness tail did: max
+  3.9 s → 0.5 s.
+- **Elasticsearch on `refresh: false`** is the expected trade. ack → findable
+  went from 43 to 645 ms p50 (p95 477 → 1,064 ms) and delete → gone to about 1
+  s, and in exchange its tail fell: p95 275 → 211 ms and node p95 248 → 184 at
+  5×, heavy reader 383 → 239 ms. At 1× its worst probe took 18 s, in run 2 at
+  load 51, where all 8 of its blank keystrokes fell; every probe was found.
+- **New apps are findable sooner at 5×**: Elasticsearch 9.3 → 5.4 s, Neo4j 10.5
+  → 6.3 s, FTS5 6.9 → 2.8 s. At 1× they were slower than round 3 (24 to 27 s for
+  Elasticsearch and Neo4j), as were A's (0.3 → 2.4 s), at a load of 10 to 51.
+- **B0 carries 1.6 MB instead of 8 MB** with large listings nested (round 4):
+  p50 213 → 52 ms at 5×.
+- **What did not change**: a dead node or a paused engine that is the node's
+  only engine still blanks the read; FTS5 and A2 are as they were.
+
 ## Round 4: moving data between live nodes
 
 Rounds 1 to 3 measured fixed layouts. Round 4 moves a URI prefix from one live
