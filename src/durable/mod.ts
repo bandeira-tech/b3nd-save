@@ -122,6 +122,7 @@ import {
   type FtsIndexOptions,
   ftsSearch,
   gatedFtsSearch,
+  openIndex,
   provisionFtsSearch,
 } from "../search/fts5.ts";
 import { checkCost, type SearchCostSink } from "../search/cost.ts";
@@ -241,10 +242,11 @@ export interface DurableSearchOptions {
   textOf: TextOf;
   /**
    * A record's time, which `x-order=recent` orders by; null: none, and
-   * `recent` is refused. With one, a new index is made to keep times (one
-   * more row written per record). An index made before, without them, is
-   * left as it is and refuses `recent` until it is dropped and filled
-   * again (see `README.md`).
+   * `recent` is refused. With one, the node always answers `recent`: a
+   * new index is made to keep times (one more row written per record),
+   * and an index made before, without them, is refused when the node is
+   * built, with what to drop so it is made anew (see `README.md`). It is
+   * never left to refuse `recent` read by read.
    */
   timeOf: TimeOf | null;
   scope: string[];
@@ -409,6 +411,15 @@ export async function durableSearchNode(
     scope: search.scope,
     table: search.table,
   };
+  // A node given a time answers x-order=recent, always. An index already
+  // there is left as it was made, so one made without times would refuse
+  // that order at every read: the two disagree, and it is said here.
+  if (search.timeOf !== null && !openIndex(index, who).timed) {
+    const t = search.table;
+    throw new Error(
+      `${who}: search.timeOf is given, so this node answers x-order=recent, and the index in "${t}_docs" was made without times: it holds no time for any record. Drop the index's tables ("${t}_docs", "${t}_fts", "${t}_vocab", "${t}_layout") and, with index: "follow", the follower's saved position ("${t}_follow") before the node is built: it then makes the index anew, with times, and the follower fills it from the records (with index: "inline", fill it with backfillFts). Or give search.timeOf: null to keep this index, and x-order=recent is refused`,
+    );
+  }
 
   if (o.index === "inline") {
     // One client over the store whose write carries the index. Reads go

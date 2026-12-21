@@ -82,6 +82,22 @@
  * nothing to the sums, and `rowsRead` and `rowsWritten` are then `null`:
  * the read ran statements nobody counted.
  *
+ * ## A time, and `x-order=recent`
+ *
+ * A declaration that names a `time` is served with `x-order=recent`, and
+ * one that names none refuses it: the declaration says which, never the
+ * index it happens to be mounted on. So when a declaration with a time is
+ * taken (at mount, and by `declare`), its layer is asked once, as a
+ * reader would ask it: one search under the declaration's first cover,
+ * latest first, one row. A layer that refuses the order (an `ftsSearch`
+ * over an index made without times, a strategy handed no `timeOf`) is a
+ * disagreement, and the mount or the `declare` throws, saying what to
+ * do; it used to be found read by read. Anything else passes: a page, a
+ * refusal in the slot, or the refusal of something else about that one
+ * search (a scope it starts outside of), none of which says the order is
+ * not served. The one search costs what such a read costs the strategy:
+ * a few rows of an FTS5 index, the region of a scan.
+ *
  * Nothing here judges who may read what, or who may declare. That is the
  * door's, and the install flow's, in front.
  */
@@ -108,8 +124,9 @@ import {
   tell,
 } from "./cost.ts";
 import type { FollowBackfillResult } from "./follow.ts";
-import { indexAsked, withIndex } from "./door.ts";
-import { INDEX_PARAM, isSearch } from "./locator.ts";
+import { indexAsked, literalScope, withIndex } from "./door.ts";
+import { INDEX_PARAM, isSearch, ORDER_PARAM } from "./locator.ts";
+import { refusesOrder } from "./rank.ts";
 import { SearchError } from "./text.ts";
 import {
   describeError,
@@ -394,6 +411,33 @@ export async function declaredSearch(
     };
   }
 
+  /**
+   * Refuse a layer that does not answer `x-order=recent` for a declaration
+   * that names a time (see "A time, and `x-order=recent`"). The layer is
+   * asked once: every record the declaration covers is under its first
+   * cover's literal prefix, so the search starts there.
+   */
+  async function agreed(
+    declared: Interpreted,
+    node: ProtocolInterfaceNode,
+  ): Promise<void> {
+    if (declared.timeOf === null) return;
+    const literal = literalScope(declared.declaration.covers[0]);
+    const probe = `${
+      literal.slice(0, literal.lastIndexOf("/") + 1)
+    }**?fn=find&search=a&${ORDER_PARAM}=recent&limit=1`;
+    try {
+      await node.read([probe]);
+    } catch (e) {
+      if (!refusesOrder(e, "recent")) return;
+      throw new Error(
+        `${who}: ${declared.key} names a time, so it is served with x-order=recent, and its layer refuses that order (${
+          describeError(e)
+        }). Give the layer the declaration's timeOf and an index that keeps times: with ftsSearch, timeOf: declared.timeOf over tables made by provisionFtsSearch(…, { times: true }); an index made without times is dropped, provisioned again and filled with backfillFts. Or declare a version that names no time, which refuses x-order=recent`,
+      );
+    }
+  }
+
   // The declarations served from the start.
   for (const declaration of declarations) {
     const declared = interpret(declaration, { decoders });
@@ -404,6 +448,7 @@ export async function declaredSearch(
     await checkHash(declared.key, hash);
     const below = new Link(top);
     const node = layer(below, declared, gather);
+    await agreed(declared, node);
     entries.set(declared.key, {
       declared,
       hash,
@@ -692,6 +737,7 @@ export async function declaredSearch(
         await checkHash(key, hash);
         const below = new Link(top);
         const node = layer(below, declared, gather);
+        await agreed(declared, node);
         entries.set(key, {
           declared,
           hash,

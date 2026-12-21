@@ -11,7 +11,7 @@
  * `observeConformance` from a Worker through the object's RPC stub.
  */
 
-import { assert, assertEquals, assertThrows } from "@std/assert";
+import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { Database } from "@db/sqlite";
 import {
   DURABLE_COMPOUND_SELECT,
@@ -264,6 +264,105 @@ Deno.test("durable - index inline: written in the write's own transaction, found
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
+
+Deno.test("durable - a node given a timeOf refuses an index made without times when it is built, and says what to drop", async () => {
+  for (const mode of ["inline", "follow"] as const) {
+    const db = new Database(":memory:");
+    try {
+      const storage = standIn(db);
+      const following = mode === "follow";
+      const options = (
+        timeOf: ((uri: string) => number) | null,
+      ): Parameters<typeof durableSearchNode>[0] => ({
+        storage,
+        meter: null,
+        cost: null,
+        table: "t",
+        index: mode,
+        journal: following
+          ? {
+            journals: [{
+              scope: "mutable://app/",
+              prefix: "mutable://ops/journal/app/",
+            }],
+            entry: (change) => ({
+              payload: encoder.encode(JSON.stringify({ uri: change.uri })),
+            }),
+            changeOf: ([, payload]) =>
+              JSON.parse(decoder.decode(payload as Uint8Array)).uri,
+            retain: 1000,
+            limit: 50,
+            poll: 5,
+          }
+          : null,
+        search: {
+          textOf: (_uri, payload) => decoder.decode(payload as Uint8Array),
+          timeOf,
+          scope: ["mutable://app/"],
+          table: "t_search",
+          prefixes: [],
+          deadlineMs: 5_000,
+        },
+        follow: following
+          ? { prefix: "mutable://app/", batch: 20, retry: 20 }
+          : null,
+      });
+      const records: [string, Uint8Array][] = [1, 3, 2].map((i) => [
+        `mutable://app/n/${i}`,
+        encoder.encode("old note"),
+      ]);
+      const recent = "mutable://app/n/{id}?search=old&x-order=recent";
+
+      // Built with no time: the index keeps none, and recent is refused,
+      // as it always was.
+      const before = await durableSearchNode(options(null));
+      await before.node.receive(records);
+      await before.follower?.caughtUp();
+      await assertRejects(
+        () => before.node.read([recent]),
+        Error,
+        "recent needs the protocol's timeOf",
+      );
+      await before.stop();
+
+      // Given a time over that index: the two disagree, and the node is
+      // not built.
+      const timeOf = (uri: string) => Number(uri.slice(uri.length - 1));
+      const said = await assertRejects(
+        () => durableSearchNode(options(timeOf)),
+        Error,
+        "was made without times",
+      );
+      const tables = ["docs", "fts", "vocab", "layout"].map((name) =>
+        `t_search_${name}`
+      );
+      for (const table of [...tables, "t_search_follow"]) {
+        assert(said.message.includes(`"${table}"`), said.message);
+      }
+      assert(said.message.includes("search.timeOf: null"), said.message);
+
+      // Dropped as it says: the node makes the index anew, with times.
+      // Behind a follower it is filled from the records; inline, the
+      // records are written again here.
+      for (const table of tables) db.exec(`DROP TABLE "${table}"`);
+      if (following) db.exec(`DROP TABLE "t_search_follow"`);
+      const after = await durableSearchNode(options(timeOf));
+      try {
+        if (!following) await after.node.receive(records);
+        await after.follower?.caughtUp();
+        assertEquals((await after.node.read([recent]))[0][1], [
+          "mutable://app/n/3",
+          "mutable://app/n/2",
+          "mutable://app/n/1",
+        ]);
+      } finally {
+        await after.stop();
+      }
+    } finally {
+      db.close();
+    }
+  }
+});
 
 Deno.test("durable - a search is refused while the index fills, and when its fill fails; never answered part-filled", async () => {
   const db = new Database(":memory:");

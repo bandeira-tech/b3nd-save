@@ -117,8 +117,15 @@ function sqlite() {
 /** The table an index lives in, named by the operator from its key. */
 const tableFor = (key: string) => "search_" + key.replace(/[^a-z0-9]/g, "_");
 
+// A layer takes the declaration's time with its text: a declaration that
+// names one is served with x-order=recent, and the mount checks it.
 const scanLayer = (below: ProtocolInterfaceNode, d: Interpreted) =>
-  searchable(below, { textOf: d.textOf, ordered: true, page: 256 });
+  searchable(below, {
+    textOf: d.textOf,
+    timeOf: d.timeOf ?? undefined,
+    ordered: true,
+    page: 256,
+  });
 
 function ftsOptions(
   executor: SqliteExecutor,
@@ -516,6 +523,100 @@ Deno.test("declaredSearch (fts5): a declared time answers x-order=recent from it
     );
   } finally {
     await close();
+  }
+});
+
+Deno.test("declaredSearch: a declaration that names a time is refused, at mount and at declare, by a layer that refuses x-order=recent", async () => {
+  const base = { decoders: {}, cost: null, unnamed: "refuse" as const };
+  // A strategy handed no timeOf.
+  const refused = await assertRejects(
+    async () =>
+      void await declaredSearch(await memoryNode(), {
+        ...base,
+        ledger: memoryLedger(),
+        declarations: [appA],
+        layer: (below, d) =>
+          searchable(below, { textOf: d.textOf, ordered: true, page: 256 }),
+      }),
+    Error,
+    "app-a.notes@1 names a time, so it is served with x-order=recent",
+  );
+  assert(
+    refused.message.includes("Give the layer the declaration's timeOf"),
+    refused.message,
+  );
+
+  // An FTS5 index provisioned without times, under a node given the
+  // declaration's time: what used to refuse recent read by read.
+  const { db, executor } = sqlite();
+  try {
+    const store = new SqliteStore("t", executor);
+    await store.provisionEntity(store.entitySupport(BYTES_ENTITY));
+    const records = new SaveClient(mapToBytes, BYTES_ENTITY, store);
+    let times = false;
+    const layer = (below: ProtocolInterfaceNode, d: Interpreted) => {
+      provisionFtsSearch(executor, tableFor(d.key), { prefixes: [], times });
+      return ftsSearch(below, ftsOptions(executor, d));
+    };
+    const said = await assertRejects(
+      async () =>
+        void await declaredSearch(records, {
+          ...base,
+          ledger: memoryLedger(),
+          declarations: [appA],
+          layer,
+        }),
+      Error,
+      "provisionFtsSearch(…, { times: true })",
+    );
+    assert(said.message.includes("app-a.notes@1 names a time"), said.message);
+    assert(said.message.includes("this index keeps no time"), said.message);
+
+    // A declaration that names no time mounts on such an index, and
+    // refuses recent as it always did.
+    const node = await declaredSearch(records, {
+      ...base,
+      ledger: memoryLedger(),
+      declarations: [appB],
+      layer,
+    });
+    await assertRejects(
+      () =>
+        node.read([
+          `${NOTES}{id}?search=dent&x-order=recent&x-search.index=app-b.notes@1`,
+        ]),
+      SearchError,
+      "recent needs the protocol's timeOf",
+    );
+
+    // Declared while the node runs, over the index made without times
+    // above: refused, and not taken.
+    await assertRejects(() => node.declare(appA), Error, "names a time");
+    assertEquals(node.indexes().map((i) => i.key), ["app-b.notes@1"]);
+
+    // Its tables dropped and made again with times: taken, and served
+    // with recent once filled.
+    for (const name of ["docs", "fts", "vocab", "layout"]) {
+      db.exec(`DROP TABLE "${tableFor("app-a.notes@1")}_${name}"`);
+    }
+    times = true;
+    const d = await node.declare(appA);
+    await node.fill(
+      d.key,
+      (from) => backfillFts(records, ftsOptions(executor, d), { from }),
+    );
+    await node.receive([
+      [`${NOTES}a`, json({ title: "Dentist", updatedAt: "2026-01-01" })],
+      [`${NOTES}b`, json({ title: "Dentist", updatedAt: "2026-03-01" })],
+    ]);
+    assertEquals(
+      (await node.read([
+        `${NOTES}{id}?search=dent&x-order=recent&x-search.index=app-a.notes@1`,
+      ]))[0][1],
+      [`${NOTES}b`, `${NOTES}a`],
+    );
+  } finally {
+    db.close();
   }
 });
 
@@ -1263,6 +1364,7 @@ async function twoEngines(
             index: "app-a-notes",
             textOf: d.textOf,
             covers: d.covers,
+            timeOf: d.timeOf ?? undefined,
             store: records,
             refresh: false,
             page: 256,
@@ -1271,6 +1373,9 @@ async function twoEngines(
         )
         : layerB?.(below) ?? scanLayer(below, d),
   });
+  // app-a names a time, so the mount asked its layer once whether it
+  // answers x-order=recent: that one search is not what the tests count.
+  signals.length = 0;
   return { node, signals };
 }
 
@@ -1375,7 +1480,7 @@ Deno.test("declaredSearch: cost is told once per read, summed over the layers it
         if (d.key === "app-b.notes@1") return scanLayer(below, d);
         provisionFtsSearch(counted, tableFor(d.key), {
           prefixes: [],
-          times: false,
+          times: d.timeOf !== null,
         });
         return ftsSearch(below, {
           ...ftsOptions(counted, d),
@@ -1387,6 +1492,11 @@ Deno.test("declaredSearch: cost is told once per read, summed over the layers it
       },
     });
     await node.receive(notes);
+    // The mount asked app-a's layer once (it names a time). This node's
+    // cost was not told of it: it was no read of this node's.
+    assertEquals(told.length, 0);
+    assertEquals(layered.length, 1);
+    layered.length = 0;
 
     // One index, which counts: one report, holding its layer's.
     const a = [

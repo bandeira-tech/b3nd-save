@@ -133,6 +133,23 @@ export function sortRanked(rows: RankedRow[]): RankedRow[] {
   return rows.sort((x, y) => compareRanked(x.key, x.uri, y.key, y.uri));
 }
 
+/** What every refusal of an order says, whichever node refuses it. */
+const notAnswered = (order: SearchOrder) => `does not answer x-order=${order}`;
+
+/**
+ * True when `error` is a node's refusal of `order`: the reader's mistake
+ * (`INVALID_URI`) that says the node does not answer that order, as
+ * `refuseOrder` words it. A node that mounts another asks it this way
+ * whether the order is served there (`declaredSearch`, of each layer whose
+ * declaration names a time).
+ */
+export function refusesOrder(error: unknown, order: SearchOrder): boolean {
+  const thrown = error as { code?: unknown; message?: unknown } | null;
+  return thrown?.code === "INVALID_URI" &&
+    typeof thrown.message === "string" &&
+    thrown.message.includes(notAnswered(order));
+}
+
 /**
  * Refuse a search whose `x-order` this node does not answer, so that it is
  * never answered in another order than the one asked.
@@ -144,7 +161,7 @@ export function refuseOrder(
 ): void {
   if (asked.order === null || offered.includes(asked.order)) return;
   throw new SearchError(
-    `${who} does not answer x-order=${asked.order}; ${
+    `${who} ${notAnswered(asked.order)}; ${
       offered.length === 0
         ? "it answers in URI order only"
         : `it answers in URI order or x-order=${offered.join(" or ")}`

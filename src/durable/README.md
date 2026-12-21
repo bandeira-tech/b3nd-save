@@ -309,13 +309,15 @@ also keeps the object awake.
 
 `search.timeOf` is the protocol's time of a record, or `null` for none. With
 one, the index is made to keep times and `read` answers `x-order=recent`
-([by order](#by-order)); with `null`, `recent` is refused. An object whose index
-was made before it had a `timeOf` keeps that index as it is: it answers in URI
-order and by `relevance`, refuses `recent`, and says so in `status()`. To have
-`recent` there, drop the index's tables (`{table}_docs`, `_fts`, `_vocab`,
-`_layout`) and the follower's saved position (`{table}_follow`) before the node
-is built; the node makes the index anew and the follower fills it from the
-records.
+([by order](#by-order)); with `null`, `recent` is refused. The two never
+disagree: an object whose index was made before it had a `timeOf` holds no time
+for any record, and `durableSearchNode` refuses to build over it, saying what to
+do, where it used to answer in URI order and refuse `recent` read by read. To
+have `recent` there, drop the index's tables (`{table}_docs`, `_fts`, `_vocab`,
+`_layout`) and, when following, the follower's saved position (`{table}_follow`)
+before the node is built; the node makes the index anew and the follower fills
+it from the records (with `index: "inline"`, fill it with `backfillFts`). To
+keep the index as it is, give `timeOf: null`.
 
 Every knob is required: `index`; with `"follow"`, the journal's layout, entry,
 retention, page and poll and the follower's prefix, batch and retry; the index's
