@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### Added — search: the definition and the door, without the stores
+
+Two subpaths that import no store and nothing of Deno or Node, for a client and
+for a door in front of a search node. See `src/search/README.md`.
+
+- `@bandeira-tech/b3nd-save/search/text` (`text.ts`): `fold`, `words`,
+  `parseSearch`, `matches`, `matchesWords`, `relevance` (with `RELEVANCE_WHOLE`,
+  `RELEVANCE_WORDS`; moved from `rank.ts`, which exports them still),
+  `MAX_TERMS`, `MAX_WORD`, `SEARCH_PARAM`, and `matchRanges(text, search)`:
+  where a search's words are in a text as written, for marking it. Exact to the
+  written character; `null`, never a wrong range, for a text that cannot be
+  traced.
+- `@bandeira-tech/b3nd-save/search/door` (`door.ts`): `literalScope`,
+  `isSearch`, `indexAsked`, `withIndex`, `parseIndexKey`, `INDEX_PARAM`, moved
+  from `locator.ts`, `declared.ts` and `declaration.ts`, which export them
+  still.
+- `light.test.ts` walks each one's module graph and asserts the files reached.
+
 ### Added — a b3nd node inside a SQLite-backed Durable Object
 
 New subpath `@bandeira-tech/b3nd-save/durable`. See `src/durable/README.md`.

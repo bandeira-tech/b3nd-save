@@ -26,7 +26,11 @@
  */
 
 import { matcher, plan, spellsOutRoute } from "../template/template.ts";
-import { SearchError, type TextOf, type TimeOf } from "./text.ts";
+import { INDEX_NAME } from "./door.ts";
+import type { TextOf, TimeOf } from "./text.ts";
+
+// Reading `name@version` lives in `door.ts`.
+export { parseIndexKey } from "./door.ts";
 
 /**
  * Turns a payload the app wrote in its own schema (protobuf, CBOR, a frame
@@ -79,7 +83,6 @@ export interface Interpreted {
   timeOf: TimeOf | null;
 }
 
-const NAME = /^[a-z0-9][a-z0-9._/-]{0,127}$/;
 const KEYS = new Set([
   "name",
   "version",
@@ -95,25 +98,6 @@ export function declarationKey(
   declaration: Pick<IndexDeclaration, "name" | "version">,
 ): string {
   return `${declaration.name}@${declaration.version}`;
-}
-
-/**
- * Read `name@version` as a reader writes it. Throws `SearchError`, since a
- * malformed one is the reader's mistake.
- */
-export function parseIndexKey(
-  value: string,
-): { name: string; version: number } {
-  const at = value.lastIndexOf("@");
-  const name = at < 0 ? "" : value.slice(0, at);
-  const raw = at < 0 ? "" : value.slice(at + 1);
-  const version = /^[1-9][0-9]{0,8}$/.test(raw) ? Number(raw) : NaN;
-  if (!NAME.test(name) || !Number.isSafeInteger(version)) {
-    throw new SearchError(
-      `An index is named name@version, like app-a.notes@1: ${value}`,
-    );
-  }
-  return { name, version };
 }
 
 function pointerTokens(pointer: string, where: string): string[] {
@@ -174,7 +158,7 @@ export function parseDeclaration(value: unknown): IndexDeclaration {
       throw new Error(`An index declaration has no key ${key}`);
     }
   }
-  if (typeof d.name !== "string" || !NAME.test(d.name)) {
+  if (typeof d.name !== "string" || !INDEX_NAME.test(d.name)) {
     throw new Error(
       `An index declaration's name is lower case letters, digits, ".", "_", "-" and "/": ${
         JSON.stringify(d.name)

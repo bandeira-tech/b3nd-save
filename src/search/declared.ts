@@ -84,6 +84,7 @@ import {
   parseIndexKey,
 } from "./declaration.ts";
 import type { FollowBackfillResult } from "./follow.ts";
+import { indexAsked, withIndex } from "./door.ts";
 import { INDEX_PARAM, isSearch } from "./locator.ts";
 import { SearchError } from "./text.ts";
 import {
@@ -189,28 +190,8 @@ export interface DeclaredSearch extends ProtocolInterfaceNode {
   indexes(): IndexStatus[];
 }
 
-/** The value of `x-search.index` on a locator, or null. */
-export function indexAsked(locator: string): string | null {
-  const mark = locator.indexOf("?");
-  if (mark < 0) return null;
-  const params = new URLSearchParams(locator.slice(mark + 1));
-  const all = params.getAll(INDEX_PARAM);
-  if (all.length > 1) {
-    throw new SearchError(`${locator} names ${INDEX_PARAM} twice`);
-  }
-  return all[0] ?? null;
-}
-
-/** A locator with `x-search.index` set to `key`, or taken out (null). */
-export function withIndex(locator: string, key: string | null): string {
-  const mark = locator.indexOf("?");
-  const path = mark < 0 ? locator : locator.slice(0, mark);
-  const params = new URLSearchParams(mark < 0 ? "" : locator.slice(mark + 1));
-  if (key === null) params.delete(INDEX_PARAM);
-  else params.set(INDEX_PARAM, key);
-  const query = params.toString();
-  return query ? `${path}?${query}` : path;
-}
+// Reading and setting the index a locator names lives in `door.ts`.
+export { indexAsked, withIndex } from "./door.ts";
 
 /** Put the index back into the cursor slot a paged answer ends in. */
 function named(answer: unknown, asked: string, key: string): unknown {

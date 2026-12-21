@@ -31,6 +31,77 @@ This is the one definition. Every way of answering below must give exactly the
 records it gives, which `conformance.ts` checks: a random corpus, written then
 partly rewritten, searched under random templates with random pages.
 
+### The one definition, for a client
+
+A client that marks what a search found, or matches records only it can read,
+has to fold and split exactly as the node does, or it marks the wrong letters.
+It does not mirror the rule by hand. `text.ts` is exported on its own, and it is
+the code every node here calls:
+
+```ts
+import {
+  fold,
+  matches,
+  matchRanges,
+  MAX_TERMS,
+  MAX_WORD,
+  parseSearch,
+  relevance,
+  SEARCH_PARAM,
+  words,
+} from "@bandeira-tech/b3nd-save/search/text";
+
+matchRanges("José Conceição, dentista", "dent conc");
+// [{ start: 5, end: 9 }, { start: 16, end: 20 }]: "Conc", "dent"
+```
+
+| export                                                 | what it is                                                                                   |
+| ------------------------------------------------------ | -------------------------------------------------------------------------------------------- |
+| `fold(text)`                                           | the text without case, accents and compatibility forms                                       |
+| `words(text)`                                          | the splitter: the distinct folded words, each cut to `MAX_WORD` code points, in order        |
+| `parseSearch(value)`                                   | the value of `?search=` as its words; refuses none and more than `MAX_TERMS` (`SearchError`) |
+| `matchesWords(words, search)`, `matches(text, search)` | the rule: every search word starts a word of the text                                        |
+| `relevance(words, search)`                             | the key of `x-order=relevance`, with `RELEVANCE_WHOLE` and `RELEVANCE_WORDS`                 |
+| `matchRanges(text, search)`                            | where the search's words are in the text as written, for marking it                          |
+| `MAX_TERMS`, `MAX_WORD`, `SEARCH_PARAM`                | 8 words a search, 64 code points a word, `"search"`                                          |
+| `jsonText`, `TextOf`, `TimeOf`, `SearchError`          | as in `@bandeira-tech/b3nd-save/search`                                                      |
+
+The module imports nothing: no store, nothing of Deno or Node, only what a
+browser's JavaScript has. `light.test.ts` walks its module graph
+(`deno info --json`) and fails when it reaches any file but `text.ts`, and runs
+the words the conformance check draws from through it, each with the fold it
+must give.
+
+`matchRanges` gives one range per word of the text that a search word starts,
+from the word's first character to the last one the search word reaches;
+`text.slice(start, end)` is what to mark. It folds and splits the whole text as
+`fold` and `words` do and maps each letter back to the characters it was written
+as, so `jose` marks "José" and `sao` marks "São". It says where the words are,
+not that the record matches: a title may hold one of two search words and the
+body the other.
+
+A range is exact to the written character. It is wider than the letters matched
+only where a written character cannot be split:
+
+- a character that folds to several letters is taken whole (`f` marks the
+  ligature "ﬁ", `k` marks "㎏");
+- characters that fold into one letter are taken together (conjoining Hangul
+  jamo, which fold into one syllable);
+- a combining mark written after the last letter reached goes with it (the
+  accent of an "é" written as `e` and U+0301);
+- one character that is two words ("½" is `1` and `2`) gives one range.
+
+It answers `null`, never a wrong range, if a text cannot be traced back to its
+characters. No such text is known: the test goes through every assigned code
+point, and compares 6,000 random texts of awkward characters (ligatures, marks,
+both sigmas, jamo, surrogate halves) with ranges worked out from `fold` alone.
+
+Words are cut at 64 code points, in a record and in a search alike. An id that
+is a run of letters and digits longer than that is found by its first 64, and
+two ids that differ only after them are one word. A separator starts a new word:
+`u-` and 64 hex characters is the word `u` and a word of exactly 64, nothing
+cut.
+
 ## Who knows a record's text
 
 The protocol, never the store. A store keeps payloads it does not read. A
@@ -152,7 +223,7 @@ never sees it.
 Each row has a key, and rows come by key, largest first, then by URI ascending.
 A key is a function of the row's own record and the search, and of nothing else.
 
-- `relevance`: one number, `relevance(words, search)` in `rank.ts`:
+- `relevance`: one number, `relevance(words, search)` in `text.ts`:
   `4096 × (search words the record says whole) + 4095 − min(its distinct words, 4095)`.
   A record that says the word asked ranks above one whose words only start with
   it (`dent` finds "dent" before "dentist"). Of two that say as many whole, the
@@ -659,6 +730,12 @@ admits. A hole in the owner's place (`orgs/o/{account}/notes/{id}`) leaves the
 org as the prefix, which a door that admits only her root refuses. A door that
 reads the owner out of the third segment would have to guess what `{account}`
 is; a door that reads the literal prefix does not.
+
+A door needs `literalScope`, and the index a search names (`indexAsked`,
+`parseIndexKey`, `isSearch`, `withIndex`), not the code that answers searches.
+They are exported on their own, as `@bandeira-tech/b3nd-save/search/door`
+(`door.ts`), which imports `text.ts` and nothing else: no store, nothing of Deno
+or Node. The same test walks its module graph.
 
 `literalScope` narrows what a search reads; it does not decide who may read it.
 Who may read what stays the door's job. What each wrapper refuses on its own:

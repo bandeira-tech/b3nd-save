@@ -10,6 +10,7 @@
  *   - postgres / mongo / sqlite / fs / ipfs / s3 / elasticsearch  → Node
  *   - indexeddb / localstorage                                    → browser
  *   - clients / memory / errors / payload / read / dispatch       → both
+ *   - search/text / search/door (no store, no runtime API)        → both
  */
 
 import { build, emptyDir } from "jsr:@deno/dnt@^0.42.1";
@@ -37,6 +38,8 @@ await build({
     { name: "./elasticsearch", path: "./src/elasticsearch/mod.ts" },
     { name: "./localstorage", path: "./src/localstorage/mod.ts" },
     { name: "./indexeddb", path: "./src/indexeddb/mod.ts" },
+    { name: "./search/text", path: "./src/search/text.ts" },
+    { name: "./search/door", path: "./src/search/door.ts" },
   ],
   outDir: "./npm",
   shims: { deno: false },

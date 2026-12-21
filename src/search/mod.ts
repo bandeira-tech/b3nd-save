@@ -34,6 +34,11 @@
  * `TextOf` and a `TimeOf`, and `declaredSearch` serves several, each
  * asked for by name with `x-search.index=name@version`. It takes them at
  * mount and while it runs (`declare`, `fill`, `retire`).
+ *
+ * Two parts of this are exported on their own, each importing no store
+ * and nothing of Deno or Node: `./search/text` (`text.ts`: the one
+ * definition of a match, for a client that marks or matches locally) and
+ * `./search/door` (`door.ts`: what a door reads off a locator).
  */
 
 export {
@@ -41,6 +46,7 @@ export {
   jsonText,
   matches,
   matchesWords,
+  matchRanges,
   MAX_TERMS,
   MAX_WORD,
   parseSearch,
@@ -48,6 +54,7 @@ export {
   SEARCH_PARAM,
   SearchError,
   type TextOf,
+  type TextRange,
   type TimeOf,
   words,
 } from "./text.ts";

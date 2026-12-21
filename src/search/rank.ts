@@ -15,8 +15,8 @@
  * of the row's own record and the search, and of nothing else: no count of
  * other records, no average length, no time of the read.
  *
- *   - `relevance`: `relevance(words, search)`, below. Every node that
- *     offers it computes this same number.
+ *   - `relevance`: `relevance(words, search)` of `text.ts`. Every node
+ *     that offers it computes this same number.
  *   - `recent`: the protocol's `TimeOf` of the record. A record it gives
  *     `null` has no key and comes after every record with a time.
  *
@@ -65,36 +65,11 @@ import {
   type SearchLocator,
   type SearchOrder,
 } from "./locator.ts";
-import { type Search, SearchError, type TimeOf } from "./text.ts";
+import { SearchError, type TimeOf } from "./text.ts";
 
-/** What one search word said whole by a record adds to its relevance. */
-export const RELEVANCE_WHOLE = 4096;
-
-/** Distinct words of a record past which more do not lower its relevance. */
-export const RELEVANCE_WORDS = 4095;
-
-/**
- * The relevance of a record to a search, from the record's own distinct
- * words (`words(text)`) only. The record must match the search.
- *
- *     relevance = 4096 × (search words the record says whole)
- *               + 4095 − min(distinct words of the record, 4095)
- *
- * First, a record that says a search word itself ranks above one whose
- * words only start with it (`dent` finds "dent" before "dentist"). Then,
- * of two that say as many whole, the one that says fewer things ranks
- * first, which is BM25's length weighting without its corpus statistics.
- * It is a whole number below 2^24, exact as a 32-bit float, so an engine
- * that scores in floats computes it exactly.
- */
-export function relevance(recordWords: string[], search: Search): number {
-  let whole = 0;
-  for (const term of search.terms) {
-    if (recordWords.includes(term)) whole++;
-  }
-  return whole * RELEVANCE_WHOLE + RELEVANCE_WORDS -
-    Math.min(recordWords.length, RELEVANCE_WORDS);
-}
+// The relevance formula is part of what a match is, and lives with it, so
+// that a client can compute it without this module's locators.
+export { relevance, RELEVANCE_WHOLE, RELEVANCE_WORDS } from "./text.ts";
 
 /** The time `timeOf` gives a record, checked: a finite number or null. */
 export function timeKey(
