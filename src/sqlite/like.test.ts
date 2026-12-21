@@ -426,8 +426,10 @@ Deno.test("like — status names the store's entities without a LIKE, however lo
   const seen: Seen[] = [];
   const prefix = "t_" + "long_table_prefix_".repeat(4);
   const store = new SqliteStore(prefix, capped(executorOn(db, seen)));
-  // A table that a `_` read as a wildcard would take for this store's.
+  // A table that a `_` read as a wildcard would take for this store's, and
+  // one named `<prefix>_data`, which holds no entity's name.
   db.exec(`CREATE TABLE "${prefix.replaceAll("_", "x")}_things_data" (uri)`);
+  db.exec(`CREATE TABLE "${prefix}_data" (uri)`);
   try {
     await store.provisionEntity(store.entitySupport(schema));
     seen.length = 0;

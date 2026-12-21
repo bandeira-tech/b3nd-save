@@ -810,7 +810,12 @@ CREATE INDEX IF NOT EXISTS "idx_${meta.tableName}_uri" ON "${meta.tableName}" (u
     for (const row of res.rows ?? []) {
       const name = (row as { name: string }).name;
       const suffix = "_data";
-      if (!name.startsWith(prefixWithU) || !name.endsWith(suffix)) continue;
+      // `<prefix>_<entity>_data`: the two underscores are two characters,
+      // so `<prefix>_data` is not this store's.
+      if (
+        !name.startsWith(prefixWithU) || !name.endsWith(suffix) ||
+        name.length < prefixWithU.length + suffix.length
+      ) continue;
       out.push(name.slice(prefixWithU.length, name.length - suffix.length));
     }
     return out;
