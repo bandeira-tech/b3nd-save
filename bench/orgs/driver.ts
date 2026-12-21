@@ -434,8 +434,13 @@ async function warmSearch() {
 
 let written = 0;
 const writtenUris: string[] = [];
-async function writeThroughput() {
-  await mark("writes");
+/**
+ * 16 writers, each sending 10 records to an org picked by its size, for
+ * 10 s: through the rig (`via: "rig"`), or to the org's node client
+ * directly (`via: "direct"`), which leaves out the rig's routing.
+ */
+async function writeThroughput(via: "rig" | "direct") {
+  await mark(`writes-${via}`);
   const cumulative: number[] = [];
   orgs.reduce((s, o, i) => (cumulative[i] = s + o.records), 0);
   const total = cumulative[cumulative.length - 1];
@@ -460,11 +465,15 @@ async function writeThroughput() {
       const o = weighted();
       const batch: [string, Uint8Array][] = [];
       for (let i = 0; i < 10; i++) {
-        const uri = `${scopeOf(o.id)}notes/w${loop}-${n++}`;
+        const uri = `${scopeOf(o.id)}notes/w${via}${loop}-${n++}`;
         batch.push([uri, bytesOf(recordOf(o, 1_000_000 + n))]);
       }
       const s = now();
-      await put(rig, batch);
+      if (via === "rig") await put(rig, batch);
+      else {
+        const results = await clientFor(nodeOfOrg.get(o.id)!).receive(batch);
+        if (!results.every((r) => r.accepted)) throw new Error("write refused");
+      }
       latency.push(now() - s);
       outputs += batch.length;
       if (writtenUris.length < 100_000) {
@@ -475,10 +484,10 @@ async function writeThroughput() {
   const ms = now() - t;
   written += outputs;
   // Confirmed by reading back, never by the acks.
-  const check = sample(writtenUris, 500);
+  const check = sample(writtenUris.filter((u) => u.includes(`/w${via}`)), 500);
   const got = await rig.read(check);
   const present = got.filter(([, p]) => p instanceof Uint8Array).length;
-  result.writes = {
+  result[via === "rig" ? "writes" : "writesDirect"] = {
     writers: 16,
     batch: 10,
     outputs,
@@ -486,7 +495,7 @@ async function writeThroughput() {
     batchMs: summary(latency),
     readBack: { asked: check.length, present },
   };
-  log("writes", result.writes);
+  log("writes", via, result[via === "rig" ? "writes" : "writesDirect"]);
 }
 
 async function newOrgs() {
@@ -752,10 +761,15 @@ async function fanOut(label: string, cold: boolean) {
     const rigFor = new Map<string, Rig>();
     for (const size of cold ? [all.length] : sizes) {
       for (const d of deadlines) {
-        const queries = cold ? 1 : size >= 1000 ? 10 : 20;
+        // One request per node: at a thousand nodes and up each read opens
+        // that many sockets, so few reads, 35 s apart (TIME_WAIT is 30 s
+        // here), to leave the machine's ephemeral ports to everyone else.
+        const wide = variant === "node" && routes().length >= 1000;
+        const queries = cold ? 1 : wide ? 3 : size >= 1000 ? 10 : 20;
         const counts = { complete: 0, partial: 0, blank: 0 };
         const ms: number[] = [];
         const answered: number[] = [];
+        const reasons: Record<string, number> = {};
         for (let q = 0; q < queries; q++) {
           if (cold) {
             await Promise.all(
@@ -776,8 +790,14 @@ async function fanOut(label: string, cold: boolean) {
           ms.push(now() - t);
           const payloads = got.map(([, p]) => p);
           counts[classify(payloads)]++;
+          for (const p of payloads.filter(failed)) {
+            const r = (p as { refused: { code?: string; message?: string } })
+              .refused;
+            const why = `${r.code}: ${String(r.message).slice(0, 60)}`;
+            reasons[why] = (reasons[why] ?? 0) + 1;
+          }
           answered.push(payloads.filter((p) => !failed(p)).length / size);
-          await pause(cold ? 0 : 100);
+          await pause(wide && size >= 1000 ? 35_000 : cold ? 0 : 100);
         }
         out[`${variant}:${size}@${d ?? "none"}`] = {
           variant,
@@ -787,6 +807,7 @@ async function fanOut(label: string, cold: boolean) {
           ...counts,
           answeredShare: summary(answered),
           ms: summary(ms),
+          reasons,
         };
       }
     }
@@ -1100,7 +1121,10 @@ try {
     await disk("rest");
     await wakeAll();
     if (!SKIP.has("warm")) await warmSearch();
-    if (!SKIP.has("writes")) await writeThroughput();
+    if (!SKIP.has("writes")) {
+      await writeThroughput("rig");
+      await writeThroughput("direct");
+    }
     if (!SKIP.has("new")) await newOrgs();
     if (!SKIP.has("cold")) await coldWake();
     if (!SKIP.has("hot")) await hotOrg();

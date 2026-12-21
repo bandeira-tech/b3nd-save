@@ -167,23 +167,51 @@ export interface Placement {
   orgs: string[];
 }
 
+/**
+ * Most locators one HTTP read carries. b3nd-move's binding packs a read's
+ * locators into the URL (`?u=<b64>`), and past about 64 KB the client
+ * refuses the URL ("Invalid URL"): with these locators (~70 bytes) a
+ * read of 800 crossed and one of 1,000 did not. A read of more is split
+ * into reads of at most this many, sent at once, answered in order.
+ */
+export const CHUNK = 500;
+export function chunked(node: ProtocolInterfaceNode): ProtocolInterfaceNode {
+  return {
+    receive: (outputs) => node.receive(outputs),
+    async read<T = unknown>(locators: string[]) {
+      if (locators.length <= CHUNK) return node.read<T>(locators);
+      const parts: string[][] = [];
+      for (let i = 0; i < locators.length; i += CHUNK) {
+        parts.push(locators.slice(i, i + CHUNK));
+      }
+      return (await Promise.all(parts.map((p) => node.read<T>(p)))).flat();
+    },
+    observe: (locators, signal) => node.observe(locators, signal),
+    status: () => node.status(),
+  };
+}
+
 export function clientOf(host: Host, node: string): ProtocolInterfaceNode {
-  return new HttpClient({
-    url: host.url,
-    codec,
-    timeout: 10_000,
-    headers: { "x-node": node },
-  }) as unknown as ProtocolInterfaceNode;
+  return chunked(
+    new HttpClient({
+      url: host.url,
+      codec,
+      timeout: 10_000,
+      headers: { "x-node": node },
+    }) as unknown as ProtocolInterfaceNode,
+  );
 }
 
 /** The host itself as a node: it routes each locator to its org's node. */
 export function hostClientOf(host: Host): ProtocolInterfaceNode {
-  return new HttpClient({
-    url: host.url,
-    codec,
-    timeout: 10_000,
-    headers: { "x-route": "org" },
-  }) as unknown as ProtocolInterfaceNode;
+  return chunked(
+    new HttpClient({
+      url: host.url,
+      codec,
+      timeout: 10_000,
+      headers: { "x-route": "org" },
+    }) as unknown as ProtocolInterfaceNode,
+  );
 }
 
 export type Conn = ReturnType<typeof connection<ProtocolInterfaceNode>>;

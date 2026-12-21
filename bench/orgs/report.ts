@@ -151,8 +151,9 @@ for (const n of COUNTS) {
       "warm, large org",
       "warm, tiny org",
       "new org → findable",
-      "writes/s (16 writers × 10)",
+      "writes/s through the rig (16 writers × 10)",
       "write batch p95",
+      "writes/s direct to the node",
       "seed indexed/s",
       "evict all ms",
     ],
@@ -167,6 +168,7 @@ for (const n of COUNTS) {
         pair(rs, "newOrg.findableMs.p50", "newOrg.findableMs.p95"),
         rng(rs, "writes.perS"),
         med(rs, "writes.batchMs.p95"),
+        rng(rs, "writesDirect.perS"),
         rng(rs, "seed.indexedPerS"),
         med(rs, "evictAllMs"),
       ];
