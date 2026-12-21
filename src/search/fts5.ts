@@ -10,6 +10,7 @@
  *       textOf: jsonText,
  *       scope: ["mutable://app/orgs/"],
  *       table: "notes_search",
+ *       deadlineMs: 2_000,
  *     });
  *     await node.read(["mutable://app/orgs/acme/{account}/notes/{id}?search=dent&limit=20"]);
  *
@@ -170,6 +171,23 @@
  * statement fails, each search is asked again alone, since SQLite does not
  * say which part of one statement failed; when the one read of every
  * page's rows fails, each page's rows are read alone.
+ *
+ * ## The deadline
+ *
+ * A read takes at most `deadlineMs`, its statements and its rows read
+ * together, as on the engines outside the process: at the deadline every
+ * search already answered keeps its answer, and every other is refused in
+ * its slot with `code: "deadline"`, waiting on `FTS5` or `the node behind`.
+ *
+ * The seam to SQLite (`SqliteExecutor.query`) is synchronous and takes no
+ * signal, and neither the drivers here nor a Durable Object offer a
+ * progress handler or an interrupt through it; while a statement runs, no
+ * timer fires. So the deadline is kept between statements: before each
+ * one the clock is read, and past the deadline no statement is started.
+ * The read then overruns its deadline by the statement in flight at most,
+ * and a round's statement can cost as much as the rounds before it (they
+ * double). The read of the node behind is awaited, and is cut at the
+ * deadline itself.
  */
 
 import type {
@@ -181,7 +199,7 @@ import { IDENTIFIER_PATTERN, isValidIdentifier } from "../identifiers.ts";
 import type { SqliteExecutor } from "../sqlite/mod.ts";
 import { upperBound } from "../template/template.ts";
 import { scopeReach } from "./reach.ts";
-import { describeError, searchRefusal } from "./refusal.ts";
+import { answerEach, checkDeadline, type Slots } from "./deadline.ts";
 import {
   answerPage,
   askedAfter,
@@ -554,6 +572,15 @@ export interface FtsSearchOptions {
   scope: string[];
   /** Name the index's tables start with (see `ftsSearchSchema`). */
   table: string;
+  /**
+   * The most milliseconds a read of `ftsSearch` may take, its statements
+   * and its rows together. Required. Past it each search not yet answered
+   * is refused in its slot (`code: "deadline"`, `waitingOn` FTS5 or the
+   * node behind). A statement already running is not stopped (the seam is
+   * synchronous); no statement starts after it. `backfillFts` does not
+   * read it.
+   */
+  deadlineMs: number;
 }
 
 /** One change to the index: new words for a URI, or none. */
@@ -731,6 +758,15 @@ class Failed {
   constructor(readonly error: unknown) {}
 }
 
+/** Thrown before a statement once the read's deadline has passed. */
+class Overdue extends Error {}
+
+/** A search the deadline left without an answer. */
+const LATE = Symbol("late");
+
+/** Read the clock before a statement: throws `Overdue` past the deadline. */
+type Tick = () => void;
+
 /** One search locator in URI order, as a batch answers it. */
 interface Job {
   asked: SearchLocator;
@@ -759,6 +795,7 @@ export function ftsSearch(
   options: FtsSearchOptions,
 ): ProtocolInterfaceNode {
   const index = openIndex(options, "ftsSearch");
+  const deadlineMs = checkDeadline(options.deadlineMs, "ftsSearch");
   const { executor, scope, t, covers, changeFor, apply, ordersByCodePoint } =
     index;
   const { prefixSizes } = readVocabulary(executor, t, "ftsSearch");
@@ -770,13 +807,15 @@ export function ftsSearch(
    */
   function resolve(
     terms: Iterable<string>,
+    tick: Tick,
   ): Map<string, string | null | Failed> {
     const out = new Map<string, string | null | Failed>();
     for (const term of terms) {
       if (out.has(term)) continue;
       try {
-        out.set(term, resolveOne(term));
+        out.set(term, resolveOne(term, tick));
       } catch (e) {
+        if (e instanceof Overdue) throw e;
         // A word whose lookup fails fails the searches that hold it.
         out.set(term, new Failed(e));
       }
@@ -785,7 +824,7 @@ export function ftsSearch(
   }
 
   /** What one search word is asked as; see `resolve`. */
-  function resolveOne(term: string): string | null {
+  function resolveOne(term: string, tick: Tick): string | null {
     const token = indexed(term);
     const prefix = `${quoted(token)}*`;
     if (!PLAIN.test(token) || prefixSizes.has(token.length)) {
@@ -802,6 +841,7 @@ export function ftsSearch(
       args.push(end);
     }
     args.push(EXPANSION);
+    tick();
     const rows = executor.query(
       `SELECT term, doc FROM "${t.vocab}" WHERE ${range} LIMIT ?`,
       args,
@@ -820,6 +860,7 @@ export function ftsSearch(
       const cheap = MERGE_PER_WORD * (longer.length + 1) -
         rows.reduce((sum, row) => sum + Number(row.doc), 0);
       if (cheap > 0) {
+        tick();
         const own = executor.query(
           `SELECT count(*) AS n FROM (SELECT rowid FROM "${t.fts}" WHERE "${t.fts}" MATCH ? LIMIT ?)`,
           [quoted(token), cheap],
@@ -831,6 +872,7 @@ export function ftsSearch(
     }
     if (longer.length === 0) {
       // Only the word itself can match: one row says whether any does.
+      tick();
       const held = executor.query(
         `SELECT rowid FROM "${t.fts}" WHERE "${t.fts}" MATCH ? LIMIT 1`,
         [quoted(token)],
@@ -876,11 +918,13 @@ export function ftsSearch(
   function union<R>(
     jobs: Job[],
     part: (job: Job, q: number) => Part,
+    tick: Tick,
   ): Map<Job, R[]> {
     const out = new Map<Job, R[]>(jobs.map((job) => [job, []]));
     for (let at = 0; at < jobs.length; at += BATCH_STATEMENT) {
       const chunk = jobs.slice(at, at + BATCH_STATEMENT);
       const parts = chunk.map((job, q) => part(job, q));
+      tick();
       const rows = executor.query(
         parts.map((p) => `SELECT * FROM (${p.sql})`).join(" UNION ALL "),
         parts.flatMap((p) => p.args),
@@ -895,9 +939,14 @@ export function ftsSearch(
    * 1` of them when there is a limit, so the page knows whether more
    * follow. Every search goes both ways a round at a time (see "Finding
    * the page"), and each round is one statement for the engine's side of
-   * every search still going and one for their walks.
+   * every search still going and one for their walks. Past the deadline,
+   * the searches done keep their URIs and the others are `LATE`.
    */
-  function findAll(asks: SearchLocator[], matches: (string | null)[]) {
+  function findAll(
+    asks: SearchLocator[],
+    matches: (string | null)[],
+    tick: Tick,
+  ): (string[] | typeof LATE)[] {
     const jobs = asks.map((asked, i): Job => {
       const want = asked.limit === undefined ? Infinity : asked.limit + 1;
       const after = asked.cursor !== undefined &&
@@ -927,82 +976,89 @@ export function ftsSearch(
       job.asked.inScope(uri) &&
       matchesWords(stored.split(" "), job.asked.search);
 
-    for (;;) {
-      let live = jobs.filter((job) => job.done === null);
-      if (live.length === 0) break;
+    try {
+      for (;;) {
+        let live = jobs.filter((job) => job.done === null);
+        if (live.length === 0) break;
 
-      // The engine's side: candidates in id order, each with its URI and
-      // words, all of them once the engine runs out.
-      const offered = union<{ id: number; uri: string; words: string }>(
-        live,
-        (job, q) => ({
-          sql:
-            `SELECT ${q} AS q, "${t.fts}".rowid AS id, d.uri AS uri, d.words AS words FROM "${t.fts}" JOIN "${t.docs}" d ON d.id = "${t.fts}".rowid WHERE "${t.fts}" MATCH ? AND "${t.fts}".rowid > ${job.lastId} ORDER BY "${t.fts}".rowid LIMIT ${job.round}`,
-          args: [job.match],
-        }),
-      );
-      for (const job of live) {
-        const rows = offered.get(job)!;
-        for (const { uri, words: stored } of rows) {
-          if (inRange(job, uri) && keep(job, uri, stored)) {
-            job.candidates.push(uri);
+        // The engine's side: candidates in id order, each with its URI and
+        // words, all of them once the engine runs out.
+        const offered = union<{ id: number; uri: string; words: string }>(
+          live,
+          (job, q) => ({
+            sql:
+              `SELECT ${q} AS q, "${t.fts}".rowid AS id, d.uri AS uri, d.words AS words FROM "${t.fts}" JOIN "${t.docs}" d ON d.id = "${t.fts}".rowid WHERE "${t.fts}" MATCH ? AND "${t.fts}".rowid > ${job.lastId} ORDER BY "${t.fts}".rowid LIMIT ${job.round}`,
+            args: [job.match],
+          }),
+          tick,
+        );
+        for (const job of live) {
+          const rows = offered.get(job)!;
+          for (const { uri, words: stored } of rows) {
+            if (inRange(job, uri) && keep(job, uri, stored)) {
+              job.candidates.push(uri);
+            }
+          }
+          if (rows.length < job.round) {
+            job.candidates.sort(compareUris);
+            job.done = Number.isFinite(job.want)
+              ? job.candidates.slice(0, job.want)
+              : job.candidates;
+          } else {
+            for (const row of rows) {
+              job.lastId = Math.max(job.lastId, Math.trunc(Number(row.id)));
+            }
           }
         }
-        if (rows.length < job.round) {
-          job.candidates.sort(compareUris);
-          job.done = Number.isFinite(job.want)
-            ? job.candidates.slice(0, job.want)
-            : job.candidates;
-        } else {
-          for (const row of rows) {
-            job.lastId = Math.max(job.lastId, Math.trunc(Number(row.id)));
+
+        // The walk's side: the range in URI order, every record's words
+        // read. A record walked costs one row. A candidate costs about
+        // three: its row in the engine, its row here, and the engine reads
+        // again every candidate it handed back before, on its way past
+        // them. So the walk takes three times as many, and both sides spend
+        // alike.
+        live = live.filter((job) => job.done === null);
+        if (live.length === 0) break;
+        const walked = union<{ uri: string; words: string }>(live, (job, q) => {
+          const args: unknown[] = [job.from];
+          let range = `uri ${job.strict ? ">" : ">="} ?`;
+          if (job.asked.upper !== null) {
+            range += ` AND uri < ?`;
+            args.push(job.asked.upper);
           }
+          return {
+            sql:
+              `SELECT ${q} AS q, uri, words FROM "${t.docs}" WHERE ${range} ORDER BY uri LIMIT ${
+                WALK_RATIO * job.round
+              }`,
+            args,
+          };
+        }, tick);
+        for (const job of live) {
+          const rows = walked.get(job)!.sort((a, b) =>
+            compareUris(a.uri, b.uri)
+          );
+          for (const { uri, words: stored } of rows) {
+            if (keep(job, uri, stored)) {
+              job.found.push(uri);
+              if (job.found.length >= job.want) break;
+            }
+          }
+          if (
+            job.found.length >= job.want || rows.length < WALK_RATIO * job.round
+          ) {
+            job.done = job.found;
+            continue;
+          }
+          job.from = rows[rows.length - 1].uri;
+          job.strict = true;
+          job.round *= 2;
         }
       }
-
-      // The walk's side: the range in URI order, every record's words
-      // read. A record walked costs one row. A candidate costs about
-      // three: its row in the engine, its row here, and the engine reads
-      // again every candidate it handed back before, on its way past
-      // them. So the walk takes three times as many, and both sides spend
-      // alike.
-      live = live.filter((job) => job.done === null);
-      if (live.length === 0) break;
-      const walked = union<{ uri: string; words: string }>(live, (job, q) => {
-        const args: unknown[] = [job.from];
-        let range = `uri ${job.strict ? ">" : ">="} ?`;
-        if (job.asked.upper !== null) {
-          range += ` AND uri < ?`;
-          args.push(job.asked.upper);
-        }
-        return {
-          sql:
-            `SELECT ${q} AS q, uri, words FROM "${t.docs}" WHERE ${range} ORDER BY uri LIMIT ${
-              WALK_RATIO * job.round
-            }`,
-          args,
-        };
-      });
-      for (const job of live) {
-        const rows = walked.get(job)!.sort((a, b) => compareUris(a.uri, b.uri));
-        for (const { uri, words: stored } of rows) {
-          if (keep(job, uri, stored)) {
-            job.found.push(uri);
-            if (job.found.length >= job.want) break;
-          }
-        }
-        if (
-          job.found.length >= job.want || rows.length < WALK_RATIO * job.round
-        ) {
-          job.done = job.found;
-          continue;
-        }
-        job.from = rows[rows.length - 1].uri;
-        job.strict = true;
-        job.round *= 2;
-      }
+    } catch (e) {
+      if (!(e instanceof Overdue)) throw e;
     }
-    return jobs.map((job) => job.done!);
+    return jobs.map((job) => job.done ?? LATE);
   }
 
   /**
@@ -1013,6 +1069,7 @@ export function ftsSearch(
   function ranked(
     asked: SearchLocator,
     match: string | null,
+    tick: Tick,
   ): { uri: string; key: number }[] {
     if (match === null) return [];
     const want = asked.limit === undefined ? Infinity : asked.limit + 1;
@@ -1023,6 +1080,7 @@ export function ftsSearch(
     };
     let lastId = 0;
     for (let round = FIRST_ROUND;; round = Math.min(round * 2, 4096)) {
+      tick();
       const offered = executor.query(
         `SELECT "${t.fts}".rowid AS id, d.uri AS uri, d.words AS words FROM "${t.fts}" JOIN "${t.docs}" d ON d.id = "${t.fts}".rowid WHERE "${t.fts}" MATCH ? AND "${t.fts}".rowid > ? ORDER BY "${t.fts}".rowid LIMIT ?`,
         [match, lastId, round],
@@ -1071,9 +1129,15 @@ export function ftsSearch(
    * and the searches in URI order are found together; a failure is kept
    * to the searches it belongs to (see `inURIOrder`).
    */
-  function hitsOf(asks: SearchLocator[]): (Hit[] | Failed)[] {
-    const resolved = resolve(asks.flatMap((asked) => asked.search.terms));
-    const out: (Hit[] | Failed)[] = new Array(asks.length);
+  function hitsOf(
+    asks: SearchLocator[],
+    tick: Tick,
+  ): (Hit[] | Failed | typeof LATE)[] {
+    const resolved = resolve(
+      asks.flatMap((asked) => asked.search.terms),
+      tick,
+    );
+    const out: (Hit[] | Failed | typeof LATE)[] = new Array(asks.length);
     const matches = asks.map((asked) => matchOf(asked, resolved));
     const plain: number[] = [];
     asks.forEach((asked, i) => {
@@ -1082,15 +1146,16 @@ export function ftsSearch(
       else if (asked.order === null) plain.push(i);
       else {
         try {
-          out[i] = ranked(asked, match);
+          out[i] = ranked(asked, match, tick);
         } catch (e) {
-          out[i] = new Failed(e);
+          out[i] = e instanceof Overdue ? LATE : new Failed(e);
         }
       }
     });
     const found = inURIOrder(
       plain.map((i) => asks[i]),
       plain.map((i) => matches[i] as string | null),
+      tick,
     );
     plain.forEach((i, k) => out[i] = found[k]);
     return out;
@@ -1105,18 +1170,19 @@ export function ftsSearch(
   function inURIOrder(
     asks: SearchLocator[],
     matches: (string | null)[],
-  ): (Hit[] | Failed)[] {
-    const hits = (uris: string[]): Hit[] =>
-      uris.map((uri) => ({ uri, key: null }));
+    tick: Tick,
+  ): (Hit[] | Failed | typeof LATE)[] {
+    const hits = (uris: string[] | typeof LATE): Hit[] | typeof LATE =>
+      uris === LATE ? LATE : uris.map((uri) => ({ uri, key: null }));
     if (asks.length === 0) return [];
     try {
-      return findAll(asks, matches).map(hits);
+      return findAll(asks, matches, tick).map(hits);
     } catch (e) {
       if (asks.length === 1) return [new Failed(e)];
     }
     return asks.map((asked, i) => {
       try {
-        return hits(findAll([asked], [matches[i]])[0]);
+        return hits(findAll([asked], [matches[i]], tick)[0]);
       } catch (e) {
         return new Failed(e);
       }
@@ -1126,24 +1192,23 @@ export function ftsSearch(
   /**
    * Answer a batch of checked searches, each in its own slot: its page, or
    * its refusal (`engine`: FTS5 failed for it; `store`: the node behind
-   * failed to give its rows). The rows of every page are one read of the
-   * node behind; when that read fails, each page's rows are read alone.
+   * failed to give its rows; `deadline`: the read's deadline passed first).
+   * The rows of every page are one read of the node behind; when that read
+   * fails, each page's rows are read alone.
    *
    * A row the index names and the node behind no longer holds is a delete
    * the index has not followed yet: it is skipped, and the index is asked
    * again after it for as many rows as were skipped, so the page holds
    * `limit` rows whenever that many follow, and its cursor is its last row.
    * The searches that skipped rows are asked again together.
+   *
+   * The clock is read before every statement and before every read of the
+   * node behind: past the deadline nothing more is started, the searches
+   * answered keep their answers and the rest are refused (`expire`).
    */
-  async function answer(asks: SearchLocator[]): Promise<unknown[]> {
-    const out: unknown[] = new Array(asks.length);
-    const refuse = (i: number, code: "engine" | "store", error: unknown) => {
-      const waitingOn = code === "store" ? "the node behind" : "FTS5";
-      out[i] = searchRefusal(
-        code,
-        `ftsSearch: ${waitingOn} failed: ${describeError(error)}`,
-        waitingOn,
-      );
+  async function answer(asks: SearchLocator[], slots: Slots): Promise<void> {
+    const tick: Tick = () => {
+      if (slots.overdue()) throw new Overdue();
     };
     interface Item {
       i: number;
@@ -1154,23 +1219,42 @@ export function ftsSearch(
     }
     let round: Item[] = asks.map((at, i) => ({ i, at, rows: [], keys: [] }));
     while (round.length > 0) {
-      const found = hitsOf(round.map((item) => item.at));
+      let found: (Hit[] | Failed | typeof LATE)[];
+      try {
+        found = hitsOf(round.map((item) => item.at), tick);
+      } catch (e) {
+        if (!(e instanceof Overdue)) throw e;
+        return slots.expire("FTS5");
+      }
       const pages: { item: Item; page: Hit[]; more: boolean }[] = [];
+      let late = false;
       round.forEach((item, k) => {
         const hits = found[k];
-        if (hits instanceof Failed) return refuse(item.i, "engine", hits.error);
+        if (hits === LATE) {
+          late = true;
+          return;
+        }
+        if (hits instanceof Failed) {
+          return slots.fail([item.i], "engine", "FTS5", hits.error);
+        }
         const limit = item.at.limit ?? hits.length;
         const page = hits.slice(0, limit);
         const more = hits.length > limit;
         if (item.at.rows === "uris") {
-          out[item.i] = answerPage(
-            item.at,
-            page.map((h) => h.uri),
-            more,
-            page.map((h) => h.key),
+          slots.answer(
+            item.i,
+            answerPage(
+              item.at,
+              page.map((h) => h.uri),
+              more,
+              page.map((h) => h.key),
+            ),
           );
         } else pages.push({ item, page, more });
       });
+      // What is answered stays answered; nothing more is asked past the
+      // deadline.
+      if (late || slots.overdue()) return slots.expire("FTS5");
 
       // The rows of every page, in one read; each page alone if it fails.
       const rowsOf = new Map<string, unknown>();
@@ -1180,9 +1264,11 @@ export function ftsSearch(
       let together = true;
       if (wanted.length > 0) {
         try {
-          for (const [uri, payload] of await inner.read(wanted)) {
-            rowsOf.set(uri, payload);
-          }
+          const read = await slots.wait(
+            "the node behind",
+            () => inner.read(wanted),
+          );
+          for (const [uri, payload] of read) rowsOf.set(uri, payload);
         } catch {
           together = false;
         }
@@ -1192,12 +1278,14 @@ export function ftsSearch(
         let records: Output[];
         if (together) records = page.map((h) => [h.uri, rowsOf.get(h.uri)]);
         else {
+          if (slots.overdue()) return slots.expire("the node behind");
           try {
-            records = page.length === 0
-              ? []
-              : await inner.read(page.map((h) => h.uri));
+            records = page.length === 0 ? [] : await slots.wait(
+              "the node behind",
+              () => inner.read(page.map((h) => h.uri)),
+            );
           } catch (e) {
-            refuse(item.i, "store", e);
+            slots.fail([item.i], "store", "the node behind", e);
             continue;
           }
         }
@@ -1215,12 +1303,14 @@ export function ftsSearch(
             at: askedAfter(item.at, page[page.length - 1], skipped),
           });
         } else {
-          out[item.i] = answerPage(asks[item.i], item.rows, more, item.keys);
+          slots.answer(
+            item.i,
+            answerPage(asks[item.i], item.rows, more, item.keys),
+          );
         }
       }
       round = next;
     }
-    return out;
   }
 
   return {
@@ -1241,8 +1331,15 @@ export function ftsSearch(
     async read<T = unknown>(locators: string[]): Promise<Output<T>[]> {
       const passed = locators.filter((locator) => !isSearch(locator));
       // A wrong search refuses the whole read, before anything is asked;
-      // each other search is answered in its own slot, or refused there.
-      const answers = await answer(locators.filter(isSearch).map(check));
+      // each other search is answered in its own slot, or refused there,
+      // within the deadline.
+      const asks = locators.filter(isSearch).map(check);
+      const answers = asks.length === 0 ? [] : await answerEach(
+        "ftsSearch",
+        asks.length,
+        deadlineMs,
+        (slots) => answer(asks, slots),
+      );
       const through = passed.length > 0 ? await inner.read<T>(passed) : [];
       let p = 0;
       let s = 0;

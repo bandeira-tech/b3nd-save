@@ -97,10 +97,14 @@
  *
  * Each locator is answered in its own slot, or refused there with a
  * refusal payload (`refusal.ts`); a failure touches only the slots it
- * reached. An `_msearch` that fails refuses every search still going
- * (`code: "engine"`); an error in one of its responses refuses that search
- * alone; a store read that fails refuses the searches that wanted rows
- * (`code: "store"`).
+ * reached. An `_msearch` that fails as a whole (its request rejected, or
+ * answered with another number of responses than it asked) refuses every
+ * search still going (`code: "engine"`): the executor's seam does not say
+ * which search, if any, made it fail. A response of one search that fails
+ * refuses that search alone, and the others go on: an error, a status
+ * other than 2xx, no hits, hits that cannot be read, or hits that are
+ * partial (`timed_out`, or a failed shard). A store read that fails
+ * refuses the searches that wanted rows (`code: "store"`).
  *
  * A read takes at most `deadlineMs`, its `_msearch` rounds and its rows
  * together. At the deadline every search already answered keeps its
@@ -174,6 +178,12 @@ export interface ElasticsearchSearchResponse {
   took?: number;
   profile?: unknown;
   error?: unknown;
+  /** The HTTP status of this one search, as `_msearch` reports it. */
+  status?: number;
+  /** True when the search ran out of time and its hits are partial. */
+  timed_out?: boolean;
+  /** Shards that failed this search: its hits are partial when any did. */
+  _shards?: { failed?: number; failures?: unknown[] };
 }
 
 /**
@@ -510,6 +520,30 @@ async function write(
   return results;
 }
 
+/**
+ * Why one response of an `_msearch` is not a whole answer, or null when it
+ * is: an error, a status other than 2xx, no hits, or hits that are partial
+ * (the search timed out, or a shard failed it). Partial hits are refused,
+ * not answered: a page that silently lacks a shard's records is a wrong
+ * answer.
+ */
+function itemFailure(r: ElasticsearchSearchResponse): string | null {
+  if (r === null || typeof r !== "object") return "no response";
+  if (r.error !== undefined) return describe(r.error);
+  if (typeof r.status === "number" && (r.status < 200 || r.status >= 300)) {
+    return `status ${r.status}`;
+  }
+  if (r.hits === undefined || !Array.isArray(r.hits.hits)) return "no hits";
+  if (r.timed_out === true) return "timed out; its hits are partial";
+  const failed = r._shards?.failed;
+  if (typeof failed === "number" && failed > 0) {
+    return `${failed} shard(s) failed; its hits are partial: ${
+      describe(r._shards?.failures ?? [])
+    }`;
+  }
+  return null;
+}
+
 /** Ask the engine, for a backfill run; throw on an answer that holds an error. */
 async function msearch(
   s: Settled,
@@ -522,9 +556,8 @@ async function msearch(
     );
   }
   for (const r of responses) {
-    if (r.error !== undefined || r.hits === undefined) {
-      throw new Error(`_msearch: ${describe(r.error ?? "no hits")}`);
-    }
+    const failure = itemFailure(r);
+    if (failure !== null) throw new Error(`_msearch: ${failure}`);
   }
   return responses;
 }
@@ -682,9 +715,9 @@ function jobsOf(s: Settled, locators: string[]): Job[] {
 /**
  * Answer a batch of searches, each in its own slot: one `_msearch` and one
  * store read per round. A failure refuses the slots it touched and no
- * others: a failed `_msearch` every search still going, an error in one of
- * its responses that search alone, a failed store read the searches that
- * wanted rows. A slot is answered as soon as its search is done.
+ * others: a failed `_msearch` every search still going, a failed or
+ * partial response that search alone, a failed store read the searches
+ * that wanted rows. A slot is answered as soon as its search is done.
  */
 async function answer(s: Settled, jobs: Job[], slots: Slots): Promise<void> {
   const engine = `Elasticsearch (index ${s.index})`;
@@ -709,17 +742,21 @@ async function answer(s: Settled, jobs: Job[], slots: Slots): Promise<void> {
       slots.fail(live.map((job) => job.slot), "engine", engine, e);
       break;
     }
+    // Each response is its own search's: one that failed, is partial or
+    // cannot be read refuses that search alone, and the others go on.
     const exhausted = new Map<Job, boolean>();
     live.forEach((job, i) => {
       const r = responses[i];
-      if (r.error !== undefined || r.hits === undefined) {
-        slots.fail(
-          [job.slot],
-          "engine",
-          engine,
-          `_msearch: ${describe(r.error ?? "no hits")}`,
-        );
-      } else exhausted.set(job, job.take(r));
+      const failure = itemFailure(r);
+      if (failure !== null) {
+        slots.fail([job.slot], "engine", engine, `_msearch: ${failure}`);
+        return;
+      }
+      try {
+        exhausted.set(job, job.take(r));
+      } catch (e) {
+        slots.fail([job.slot], "engine", engine, `_msearch: ${describe(e)}`);
+      }
     });
     live = live.filter((job) => exhausted.has(job));
 

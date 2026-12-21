@@ -117,7 +117,7 @@ function sqlite() {
 const tableFor = (key: string) => "search_" + key.replace(/[^a-z0-9]/g, "_");
 
 const scanLayer = (below: ProtocolInterfaceNode, d: Interpreted) =>
-  searchable(below, { textOf: d.textOf, ordered: true });
+  searchable(below, { textOf: d.textOf, ordered: true, page: 256 });
 
 function ftsOptions(
   executor: SqliteExecutor,
@@ -128,6 +128,7 @@ function ftsOptions(
     textOf: d.textOf,
     scope: ["mutable://app/accounts/{account}/notes/"],
     table: tableFor(d.key),
+    deadlineMs: 30_000,
   };
 }
 
@@ -435,6 +436,7 @@ Deno.test("declaredSearch: a declared time answers x-order=recent, a page at a t
         textOf: d.textOf,
         timeOf: d.timeOf ?? undefined,
         ordered: true,
+        page: 256,
       }),
   });
   await node.receive(([
@@ -460,7 +462,7 @@ Deno.test("declaredSearch: a declared time answers x-order=recent, a page at a t
 
 Deno.test("declaredSearch: unnamed pass sends a bare search to the node behind", async () => {
   // Behind it, an older node that searches under its own text.
-  const older = searchable(await memoryNode(), { textOf: jsonText });
+  const older = searchable(await memoryNode(), { textOf: jsonText, page: 256 });
   const node = await declaredSearch(older, {
     declarations: [appB],
     decoders: {},
@@ -485,12 +487,13 @@ Deno.test("a search node that serves no declarations refuses one that names an i
   const { db, executor } = sqlite();
   provisionFtsSearch(executor, "plain", { prefixes: [] });
   const nodes: ProtocolInterfaceNode[] = [
-    searchable(inner, { textOf: jsonText }),
+    searchable(inner, { textOf: jsonText, page: 256 }),
     ftsSearch(inner, {
       executor,
       textOf: jsonText,
       scope: [NOTES],
       table: "plain",
+      deadlineMs: 30_000,
     }),
   ];
   for (const node of nodes) {
@@ -1043,6 +1046,7 @@ Deno.test("declaredSearch (fts5): declared while writes go on, refused while fil
         textOf: d.textOf,
         scope: [CORPUS_ROOT, "mutable://app/accounts/"],
         table: tableFor(d.key),
+        deadlineMs: 30_000,
       });
       // A node already serving another app's index.
       const node = await declaredSearch(records, {

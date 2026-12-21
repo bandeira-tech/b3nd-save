@@ -2,6 +2,39 @@
 
 ## Unreleased
 
+### Changed — search: the last defaults and unbounded waits
+
+- **`deadlineMs` is required on `ftsSearch`** (in `FtsSearchOptions`), as on
+  `elasticsearchSearch` and `neo4jSearch`, with the same refusals: searches
+  answered keep their answers, the rest are refused with `code: "deadline"`,
+  `waitingOn` `FTS5` or `the node behind`. The SQLite seam is synchronous and
+  offers no progress handler or interrupt, so the deadline is kept between
+  statements: the clock is read before each one and none starts past it, so a
+  read overruns by the statement in flight at most. The read of rows from the
+  node behind is cut at the deadline itself. A batch keeps what it found in
+  early rounds when a dense search is cut. `backfillFts` does not read it.
+  `Slots` (`deadline.ts`) gains `overdue()` and `expire(what)` for work a timer
+  cannot interrupt.
+- **`page` is required** on `searchable` (records asked of the node behind per
+  read) and `postingSearch` (keys asked per question), as it already was on
+  `elasticsearchSearch` and `neo4jSearch`. Both defaulted to 256; a missing or
+  meaningless `page` (not a whole number from 1) now throws when the node is
+  made.
+- **`neo4jSearch`'s `status()` is bounded by `deadlineMs`.** Its probe
+  (`RETURN 1`) had no deadline, so a stalled Neo4j hung every health check. Past
+  the deadline it answers `unhealthy`
+  (`Neo4j did not answer within the deadline of … ms`) and aborts the probe's
+  signal. `within(deadlineMs, work)` in `deadline.ts` is the bound.
+- **`elasticsearchSearch`: a failed `_msearch` response refuses its own search
+  only.** A response whose hits could not be read (a hit without its sort
+  values) threw the whole read; a response with partial hits (`timed_out`, or a
+  failed shard in `_shards`) was answered as if whole; a non-2xx `status` with
+  no `error` was read as hits. Each now refuses its own search (`engine`, the
+  reason in `message`) and the other searches of the `_msearch` answer or go on.
+  A request that fails as a whole still refuses every search it held.
+  `backfillElasticsearchSearch` throws on such a response.
+  `ElasticsearchSearchResponse` gains `status`, `timed_out` and `_shards`.
+
 ### Changed — search: batches share their work, fills read what they cover
 
 What the search arena measured: FTS5 answered an omnibar's batch locator by

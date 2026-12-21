@@ -549,6 +549,118 @@ Deno.test("elasticsearch search: an error in one search's response refuses that 
   assertEquals((answers[2][1] as Output[]).map(([uri]) => uri), [`${NOTES}1`]);
 });
 
+Deno.test("elasticsearch search: a failed, partial or unreadable response refuses its own search; the others in the _msearch answer", async () => {
+  const fake = fakeExecutor();
+  const { store, search } = await setup(fake, "t");
+  const records: Output[] = [
+    [`${NOTES}1`, { t: "ana bia cid dan eva fia" }],
+    [`${NOTES}2`, { t: "ana bia cid dan eva fia" }],
+  ];
+  await store.receive(asBytes(records));
+  await search.receive(asBytes(records));
+  const real = fake.msearch.bind(fake);
+  // Each search for a word below is failed its own way, in a response of
+  // its own; the searches for "ana" answer as the engine has them.
+  const failures: Record<string, (r: ElasticsearchSearchResponse) => unknown> =
+    {
+      bia: () => ({ status: 503 }),
+      cid: (r) => ({ ...r, timed_out: true }),
+      dan: (r) => ({
+        ...r,
+        _shards: { failed: 1, failures: [{ reason: "shard lost" }] },
+      }),
+      eva: () => ({ hits: { hits: [{ _id: "x" }] } }), // no sort values
+      fia: () => ({ status: 200 }), // no hits
+    };
+  let bodies = 0;
+  fake.msearch = async (index, asked, options) => {
+    bodies = asked.length;
+    const answers = await real(index, asked, options);
+    return answers.map((answer, i) => {
+      const word = Object.keys(failures).find((w) =>
+        JSON.stringify(asked[i]).includes(`"${w}"`)
+      );
+      return (word === undefined
+        ? answer
+        : failures[word](answer)) as ElasticsearchSearchResponse;
+    });
+  };
+  const locators = [
+    `${NOTES}{id}?search=ana`,
+    ...Object.keys(failures).map((w) => `${NOTES}{id}?search=${w}`),
+    `${NOTES}{id}?search=ana&format=records`,
+  ];
+  const answers = await search.read(locators);
+  // One _msearch held every search.
+  assertEquals(bodies, locators.length);
+  assertEquals(answers.map(([l]) => l), locators);
+  assertEquals(answers[0][1], [`${NOTES}1`, `${NOTES}2`]);
+  assertEquals(
+    (answers[locators.length - 1][1] as Output[]).map(([uri]) => uri),
+    [`${NOTES}1`, `${NOTES}2`],
+  );
+  const says = [
+    "status 503",
+    "timed out",
+    "shard lost",
+    "carries no uri",
+    "no hits",
+  ];
+  says.forEach((said, k) => {
+    const refused = refusalIn(answers[k + 1][1]);
+    assertEquals(refused.code, "engine");
+    assertEquals(refused.waitingOn, "Elasticsearch (index t)");
+    assert(refused.message.includes(said), refused.message);
+  });
+});
+
+Deno.test("elasticsearch search: a response that fails in a later round refuses its search alone; the others go on to their end", async () => {
+  const fake = fakeExecutor();
+  const { store, search } = await setup(fake, "t", jsonText, { page: 1 });
+  const records: Output[] = [1, 2, 3, 4].map((
+    i,
+  ) => [`${NOTES}${i}`, { t: "ana" }]);
+  await store.receive(asBytes(records));
+  await search.receive(asBytes(records));
+  const real = fake.msearch.bind(fake);
+  let round = 0;
+  fake.msearch = async (index, asked, options) => {
+    round++;
+    const answers = await real(index, asked, options);
+    // In the second round, the search for rows loses a shard.
+    return answers.map((answer, i) =>
+      round === 2 && i === asked.length - 1
+        ? { ...answer, _shards: { failed: 1 } }
+        : answer
+    );
+  };
+  const [[, uris], [, rows]] = await search.read([
+    `${NOTES}{id}?search=ana&limit=3`,
+    `${NOTES}{id}?search=ana&format=records&limit=3`,
+  ]);
+  assert(round > 2, `${round} rounds`);
+  assertEquals((uris as unknown[]).length, 4); // three, and the cursor slot
+  assertEquals(refusalIn(rows).code, "engine");
+  assert(refusalIn(rows).message.includes("shard(s) failed"));
+});
+
+Deno.test("elasticsearch search: a backfill refuses a partial answer of the index", async () => {
+  const fake = fakeExecutor();
+  const { store, options } = await setup(fake, "t");
+  await store.receive(asBytes([[`${NOTES}1`, { t: "ana" }]]));
+  const real = fake.msearch.bind(fake);
+  fake.msearch = async (index, asked, opts) =>
+    (await real(index, asked, opts)).map((answer) => ({
+      ...answer,
+      _shards: { failed: 1 },
+    }));
+  await assertRejects(
+    () => backfillElasticsearchSearch(store, options, { prefix: NOTES }),
+    Error,
+    "shard(s) failed",
+  );
+});
+
 Deno.test("elasticsearch search: a store that stalls for rows refuses the searches that want rows; the searches for URIs answer", async () => {
   const fake = fakeExecutor();
   const { store, search } = await setup(fake, "t", jsonText, {

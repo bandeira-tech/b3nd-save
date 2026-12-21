@@ -49,7 +49,7 @@ const records = new SaveClient(mapToBytes, BYTES_ENTITY, store);
 const node = searchable(records, {
   textOf: jsonText, // the protocol's TextOf; see PROTOCOLS.md
   ordered: true, // the memory store lists in code-point order
-  page: 256, // records asked of the store per read (the default)
+  page: 256, // records asked of the store per read: required, no default
 });
 
 const [[, uris]] = await node.read([
@@ -118,6 +118,9 @@ const options: FtsSearchOptions = {
   // What is indexed, and what may be searched: prefixes, or templates whose
   // holes are whole segments.
   scope: ["mutable://app/orgs/{org}/{account}/notes/"],
+  // The most a read may take; kept between statements (see "A stalled
+  // engine"). backfillFts does not read it.
+  deadlineMs: 2_000,
 };
 const records = new SaveClient(mapToBytes, BYTES_ENTITY, store);
 const node = ftsSearch(records, options);
@@ -317,7 +320,7 @@ const layout: PostingLayout = {
   words: true, // a list per whole word
 };
 const writer = indexing(records, { ...layout, textOf: jsonText });
-const reader = postingSearch(records, { ...layout, keys: nodeKeys });
+const reader = postingSearch(records, { ...layout, keys: nodeKeys, page: 256 });
 
 await writer.receive([
   ["mutable://app/accounts/ana/notes/1", new TextEncoder().encode('"dentist"')],
@@ -329,6 +332,8 @@ const [[, uris]] = await reader.read([
 
 - Writes go through `indexing`, reads through `postingSearch`. A search
   `postingSearch` does not cover passes to the node behind, which refuses it.
+- `page` is required: the most keys `postingSearch` asks the node behind for in
+  one question (the measures here ran 256). It has no default.
 - With `heads: []` and `words: true`, a six-word note writes about 7 outputs.
   Adding heads `[1, 2, 3]` makes short prefixes cheap and a save about 22
   outputs. Each output is a store row.
@@ -748,20 +753,30 @@ A failure is refused the same way, in the slots it touched and no others
   or stall while the other answers. A search for URIs is answered as soon as the
   graph has answered it; a store that stalls or fails holds back only the
   searches for rows.
-- **Elasticsearch**: one `_msearch` per round carries every search, so a failed
-  or stalled `_msearch` refuses every search still going; an error in one of its
-  responses (a shard refusing one query) refuses that search alone. Searches for
-  URIs are answered before the round's store read.
+- **Elasticsearch**: one `_msearch` per round carries every search. Each of its
+  responses is its own search's: one that fails refuses that search alone
+  (`engine`), and the others answer or go on to their next round. A response
+  fails when it holds an error, a status other than 2xx, no hits, hits that
+  cannot be read, or partial hits (`timed_out`, or `_shards.failed` above 0: a
+  page missing a shard's records would be a wrong answer). An `_msearch` that
+  fails or stalls as a whole (its request rejected, or answered with another
+  number of responses) refuses every search still going: the executor does not
+  say which search, if any, made the request fail. Searches for URIs are
+  answered before the round's store read. A backfill throws on a failed or
+  partial response: it takes out what the index holds and the store does not, so
+  it must see all the index holds.
 - **`declaredSearch`**: each index's layer is read apart, so one index's engine
   failing, or stalling past its node's deadline, leaves the other indexes'
   answers and the plain reads as they are. A layer that throws (an operator's
   own node) has its searches refused (`engine`, waiting on `the index layer`),
   unless what it threw says the caller's locator is wrong (`INVALID_URI`): that
   throws the read.
-- **FTS5, postings, scan**: a search the engine (`FTS5`) or the node behind
-  fails is refused in its slot. Postings ask the node behind for every search of
-  a read at once, so a failure of that one read refuses each of them; a plain
-  locator beside them is read apart, and its failure throws.
+- **FTS5**: a search the engine (`FTS5`) or the node behind fails is refused in
+  its slot.
+- **Postings, scan**: a search the node behind fails is refused in its slot.
+  Postings ask the node behind for every search of a read at once, so a failure
+  of that one read refuses each of them; a plain locator beside them is read
+  apart, and its failure throws.
 
 Choose `deadlineMs` from what the caller waits. An omnibar that sends a read per
 keystroke and drops answers older than the last keystroke wants a deadline under
@@ -769,13 +784,44 @@ its own patience, well above the engine's p95 (the omnibar measures put every
 engine under 50 ms p95 at 50 locators on the small fixture, and Neo4j at up to 1
 s p50 on the large one; see [`README.md`](README.md#omnibar)).
 
+`status()` is bounded the same way. `neo4jSearch` probes the graph (`RETURN 1`)
+under its `deadlineMs`: a graph that does not answer in time is reported
+`unhealthy` (`Neo4j did not answer within the deadline of … ms`) and the probe
+is handed an aborted signal, so a health check on a paused Neo4j returns instead
+of hanging. `elasticsearchSearch`'s `status()` asks the engine nothing.
+
 A node that cannot be reached at all still throws: its transport failed, and
 there is no slot to answer in. A rig that routes one `read` to several nodes
 fails the batch when any of them throws (`Rig.read` waits on every route with
 `Promise.all`); see [`PROTOCOLS.md`](PROTOCOLS.md#behind-a-rig).
 
-FTS5, postings and scan have no deadline: they answer in the process, from the
-database beside it, and a stalled SQLite stalls the process, not a request.
+### FTS5 and the deadline
+
+`ftsSearch` takes a required `deadlineMs` too, with the same refusals: searches
+answered keep their answers, the rest are refused with `code: "deadline"`,
+`waitingOn` `FTS5` (a statement) or `the node behind` (the read of rows). What
+differs is how finely it is kept. `SqliteExecutor.query` is synchronous and
+takes no signal, and neither `@db/sqlite` nor a Durable Object's
+`ctx.storage.sql` offers a progress handler or an interrupt through it, so no
+timer fires while a statement runs. The clock is read before every statement
+instead, and past the deadline none is started:
+
+- the read overruns its deadline by the statement in flight at most. Rounds
+  double, so a round's statement can cost as much as every round before it. One
+  statement measured up to tens of milliseconds (a prefix merged in memory: 12
+  to 46 ms over 200,000 records, see `fts5.ts`); an index far larger, or a
+  machine far slower, overruns by more;
+- the read of rows from the node behind is awaited, and is cut at the deadline
+  itself, as on the other nodes;
+- a search done before the deadline keeps its answer: in a batch, a search
+  answered in an early round (a rare word) is kept while a dense one is cut, and
+  ranked searches, asked one after another, keep those already scored;
+- the first read of a node asks once whether the database compares by code
+  point, before the clock starts.
+
+`backfillFts` and `receive` have no deadline; they write, and are bounded by
+`budget` and the batch given. Postings and scan take no deadline yet (see
+[Not covered yet](#not-covered-yet)).
 
 ## Where the index lives
 
@@ -843,6 +889,11 @@ wants a miss and a wall to read alike maps its own refusals to an empty answer.
 
 ## Not covered yet
 
+- A deadline on postings and scan: they wait on the node behind only, and take
+  no `deadlineMs`.
+- A statement of FTS5 cannot be stopped once started: the seam to SQLite is
+  synchronous and offers no progress handler or interrupt, so the deadline is
+  kept between statements.
 - A route that cannot be reached, behind a rig. `Rig.read` rejects the whole
   read when one route's node throws; settling each route apart is a change to
   b3nd-core (see [`PROTOCOLS.md`](PROTOCOLS.md#behind-a-rig)).
