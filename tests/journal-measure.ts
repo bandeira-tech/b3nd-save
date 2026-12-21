@@ -161,6 +161,7 @@ async function measure(n: number) {
       textOf: jsonText,
       scope: [APP],
       table: "t_search",
+      deadlineMs: 5_000,
     };
     const common = () => {
       let runs = 0;

@@ -1021,7 +1021,13 @@ function fts5JournalRig(retain: number): MakeRig {
         nudge: null,
       }),
     );
-    const options = { executor, textOf, scope: [APP], table: "t_search" };
+    const options = {
+      executor,
+      textOf,
+      scope: [APP],
+      table: "t_search",
+      deadlineMs: 5_000,
+    };
     return {
       store: writers[0],
       search: ftsSearch(reader, options),
@@ -1065,7 +1071,7 @@ function postingsJournalRig(retain: number): MakeRig {
     const options = { ...BY_ORG, textOf };
     return {
       store: writers[0],
-      search: postingSearch(reader, { ...BY_ORG, keys: nodeKeys }),
+      search: postingSearch(reader, { ...BY_ORG, keys: nodeKeys, page: 256 }),
       lanes: ["acme", "beta", "c"].map((org) => {
         const prefix = `mutable://app/orgs/${org}/`;
         return {
