@@ -1,10 +1,11 @@
 /// <reference lib="deno.ns" />
 /**
- * The two parts of search a client and a door hold without the rest:
- * `./search/text` (the one definition of a match) and `./search/door`
- * (what a door reads off a locator). What they reach, by walking the
- * module graph; the definition, by the vectors the conformance check
- * draws from; and `matchRanges`, against the definition itself.
+ * The three parts of search a client and a door hold without the rest:
+ * `./search/text` (the one definition of a match), `./search/door` (what
+ * a door reads off a locator) and `./search/refusal` (what a search slot
+ * holds when it was refused). What they reach, by walking the module
+ * graph; the definition, by the vectors the conformance check draws from;
+ * and `matchRanges`, against the definition itself.
  */
 
 import { assert, assertEquals, assertThrows } from "@std/assert";
@@ -33,6 +34,12 @@ import {
   parseIndexKey,
   withIndex,
 } from "./door.ts";
+import {
+  isSearchRefusal,
+  SEARCH_REFUSAL_CODES,
+  searchRefusal,
+} from "./refusal.ts";
+import * as search from "./mod.ts";
 import { VOCABULARY } from "./conformance.ts";
 import * as locator from "./locator.ts";
 import * as declared from "./declared.ts";
@@ -133,6 +140,12 @@ Deno.test("light exports - ./search/door reaches door.ts and text.ts and nothing
   await runsAnywhere(files);
 });
 
+Deno.test("light exports - ./search/refusal reaches refusal.ts and nothing else", async () => {
+  const files = await reached("./search/refusal");
+  assertEquals(files, ["src/search/refusal.ts"]);
+  await runsAnywhere(files);
+});
+
 Deno.test("light exports - the whole of ./search does reach a store, so the walk would see one", async () => {
   const files = await reached("./search");
   assert(files.includes("src/sqlite/store.ts"), files.join("\n"));
@@ -149,6 +162,9 @@ Deno.test("light exports - they are the functions the nodes call, not copies", (
   assertEquals(rank.relevance, relevance);
   assertEquals(rank.RELEVANCE_WHOLE, RELEVANCE_WHOLE);
   assertEquals(rank.RELEVANCE_WORDS, RELEVANCE_WORDS);
+  assertEquals(search.isSearchRefusal, isSearchRefusal);
+  assertEquals(search.searchRefusal, searchRefusal);
+  assertEquals(search.SEARCH_REFUSAL_CODES, SEARCH_REFUSAL_CODES);
 });
 
 // ── The definition, by its vectors ──────────────────────────────────
@@ -683,5 +699,45 @@ Deno.test("door export - name@version, read or refused", () => {
       "name@version",
     );
     assertEquals(refused.code, "INVALID_URI", wrong);
+  }
+});
+
+// ── The refusal ─────────────────────────────────────────────────────
+
+Deno.test("refusal export - a slot is told apart, a refusal is built, and the codes are the contract's", () => {
+  assertEquals([...SEARCH_REFUSAL_CODES], [
+    "deadline",
+    "engine",
+    "store",
+    "unserved",
+    "filling",
+    "spent",
+  ]);
+  for (const code of SEARCH_REFUSAL_CODES) {
+    const refusal = searchRefusal(code, "why");
+    assertEquals(refusal, { refused: { code, message: "why" } });
+    assert(isSearchRefusal(refusal), code);
+    // As it comes back off a wire.
+    assert(isSearchRefusal(JSON.parse(JSON.stringify(refusal))), code);
+  }
+  assertEquals(searchRefusal("deadline", "late", "the store"), {
+    refused: { code: "deadline", message: "late", waitingOn: "the store" },
+  });
+  // A search's answer is always an array, and never a refusal.
+  for (
+    const answer of [
+      [],
+      ["mutable://app/notes/1"],
+      [["mutable://app/notes/{id}?search=dent&limit=1", { next: null }]],
+      null,
+      undefined,
+      "refused",
+      { refused: null },
+      { refused: { code: "other", message: "why" } },
+      { refused: { code: "engine" } },
+      { refused: { code: "engine", message: "why", waitingOn: 3 } },
+    ]
+  ) {
+    assert(!isSearchRefusal(answer), JSON.stringify(answer));
   }
 });

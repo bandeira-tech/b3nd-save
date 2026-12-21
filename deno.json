@@ -25,6 +25,7 @@
     "./search": "./src/search/mod.ts",
     "./search/text": "./src/search/text.ts",
     "./search/door": "./src/search/door.ts",
+    "./search/refusal": "./src/search/refusal.ts",
     "./fs": "./src/fs/mod.ts",
     "./ipfs": "./src/ipfs/mod.ts",
     "./s3": "./src/s3/mod.ts",
@@ -36,7 +37,7 @@
   "exclude": [".claude/"],
   "tasks": {
     "test": "deno test --allow-all --ignore=.claude/,src/postgres/integration.test.ts,src/mongo/integration.test.ts,src/sqlite/integration.test.ts,src/fs/integration.test.ts,src/ipfs/integration.test.ts,src/s3/integration.test.ts,src/elasticsearch/integration.test.ts,src/indexeddb/integration.test.ts,src/localstorage/integration.test.ts",
-    "check": "deno check src/mod.ts src/clients/mod.ts src/entity.ts src/entity-store.ts src/errors.ts src/payload.ts src/read.ts src/dispatch.ts src/url.ts src/glob.ts src/walk-via-ls.ts src/journal.ts src/observe/mod.ts src/observe/conformance.ts src/memory/mod.ts src/postgres/mod.ts src/mongo/mod.ts src/sqlite/mod.ts src/fs/mod.ts src/ipfs/mod.ts src/s3/mod.ts src/elasticsearch/mod.ts src/localstorage/mod.ts src/indexeddb/mod.ts src/search/mod.ts src/search/text.ts src/search/door.ts src/durable/mod.ts tests/durable/workerd.ts tests/search-es-measure.ts tests/search-neo4j-measure.ts tests/postings-measure.ts tests/search-omnibar-measure.ts tests/journal-measure.ts tests/observe-measure.ts tests/helpers/observe-writer.ts tests/search-fill-measure.ts",
+    "check": "deno check src/mod.ts src/clients/mod.ts src/entity.ts src/entity-store.ts src/errors.ts src/payload.ts src/read.ts src/dispatch.ts src/url.ts src/glob.ts src/walk-via-ls.ts src/journal.ts src/observe/mod.ts src/observe/conformance.ts src/memory/mod.ts src/postgres/mod.ts src/mongo/mod.ts src/sqlite/mod.ts src/fs/mod.ts src/ipfs/mod.ts src/s3/mod.ts src/elasticsearch/mod.ts src/localstorage/mod.ts src/indexeddb/mod.ts src/search/mod.ts src/search/text.ts src/search/door.ts src/search/refusal.ts src/durable/mod.ts tests/durable/workerd.ts tests/search-es-measure.ts tests/search-neo4j-measure.ts tests/postings-measure.ts tests/search-omnibar-measure.ts tests/journal-measure.ts tests/observe-measure.ts tests/helpers/observe-writer.ts tests/search-fill-measure.ts",
     "test:integration:postgres": "deno test --allow-all src/postgres/integration.test.ts",
     "test:integration:mongo": "deno test --allow-all src/mongo/integration.test.ts",
     "test:integration:sqlite": "deno test --allow-all src/sqlite/integration.test.ts",

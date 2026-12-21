@@ -41,6 +41,12 @@
  * is called. No engine here emits it (`EngineRefusalCode` leaves it out),
  * and it is never a wall: it says what the service will do for this asker
  * now, nothing about who may see what. See `PROTOCOLS.md`.
+ *
+ * This module imports nothing: no store, nothing of Deno or Node, so a
+ * client that reads a search slot and a door that answers `spent` hold it
+ * without the code that answers a search. It is also
+ * `@bandeira-tech/b3nd-save/search/refusal`; `light.test.ts` holds it to
+ * that. `./search` exports the same functions still.
  */
 
 /** Why a search was refused. */
