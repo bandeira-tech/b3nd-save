@@ -414,8 +414,8 @@ export async function declaredSearch(
   /**
    * Refuse a layer that does not answer `x-order=recent` for a declaration
    * that names a time (see "A time, and `x-order=recent`"). The layer is
-   * asked once: every record the declaration covers is under its first
-   * cover's literal prefix, so the search starts there.
+   * asked once, for one URI and no rows: the search starts at the literal
+   * prefix of the declaration's first cover.
    */
   async function agreed(
     declared: Interpreted,
@@ -425,7 +425,7 @@ export async function declaredSearch(
     const literal = literalScope(declared.declaration.covers[0]);
     const probe = `${
       literal.slice(0, literal.lastIndexOf("/") + 1)
-    }**?fn=find&search=a&${ORDER_PARAM}=recent&limit=1`;
+    }**?fn=find&format=uris&search=a&${ORDER_PARAM}=recent&limit=1`;
     try {
       await node.read([probe]);
     } catch (e) {
