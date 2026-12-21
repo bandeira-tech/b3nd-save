@@ -16,8 +16,8 @@ and `fts5vocab(…, 'row')` over it. The tokenizer folds `ã`, `ç`, `é`, `ï` 
 is found by `sao*`, `coração` by `corac*`), prefix queries and contentless
 deletes work, and `searchConformance` passes in the object (below). Also seen
 there: `sqlite_version()` and `PRAGMA compile_options` are not authorized; a
-statement may bind at most 100 values; a `LIKE` pattern longer than about 50
-bytes is refused.
+statement may bind at most 100 values; a `LIKE` pattern longer than 50 bytes is
+refused; a compound `SELECT` of more than 5 terms is refused.
 
 **In production, Cloudflare's documentation says so, and nothing here has
 checked it.** The SQL storage API page lists "FTS5 module for full-text search
@@ -145,7 +145,8 @@ SELECT id, uri, words FROM "{index}_docs" WHERE uri >=|> ? AND uri <|<= ?  -- a 
 ```
 
 Index, searched (`{q}`, `{id}` and `{n}` are numbers written into the text; one
-`SELECT * FROM (…)` per locator, joined by `UNION ALL`, 40 at most):
+`SELECT * FROM (…)` per locator, joined by `UNION ALL`, `batch` of them at most:
+5 in a Durable Object):
 
 ```sql
 SELECT term, doc FROM "{index}_vocab" WHERE term >= ? AND term < ? LIMIT ?
@@ -182,6 +183,58 @@ INSERT INTO "{index}_follow" (id, position) VALUES (1, ?) ON CONFLICT (id) DO UP
 SELECT 1
 SELECT name FROM sqlite_master WHERE type='table' AND substr(name, 1, length(?)) = ?
 ```
+
+## A batch that fits the engine
+
+A Durable Object's SQLite takes at most 5 terms in a compound `SELECT`, and
+refuses a statement of more whole ("too many terms in compound SELECT"). The
+suite asks the engine it runs on, as it does for the `LIKE` cap. SQLite as it
+ships takes 500.
+
+`ftsSearch` answers a batch of searches with one `SELECT` per locator joined by
+`UNION ALL`, and joined 40. So inside a Durable Object every read of more than 5
+locators ran a statement the engine refused, and then, as it does for any shared
+statement that fails, asked each search alone. The answers were right. The read
+paid one refused statement and two statements per locator and round, where five
+locators cost two, and nothing said so: the meter is not told of a statement
+that fails.
+
+Now `FtsSearchOptions.batch` is required, with no default: the most searches one
+statement asks about, 1 to 40. A read of more runs more statements a round,
+never one the engine refuses. `ftsSearch` asks the database once, when it is
+mounted, for a compound of `batch` terms, and throws if that is refused, so a
+wrong `batch` is a failed mount and not a slow node. `durableSearchNode` sets it
+to `DURABLE_COMPOUND_SELECT` (5) itself. `cost` counts `statementsRefused` for
+each read: above 0, something is failing.
+
+Why a knob on the options, and not a limit the executor declares: the cap is the
+engine's, but the executor seam is written by whoever owns the database and is
+asked for two functions and no more. A limit there would have to be optional,
+and an optional limit is a default (the one that failed here). A required knob
+has every mount say it, and the mount checks it against the database.
+
+One read of `dent` over 1 to 40 folders of 30 records, `limit=5`, URIs, no
+prefix lists, in `workerd` (`/conformance/batch`): the index's statements, those
+refused among them, and the rows they read. Rows are the same; with
+`format=records` the store adds one statement and one row per record of a page
+on both sides.
+
+| locators | statements before | of them refused | statements after | rows read |
+| -------- | ----------------- | --------------- | ---------------- | --------- |
+| 1        | 3                 | 0               | 3                | 30        |
+| 5        | 3                 | 0               | 3                | 146       |
+| 6        | 14                | 1               | 5                | 175       |
+| 20       | 42                | 1               | 9                | 581       |
+| 40       | 82                | 1               | 17               | 1,161     |
+
+The other statements were checked for the same cap: none is a compound. The
+journal's entries go in as one `INSERT … VALUES (…), (…)` and its trims as one
+`DELETE … IN (…)`, which the engine takes at 50 rows and 90 values (the suite
+asks); the scoped fill and the vocabulary read are single `SELECT`s. Every check
+in the `workerd` suite (search and observe conformance, the fills, the journal,
+long addresses, the reads above at 6, 20 and 40 locators) now runs over a
+storage that records each statement the engine refuses, and asserts there are
+none.
 
 ## The adapter
 
@@ -344,35 +397,37 @@ One letter reads 35 to 47 % fewer rows, four letters 6 to 14 % fewer. Two
 letters are where they were: 7 to 10 % fewer at 1×, within 2 % either way at 5×.
 By keystroke, 20 places at 5×, no prefix lists:
 
-| typed                                | rows read, before → after | statements, before → after |
-| ------------------------------------ | ------------------------- | -------------------------- |
-| `s`, `h`, `b` (most records in each) | 1,711 → 711               | 141 → 141                  |
-| `K` (a name's first letter)          | 2,831 → 2,211             | 155 → 185                  |
-| `st`                                 | 1,711 → 711               | 141 → 141                  |
-| `Ko`                                 | 9,231 → 9,231             | 207 → 257                  |
-| `hu`                                 | 8,431 → 8,751             | 203 → 253                  |
-| `ba`                                 | 5,871 → 5,991             | 185 → 233                  |
-| `stu`                                | 1,711 → 1,131             | 141 → 155                  |
-| `Koun`                               | 5,488 → 5,128             | 201 → 241                  |
-| `bark`                               | 9,892 → 9,039             | 216 → 265                  |
-| `husr` (rare)                        | 138 → 156                 | 67 → 69                    |
+| typed                                | rows read, before → after |
+| ------------------------------------ | ------------------------- |
+| `s`, `h`, `b` (most records in each) | 1,711 → 711               |
+| `K` (a name's first letter)          | 2,831 → 2,211             |
+| `st`                                 | 1,711 → 711               |
+| `Ko`                                 | 9,231 → 9,231             |
+| `hu`                                 | 8,431 → 8,751             |
+| `ba`                                 | 5,871 → 5,991             |
+| `stu`                                | 1,711 → 1,131             |
+| `Koun`                               | 5,488 → 5,128             |
+| `bark`                               | 9,892 → 9,039             |
+| `husr` (rare)                        | 138 → 156                 |
 
 What it does not do:
 
 - **Two letters.** `Ko` matches about 90 of a place's 2,000 records, on average.
   The engine must hand all of them back before it can say which five come first,
   and until it has, the walk goes on beside it; each side reads what it reads
-  whatever size it began at. Starting smaller only adds rounds: 50 more
-  statements for the same rows. What would help is knowing how many records hold
-  the word before choosing a side, which the index's vocabulary could say for
-  the whole index (not for one place); that is not built.
+  whatever size it began at. Starting smaller only adds rounds, for the same
+  rows. What would help is knowing how many records hold the word before
+  choosing a side, which the index's vocabulary could say for the whole index
+  (not for one place); that is not built.
 - **A word with 6 to 15 records in a place** (`husr`): the engine used to be
   done in a first round of 16, and now asks twice and walks 18 records
   meanwhile.
 - **A search with no `limit`** starts at 16 candidates, as before.
 
-The statements counted include the store's, one per record of a page (100 for
-twenty places of five rows).
+These keystrokes run 109 to 135 statements each: 100 are the store's, one per
+record of a page, and the index's are 9 for a word most records hold (`s`) and
+35 for `Ko`, two a round for every five places
+([A batch that fits the engine](#a-batch-that-fits-the-engine)).
 
 `rowsRead` counts rows that come out of a statement, the FTS5 table's included,
 and not FTS5's reads of its own segments: a `count(*)` over 20,000 matches read

@@ -514,6 +514,7 @@ for (
     scope: [ORG],
     table,
     deadlineMs: 60_000,
+    batch: 40,
     cost: null,
   });
   // Indexed as `receive` would: the store already holds the records, so

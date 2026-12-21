@@ -11,6 +11,7 @@
  *       scope: ["mutable://app/orgs/"],
  *       table: "notes_search",
  *       deadlineMs: 2_000,
+ *       batch: 40,
  *       cost: null,
  *     });
  *     await node.read(["mutable://app/orgs/acme/{account}/notes/{id}?search=dent&limit=20"]);
@@ -142,8 +143,14 @@
  *
  * Every locator of the batch then goes the way above, each with its own
  * limit and cursor, and each round of the batch is one statement for the
- * engine's side of every locator still going and one for the walks (a
- * `UNION ALL` of one `SELECT` per locator, bound by `BATCH_STATEMENT`).
+ * engine's side of every locator still going and one for the walks: a
+ * `UNION ALL` of one `SELECT` per locator, `batch` of them at most to a
+ * statement. `batch` is the caller's, with no default, because the most
+ * terms a compound `SELECT` may hold is the engine's own: 500 in SQLite
+ * as it ships, 5 in a Durable Object. A statement over the cap is refused
+ * whole, so a node whose `batch` its database does not take is refused at
+ * mount (it asks once, with a compound of that many terms), and never
+ * left to find out read by read.
  * The rows of every page are read from the node behind in one `read`.
  *
  * ## Ranked
@@ -332,7 +339,8 @@ export const EXPANSION = 32;
 const MERGE_PER_WORD = 64;
 
 /**
- * The most locators one statement asks about. Each takes one or two bound
+ * The most locators one statement may ask about, whatever the engine: the
+ * upper end of `FtsSearchOptions.batch`. Each takes one or two bound
  * values, under the 100 a statement may bind on D1 and Durable Objects.
  */
 export const BATCH_STATEMENT = 40;
@@ -623,6 +631,17 @@ export interface FtsSearchOptions {
    */
   deadlineMs: number;
   /**
+   * The most searches one statement asks about: a compound `SELECT` of one
+   * term per search. Required, from 1 to `BATCH_STATEMENT` (40); there is
+   * no default, because the cap is the engine's. SQLite as it ships takes
+   * 500 terms, a Durable Object 5, and a statement over the cap is
+   * refused whole. A read of more searches than this runs more statements
+   * a round, never one the engine refuses. `ftsSearch` asks the database
+   * once, at mount, for a compound of `batch` terms, and throws when it is
+   * refused. `backfillFts` does not read it.
+   */
+  batch: number;
+  /**
    * Told what each read of `ftsSearch` cost: its statements, the rows they
    * drained, read and wrote, the rows answered, by search where that is
    * exact (`./cost.ts`). Required: `null` tells nobody. It is called once
@@ -849,6 +868,42 @@ interface Job {
   done: string[] | null;
 }
 
+/**
+ * `batch` as given, once the database has taken a compound `SELECT` of
+ * that many terms. Throws on a `batch` that is none, and on one the
+ * database refuses: a batch over the engine's cap would have every read
+ * of that many searches run a statement that fails.
+ */
+function checkBatch(executor: SqliteExecutor, batch: unknown): number {
+  if (
+    typeof batch !== "number" || !Number.isInteger(batch) || batch < 1 ||
+    batch > BATCH_STATEMENT
+  ) {
+    throw new Error(
+      `ftsSearch: batch is required: the most searches one statement asks about, a whole number from 1 to ${BATCH_STATEMENT}, within what the database takes as terms of a compound SELECT (a Durable Object: 5); got ${
+        String(batch)
+      }`,
+    );
+  }
+  if (batch > 1) {
+    try {
+      executor.query(
+        Array.from({ length: batch }, () => "SELECT 1 AS n").join(
+          " UNION ALL ",
+        ),
+        [],
+      );
+    } catch (e) {
+      throw new Error(
+        `ftsSearch: batch is ${batch}, and this database refuses a compound SELECT of ${batch} terms (${
+          e instanceof Error ? e.message : String(e)
+        }); give the most it takes (a Durable Object: 5)`,
+      );
+    }
+  }
+  return batch;
+}
+
 /** Wrap a node so it also answers `?search=` locators from an FTS5 index. */
 export function ftsSearch(
   inner: ProtocolInterfaceNode,
@@ -877,6 +932,7 @@ export function gatedFtsSearch(
   const { executor, scope, t, covers, changeFor, apply, ordersByCodePoint } =
     index;
   const { prefixSizes } = readVocabulary(executor, t, "ftsSearch");
+  const batch = checkBatch(executor, options.batch);
 
   /**
    * What each search word of a batch is asked as, looked up once for the
@@ -986,9 +1042,9 @@ export function gatedFtsSearch(
   }
 
   /**
-   * Run one `SELECT` per job as few statements as `BATCH_STATEMENT`
-   * allows, and hand back each job's rows. Each part selects its job's
-   * index first, as `q`.
+   * Run one `SELECT` per job, `batch` of them to a statement, and hand
+   * back each job's rows. Each part selects its job's index first, as
+   * `q`.
    */
   function union<R>(
     jobs: Job[],
@@ -996,8 +1052,8 @@ export function gatedFtsSearch(
     ask: Asking,
   ): Map<Job, R[]> {
     const out = new Map<Job, R[]>(jobs.map((job) => [job, []]));
-    for (let at = 0; at < jobs.length; at += BATCH_STATEMENT) {
-      const chunk = jobs.slice(at, at + BATCH_STATEMENT);
+    for (let at = 0; at < jobs.length; at += batch) {
+      const chunk = jobs.slice(at, at + batch);
       const parts = chunk.map((job, q) => part(job, q));
       const rows = ask.query(
         parts.map((p) => `SELECT * FROM (${p.sql})`).join(" UNION ALL "),

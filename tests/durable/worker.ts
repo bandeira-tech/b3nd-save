@@ -50,11 +50,57 @@ const changeOf = ([, payload]) => JSON.parse(decoder.decode(payload)).uri;
 
 let made = 0;
 
-/** A node over fresh tables of this object's database. */
-function fresh(ctx, textOf, prefixes, poll) {
+/**
+ * An object's storage, keeping every statement the engine refuses: at
+ * `exec`, or later, when its rows are read. A check hands `refused` back
+ * with its report, and the suite asserts it is empty: a statement the
+ * engine will not take is never part of how anything here ordinarily
+ * runs.
+ */
+function watched(ctx) {
+  const refused = [];
+  const fail = (query, e) => {
+    refused.push(`${String(e?.message ?? e)}: ${query.slice(0, 120)}`);
+    throw e;
+  };
+  return {
+    refused,
+    storage: {
+      sql: {
+        exec(query, ...bindings) {
+          let cursor;
+          try {
+            cursor = ctx.storage.sql.exec(query, ...bindings);
+          } catch (e) {
+            fail(query, e);
+          }
+          return {
+            toArray() {
+              try {
+                return cursor.toArray();
+              } catch (e) {
+                fail(query, e);
+              }
+            },
+            get rowsRead() {
+              return cursor.rowsRead;
+            },
+            get rowsWritten() {
+              return cursor.rowsWritten;
+            },
+          };
+        },
+      },
+      transactionSync: (fn) => ctx.storage.transactionSync(fn),
+    },
+  };
+}
+
+/** A node over fresh tables of `storage`. */
+function fresh(storage, textOf, prefixes, poll) {
   const n = ++made;
   return durableSearchNode({
-    storage: ctx.storage,
+    storage,
     meter: null,
     cost: null,
     table: `c${n}`,
@@ -91,9 +137,10 @@ async function put(node, changes) {
 export class Conformance extends DurableObject {
   async search({ seed, prefixes }) {
     const nodes = [];
+    const { storage, refused } = watched(this.ctx);
     try {
       const report = await searchConformance(async (textOf) => {
-        const d = await fresh(this.ctx, textOf, prefixes, 5);
+        const d = await fresh(storage, textOf, prefixes, 5);
         nodes.push(d);
         return {
           // The node keeps bytes: values are written as JSON, as the
@@ -116,7 +163,7 @@ export class Conformance extends DurableObject {
           },
         };
       }, { seed, globs: true, orders: ["relevance"] });
-      return { ok: true, ...report };
+      return { ok: true, ...report, refused };
     } catch (e) {
       return { ok: false, error: String(e?.stack ?? e) };
     } finally {
@@ -126,11 +173,12 @@ export class Conformance extends DurableObject {
 
   async observe({ seed, rounds, uris, retain }) {
     let d;
+    const { storage, refused } = watched(this.ctx);
     try {
       const report = await observeConformance(async () => {
         const n = ++made;
         d = await durableSearchNode({
-          storage: this.ctx.storage,
+          storage,
           meter: null,
           cost: null,
           table: `o${n}`,
@@ -163,7 +211,7 @@ export class Conformance extends DurableObject {
           stepMs: 10_000,
         };
       }, { seed, rounds, uris });
-      return { ok: true, ...report };
+      return { ok: true, ...report, refused };
     } catch (e) {
       return { ok: false, error: String(e?.stack ?? e) };
     } finally {
@@ -180,10 +228,11 @@ export class Conformance extends DurableObject {
     const n = ++made;
     const metered = { rowsRead: 0, rowsWritten: 0, statements: 0 };
     const told = [];
+    const { storage, refused } = watched(this.ctx);
     let d;
     try {
       d = await durableSearchNode({
-        storage: this.ctx.storage,
+        storage,
         meter: (c) => {
           metered.rowsRead += c.rowsRead;
           metered.rowsWritten += c.rowsWritten;
@@ -248,7 +297,7 @@ export class Conformance extends DurableObject {
           cost: told[0],
         });
       }
-      return { ok: true, reads: out };
+      return { ok: true, reads: out, refused };
     } catch (e) {
       return { ok: false, error: String(e?.stack ?? e) };
     } finally {
@@ -276,14 +325,142 @@ export class Conformance extends DurableObject {
       return n;
     };
     const like = most("LIKE");
-    return { like, glob: most("GLOB"), refusal: refused("LIKE", like + 1) };
+    // The most terms a compound SELECT may hold.
+    const compound = (n) => {
+      try {
+        sql.exec(
+          Array.from({ length: n }, () => "SELECT 1 AS n").join(
+            " UNION ALL ",
+          ),
+        ).toArray();
+        return null;
+      } catch (e) {
+        return String(e?.message ?? e);
+      }
+    };
+    let terms = 1;
+    while (terms < 1000 && compound(terms + 1) === null) terms++;
+    // A VALUES of many rows, and an IN of many values, are not compounds.
+    const many = (text) => {
+      try {
+        sql.exec(text).toArray();
+        return null;
+      } catch (e) {
+        return String(e?.message ?? e);
+      }
+    };
+    return {
+      like,
+      glob: most("GLOB"),
+      refusal: refused("LIKE", like + 1),
+      compound: terms,
+      compoundRefusal: compound(terms + 1),
+      values: many(
+        `SELECT count(*) AS n FROM (VALUES ${
+          Array.from({ length: 50 }, (_, i) => `(${i})`).join(", ")
+        })`,
+      ),
+      inList: many(
+        `SELECT 1 AS n WHERE 1 IN (${
+          Array.from({ length: 90 }, (_, i) => i).join(", ")
+        })`,
+      ),
+    };
+  }
+
+  /**
+   * Reads of `counts` locators each, one search per folder, and for each
+   * what `cost` was told, what the object's meter counted, and every
+   * statement the engine refused while it ran.
+   */
+  async batch({ counts, prefixes }) {
+    const n = ++made;
+    const { storage, refused: refusedStatements } = watched(this.ctx);
+    const metered = { rowsRead: 0, statements: 0 };
+    const told = [];
+    let d;
+    try {
+      d = await durableSearchNode({
+        storage,
+        meter: (c) => {
+          metered.rowsRead += c.rowsRead;
+          metered.statements++;
+        },
+        cost: (cost) => told.push(cost),
+        table: `b${n}`,
+        journal: {
+          journals: JOURNALS,
+          entry: journalEntry,
+          changeOf,
+          retain: 1_000_000,
+          limit: 64,
+          poll: 5,
+        },
+        search: {
+          textOf: (_uri, payload) => text(payload),
+          scope: [APP],
+          table: `b${n}_search`,
+          prefixes,
+          deadlineMs: 30_000,
+        },
+        follow: { prefix: APP, batch: 64, retry: 50 },
+      });
+      const folders = Array.from(
+        { length: Math.max(...counts) },
+        (_, f) => `${APP}batch/f${String(f).padStart(2, "0")}/`,
+      );
+      for (const folder of folders) {
+        await put(
+          d.node,
+          Array.from({ length: 30 }, (_, i) => [
+            `${folder}${String(i).padStart(2, "0")}`,
+            i % 3 === 0 ? "ana dentist" : i % 3 === 1 ? "ana zed" : "kilo",
+          ]),
+        );
+      }
+      await d.follower.caughtUp();
+      const out = [];
+      for (const count of counts) {
+        for (const query of ["a", "dent", "ana%20zed"]) {
+          for (const format of ["", "&format=records"]) {
+            const locators = folders.slice(0, count).map((folder) =>
+              `${folder}{id}?search=${query}&limit=5${format}`
+            );
+            told.length = 0;
+            refusedStatements.length = 0;
+            metered.rowsRead = metered.statements = 0;
+            const answers = await d.node.read(locators);
+            out.push({
+              count,
+              query,
+              format,
+              answered: answers.filter(([, slot]) => Array.isArray(slot))
+                .length,
+              refused: [...refusedStatements],
+              meter: { ...metered },
+              cost: told[0],
+            });
+          }
+        }
+      }
+      return {
+        ok: true,
+        reads: out,
+        refused: out.flatMap((read) => read.refused),
+      };
+    } catch (e) {
+      return { ok: false, error: String(e?.stack ?? e) };
+    } finally {
+      await d?.stop();
+    }
   }
 
   /** A check of `long.ts`, over this object's storage. */
   async long(check, body) {
     try {
       const run = { search: longSearch, fill: longFill, journal: longJournal };
-      return { ok: true, ...await run[check](this.ctx.storage, body) };
+      const { storage, refused } = watched(this.ctx);
+      return { ok: true, ...await run[check](storage, body), refused };
     } catch (e) {
       return { ok: false, error: String(e?.stack ?? e) };
     }
@@ -312,10 +489,13 @@ class Subscription extends RpcTarget {
 /** The node itself, served over RPC: what a Worker in front would call. */
 export class Node extends DurableObject {
   #ready;
+  #refused;
   constructor(ctx, env) {
     super(ctx, env);
+    const { storage, refused } = watched(ctx);
+    this.#refused = refused;
     this.#ready = durableSearchNode({
-      storage: ctx.storage,
+      storage,
       meter: null,
       cost: null,
       table: "n",
@@ -351,6 +531,10 @@ export class Node extends DurableObject {
   }
   async caughtUp() {
     await (await this.#ready).follower.caughtUp();
+  }
+  /** Every statement the engine has refused this object. */
+  refused() {
+    return [...this.#refused];
   }
 }
 
@@ -406,6 +590,10 @@ export default {
         const id = env.CONFORMANCE.idFromName(`search-${crypto.randomUUID()}`);
         return json(await env.CONFORMANCE.get(id).search(body));
       }
+      if (parts[0] === "conformance" && parts[1] === "batch") {
+        const id = env.CONFORMANCE.idFromName(`batch-${crypto.randomUUID()}`);
+        return json(await env.CONFORMANCE.get(id).batch(body));
+      }
       if (parts[0] === "conformance" && parts[1] === "cost") {
         const id = env.CONFORMANCE.idFromName(`cost-${crypto.randomUUID()}`);
         return json(await env.CONFORMANCE.get(id).cost(body));
@@ -434,7 +622,13 @@ export default {
             `${APP}rpc/{id}?search=dent&limit=5`,
           ]);
           const status = await stub.status();
-          return json({ ok: true, ...report, found, status: status.status });
+          return json({
+            ok: true,
+            ...report,
+            found,
+            status: status.status,
+            refused: await stub.refused(),
+          });
         } catch (e) {
           return json({ ok: false, error: String(e?.stack ?? e) });
         }

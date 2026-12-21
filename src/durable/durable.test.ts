@@ -13,6 +13,7 @@
 import { assert, assertEquals, assertThrows } from "@std/assert";
 import { Database } from "@db/sqlite";
 import {
+  DURABLE_COMPOUND_SELECT,
   durableExecutor,
   durableSearchNode,
   type DurableStorage,
@@ -418,11 +419,14 @@ Deno.test({
         const report = await rt.post(path, body) as {
           ok: boolean;
           error?: string;
+          refused?: string[];
         };
         assert(
           report.ok,
           `${path} ${JSON.stringify(body)}: ${report.error ?? ""}`,
         );
+        // No statement the engine refuses is part of how any of this runs.
+        assertEquals(report.refused, [], `${path} ${JSON.stringify(body)}`);
         return report as Record<string, unknown>;
       };
       for (const prefixes of [[], [1, 2, 3]]) {
@@ -443,6 +447,45 @@ Deno.test({
             retain,
           });
           assertEquals(report.swept, retain === 200 ? 1 : 0);
+        }
+      }
+      // A read of more searches than the engine takes in one compound
+      // SELECT (5) is asked five to a statement: nothing is refused, and a
+      // round is two statements for every five searches, not two for each.
+      for (const prefixes of [[], [1, 2, 3]]) {
+        const { reads } = await pass("/conformance/batch", {
+          counts: [5, 6, 20, 40],
+          prefixes,
+        }) as {
+          reads: {
+            count: number;
+            query: string;
+            format: string;
+            answered: number;
+            refused: string[];
+            meter: { rowsRead: number; statements: number };
+            cost: SearchCost;
+          }[];
+        };
+        assertEquals(reads.length, 4 * 3 * 2);
+        for (const read of reads) {
+          const what = `${read.count} of ${read.query}${read.format}`;
+          assertEquals(read.refused, [], what);
+          assertEquals(read.cost.statementsRefused, 0, what);
+          assertEquals(read.answered, read.count, what);
+          assertEquals(read.cost.rounds, 1, what);
+          // The words' lookups (three at most here), and two statements a
+          // round for every five searches.
+          const sides = 2 * Math.ceil(read.count / DURABLE_COMPOUND_SELECT);
+          assert(
+            read.cost.statements >= sides && read.cost.statements <= sides + 4,
+            `${what}: ${read.cost.statements} statements`,
+          );
+          assertEquals(
+            read.meter.statements,
+            read.cost.statements + read.cost.recordsRead,
+            what,
+          );
         }
       }
       // What `cost` is told of a read is what the object's meter counted
@@ -522,11 +565,14 @@ Deno.test({
         const report = await rt.post(path, body) as {
           ok: boolean;
           error?: string;
+          refused?: string[];
         };
         assert(
           report.ok,
           `${path} ${JSON.stringify(body)}: ${report.error ?? ""}`,
         );
+        // No statement the engine refuses is part of how any of this runs.
+        assertEquals(report.refused, [], `${path} ${JSON.stringify(body)}`);
         return report as Record<string, unknown>;
       };
       // The cap these addresses meet: a pattern over 50 bytes is refused.
@@ -536,6 +582,16 @@ Deno.test({
       assertEquals(cap.like, 50);
       assertEquals(cap.glob, 50);
       assert(String(cap.refusal).includes("too complex"), String(cap.refusal));
+      // And the cap a batch of searches meets: a compound SELECT holds 5
+      // terms at most. A VALUES of many rows and an IN of many values are
+      // not compounds, and are taken.
+      assertEquals(cap.compound, DURABLE_COMPOUND_SELECT);
+      assert(
+        String(cap.compoundRefusal).includes("too many terms"),
+        String(cap.compoundRefusal),
+      );
+      assertEquals(cap.values, null);
+      assertEquals(cap.inList, null);
 
       let seed = 0;
       for (const shape of LONG_SHAPES) {

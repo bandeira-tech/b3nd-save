@@ -121,6 +121,9 @@ const options: FtsSearchOptions = {
   // The most a read may take; kept between statements (see "A stalled
   // engine"). backfillFts does not read it.
   deadlineMs: 2_000,
+  // The most searches one statement asks about: what this database takes
+  // as terms of a compound SELECT, 40 at most. A Durable Object takes 5.
+  batch: 40,
   // Told what each read cost, or null to tell nobody (see "Charging a
   // read"). backfillFts does not read it.
   cost: null,
@@ -185,25 +188,26 @@ thrown, after the answer is built and before `read` settles, with the array
 `read` was given. It cannot change the read: it runs outside the deadline, what
 it throws is dropped, and a promise it returns is not awaited.
 
-| field                                      | what it counts                                                                                                    |
-| ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------- |
-| `locators`, `searches`                     | locators asked, and the searches among them                                                                       |
-| `statements`, `rounds`                     | statements the index was asked for the read (those the engine refused included), and rounds of asking             |
-| `rowsDrained`                              | rows those statements handed back: what an executor that charges each drained row sees for them                   |
-| `rowsRead`, `rowsWritten`                  | rows they read and wrote by the driver's own count (`SqliteExecutorResult.rowsRead`); `null` when it does not say |
-| `recordsRead`                              | records the node behind answered for the pages' rows                                                              |
-| `rowsAnswered`                             | rows answered, over every search (cursor slots are not rows)                                                      |
-| `elapsedMs`                                | from the call to the answer, the node behind included                                                             |
-| `refusals`                                 | searches refused in their slots, counted by code                                                                  |
-| `threw`                                    | the read threw instead of answering; what it spent before is still counted                                        |
-| `slots[]`: `at`, `rowsAnswered`, `refused` | per search, only what is exactly its own: the rows it was answered, the code it was refused with                  |
+| field                                      | what it counts                                                                                                       |
+| ------------------------------------------ | -------------------------------------------------------------------------------------------------------------------- |
+| `locators`, `searches`                     | locators asked, and the searches among them                                                                          |
+| `statements`, `rounds`                     | statements the index was asked for the read (those the engine refused included), and rounds of asking                |
+| `statementsRefused`                        | statements the engine refused, of those; above 0 something is failing (a `batch` over the engine's cap cannot mount) |
+| `rowsDrained`                              | rows those statements handed back: what an executor that charges each drained row sees for them                      |
+| `rowsRead`, `rowsWritten`                  | rows they read and wrote by the driver's own count (`SqliteExecutorResult.rowsRead`); `null` when it does not say    |
+| `recordsRead`                              | records the node behind answered for the pages' rows                                                                 |
+| `rowsAnswered`                             | rows answered, over every search (cursor slots are not rows)                                                         |
+| `elapsedMs`                                | from the call to the answer, the node behind included                                                                |
+| `refusals`                                 | searches refused in their slots, counted by code                                                                     |
+| `threw`                                    | the read threw instead of answering; what it spent before is still counted                                           |
+| `slots[]`: `at`, `rowsAnswered`, `refused` | per search, only what is exactly its own: the rows it was answered, the code it was refused with                     |
 
-What is shared, and cannot be split by locator: `statements`, `rounds`,
-`rowsDrained`, `rowsRead`, `rowsWritten`, `recordsRead` and `elapsedMs`. One
-statement asks about every locator still going, a search word is looked up once
-for the batch, the rows of every page are one read of the node behind (a URI two
-pages share is read once), and a cursor counts rows per statement, not per part
-of one.
+What is shared, and cannot be split by locator: `statements`,
+`statementsRefused`, `rounds`, `rowsDrained`, `rowsRead`, `rowsWritten`,
+`recordsRead` and `elapsedMs`. One statement asks about every locator still
+going, a search word is looked up once for the batch, the rows of every page are
+one read of the node behind (a URI two pages share is read once), and a cursor
+counts rows per statement, not per part of one.
 
 What is not this node's: the rows of the pages are read by the node behind, and
 a plain locator passes to it untouched. Over a `SqliteStore` a record read is
@@ -348,6 +352,14 @@ what the index has and the store lacks.
   among the extensions a Durable Object supports.
 - A statement may bind at most 100 values. The index's statements bind 40
   locators at most; the journal's batches are cut to 100.
+- A compound `SELECT` may hold at most 5 terms ("too many terms in compound
+  SELECT"); SQLite as it ships takes 500. A batch of searches is one `SELECT`
+  per locator joined by `UNION ALL`, so `ftsSearch` takes a required `batch`,
+  the most it puts in one statement: 5 there. A node whose `batch` its database
+  refuses is refused when it is mounted, since otherwise every read of more
+  locators would run a statement that fails and then ask each search alone.
+  `durableSearchNode` sets it itself (`DURABLE_COMPOUND_SELECT`). A `VALUES` of
+  many rows and an `IN` of many values are not compounds, and are taken.
 - A `LIKE` or `GLOB` pattern may be at most 50 bytes. No statement here sends an
   address as a pattern: prefixes are compared exactly and walked as ranges, a
   search's template is matched in code, and a listing's glob is a `LIKE` only
@@ -1098,9 +1110,10 @@ wants a miss and a wall to read alike maps its own refusals to an empty answer.
 - `… has layout …, this code reads layout 2`: a new version met an old index.
   Rebuild it.
 - What each read cost, from `cost` (see [Charging a read](#charging-a-read)):
-  statements, rows drained, read and written, refusals by code. Rows per write,
-  at the node that serves them (wrap the node; see the note on
-  `SqliteExecutor`).
+  statements, rows drained, read and written, refusals by code.
+  `statementsRefused` above 0 means the engine is refusing statements: each
+  search of that read was then asked alone. Rows per write, at the node that
+  serves them (wrap the node; see the note on `SqliteExecutor`).
 - The backfill mark: `null` once, then kept.
 - A follower's `lag()`: `pending` and `oldestPendingMs` growing, `lastError`
   set, or `observing` false. A refused change stays pending, so one the search

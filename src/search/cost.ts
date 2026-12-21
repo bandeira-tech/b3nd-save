@@ -56,8 +56,9 @@
  *
  * ## What cannot be split by locator
  *
- * `statements`, `rounds`, `rowsDrained`, `rowsRead`, `rowsWritten`,
- * `recordsRead` and `elapsedMs` belong to the read as a whole. One
+ * `statements`, `statementsRefused`, `rounds`, `rowsDrained`, `rowsRead`,
+ * `rowsWritten`, `recordsRead` and `elapsedMs` belong to the read as a
+ * whole. One
  * statement asks about every locator still going, a search word is looked
  * up once for the batch, and the rows of every page are one read of the
  * node behind over the URIs they hold between them: a URI two pages share
@@ -92,6 +93,12 @@ export interface SearchCost {
   threw: boolean;
   /** Statements this node asked for the read, those refused included. */
   statements: number;
+  /**
+   * Statements the engine refused, of those. Above 0, something is
+   * failing: a statement the engine will not take is never part of how a
+   * read is ordinarily answered.
+   */
+  statementsRefused: number;
   /** Rounds: times the batch, or a ranked search, asked the index for more. */
   rounds: number;
   /** Rows those statements handed back. */
@@ -135,6 +142,7 @@ export function checkCost(value: unknown, who: string): SearchCostSink {
 /** What a read's statements have cost so far. */
 export interface Tally {
   statements: number;
+  statementsRefused: number;
   rounds: number;
   rowsDrained: number;
   rowsRead: number | null;
@@ -146,6 +154,7 @@ export interface Tally {
 export function emptyTally(): Tally {
   return {
     statements: 0,
+    statementsRefused: 0,
     rounds: 0,
     rowsDrained: 0,
     rowsRead: 0,
@@ -164,7 +173,13 @@ export function counted<R extends CountedResult>(
   run: () => R,
 ): R {
   tally.statements++;
-  const result = run();
+  let result: R;
+  try {
+    result = run();
+  } catch (e) {
+    tally.statementsRefused++;
+    throw e;
+  }
   countRows(tally, result);
   return result;
 }
@@ -241,6 +256,7 @@ export function costOf(
     searches,
     threw: slots === null,
     statements: tally.statements,
+    statementsRefused: tally.statementsRefused,
     rounds: tally.rounds,
     rowsDrained: tally.rowsDrained,
     rowsRead: tally.rowsRead,

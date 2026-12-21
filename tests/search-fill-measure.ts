@@ -263,6 +263,7 @@ if (ONLY.includes("fts5")) {
     scope: scopeOf(d),
     table: `fill_${d.declaration.name.replace(/\W/g, "_")}`,
     deadlineMs: 60_000,
+    batch: 40,
     cost: null,
   });
   for (const d of declared) {

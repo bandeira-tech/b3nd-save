@@ -117,6 +117,15 @@ import {
 } from "../search/follow.ts";
 import type { TextOf } from "../search/text.ts";
 
+/**
+ * The most terms a compound `SELECT` may hold in a Durable Object's
+ * SQLite: a statement of more is refused ("too many terms in compound
+ * SELECT"). The index asks about this many searches in one statement
+ * (`FtsSearchOptions.batch`). Measured in `workerd`, where the suite asks
+ * the engine for it; SQLite as it ships takes 500.
+ */
+export const DURABLE_COMPOUND_SELECT = 5;
+
 /** A statement's cursor, as much of it as the executor reads. */
 export interface DurableSqlCursor {
   toArray(): Record<string, unknown>[];
@@ -334,6 +343,8 @@ export async function durableSearchNode(
     scope: search.scope,
     table: search.table,
     deadlineMs: search.deadlineMs,
+    // Not the caller's to choose: it is what this engine takes.
+    batch: DURABLE_COMPOUND_SELECT,
     cost: checkCost(o.cost, who),
   };
   const saved = executor.query(`SELECT position FROM "${positions}"`).rows[0];

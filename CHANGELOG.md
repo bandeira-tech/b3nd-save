@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### Fixed — a batch of more than 5 searches ran a refused statement in a Durable Object
+
+Durable Object SQLite takes at most 5 terms in a compound `SELECT`. `ftsSearch`
+joined up to 40 searches in one, so there every read of more than 5 locators ran
+a statement the engine refused, then asked each search alone: right answers, one
+refused statement and two statements per locator instead of two per five. See
+`src/durable/README.md#a-batch-that-fits-the-engine`.
+
+- **Breaking (on these branches only):** `FtsSearchOptions.batch` is required,
+  with no default: the most searches one statement asks about, 1 to 40
+  (`BATCH_STATEMENT`). `ftsSearch` asks the database for a compound of that many
+  terms when it is mounted and throws when it is refused. `durableSearchNode`
+  sets it to `DURABLE_COMPOUND_SELECT` (5).
+- `SearchCost.statementsRefused`: statements the engine refused in a read.
+- In `workerd`, 20 locators: 42 statements (1 refused) → 9; 40 locators: 82 →
+  17. Rows read are the same. The suite now runs every check over a storage that
+  records refused statements, and asserts there are none.
+
 ### Changed — an FTS5 search's first round is sized from `limit`
 
 Each locator's first round asked the engine for 16 candidates and walked 48

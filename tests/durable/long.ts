@@ -325,6 +325,7 @@ export async function longSearch(
           scope: [l.root],
           table: `${table}_search`,
           deadlineMs: 30_000,
+          batch: 5,
           cost: null,
         });
       }
@@ -465,6 +466,7 @@ export async function longFill(
     scope,
     table: `${table}_search`,
     deadlineMs: 30_000,
+    batch: 5,
     cost: null,
   });
   if (kind === "scope") {

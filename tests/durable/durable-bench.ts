@@ -156,6 +156,7 @@ export class Bench extends DurableObject {
         scope: [this.#config.root],
         table: SEARCH_TABLE,
         deadlineMs: 2_000,
+        batch: 5,
         cost: null,
       });
     }
@@ -178,6 +179,7 @@ export class Bench extends DurableObject {
         scope: [this.#config.root],
         table: SEARCH_TABLE,
         deadlineMs,
+        batch: 5,
         cost: null,
       });
       this.#readers.set(deadlineMs, r);
@@ -422,6 +424,7 @@ export class Bench extends DurableObject {
         scope: [this.#config.root],
         table: SEARCH_TABLE,
         deadlineMs: 10_000,
+        batch: 5,
         cost: null,
       },
     );

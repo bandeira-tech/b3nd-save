@@ -6,10 +6,12 @@
  *   - a `LIKE` or `GLOB` whose pattern is over 50 bytes ("LIKE or GLOB
  *     pattern too complex");
  *   - a statement that binds more than 100 values ("too many SQL
- *     variables").
+ *     variables");
+ *   - a compound `SELECT` of more than 5 terms ("too many terms in
+ *     compound SELECT").
  *
- * Both were measured in local `workerd` (`src/durable/durable.test.ts`
- * asks the cap of the engine it runs on).
+ * All were measured in local `workerd` (`src/durable/durable.test.ts`
+ * asks the engine it runs on for the pattern and the compound caps).
  */
 
 const encoder = new TextEncoder();
@@ -41,6 +43,9 @@ export function durableRefuses(
   args: readonly unknown[],
 ): string | null {
   if (args.length > 100) return "too many SQL variables: SQLITE_ERROR";
+  if ((sql.match(/\bUNION\b/gi) ?? []).length + 1 > 5) {
+    return "too many terms in compound SELECT: SQLITE_ERROR";
+  }
   const keywords = sql.match(/\b(?:LIKE|GLOB)\b/gi) ?? [];
   const patterns = boundPatterns(sql, args);
   if (patterns.length !== keywords.length) {

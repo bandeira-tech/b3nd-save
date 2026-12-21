@@ -21,6 +21,7 @@ import {
 } from "./fts5.ts";
 import { jsonText, SearchError, type TextOf, words } from "./text.ts";
 import type { SearchCost } from "./cost.ts";
+import { durableRefuses } from "../../tests/helpers/durable-limits.ts";
 
 function executorOf(db: Database): SqliteExecutor {
   let depth = 0;
@@ -84,6 +85,7 @@ async function setup(
     scope,
     table: "t_search",
     deadlineMs: 30_000,
+    batch: 40,
     cost: null,
   };
   const node = ftsSearch(inner, options);
@@ -672,6 +674,7 @@ Deno.test("fts5 - the engine is asked only about records under the search's own 
     scope: ["mutable://app/"],
     table: "t_search",
     deadlineMs: 30_000,
+    batch: 40,
     cost: null,
   });
   try {
@@ -754,6 +757,7 @@ Deno.test("fts5 - one transaction around receive takes back the records when the
       scope: ["mutable://app/"],
       table: "t_search",
       deadlineMs: 30_000,
+      batch: 40,
       cost: null,
     });
     const kept = async (uri: string) => (await inner.read([uri]))[0][1];
@@ -1046,23 +1050,32 @@ Deno.test("fts5 - a batch's shared statement that fails is asked again per searc
       ["mutable://app/c/1", { title: "Ana dentist" }],
     ]);
     const statements: string[] = [];
-    // Every statement of more than one search fails, and so does any
-    // statement that asks about the folder b.
+    // Once the node is mounted (it asks the database for a compound of
+    // `batch` terms, which this one takes), every statement of more than
+    // one search fails, and so does any statement that asks about the
+    // folder b.
     const b = scopeToken("mutable://app/b/");
+    let failing = false;
     const engine: SqliteExecutor = {
       ...executor,
       query(sql, args) {
         statements.push(sql);
         if (
-          sql.includes("UNION ALL") ||
-          (args ?? []).some((a) => String(a).includes(b))
+          failing && (sql.includes("UNION ALL") ||
+            (args ?? []).some((a) => String(a).includes(b)))
         ) {
           throw new Error("fts5: out of memory");
         }
         return executor.query(sql, args);
       },
     };
-    const node = ftsSearch(inner, { ...options, executor: engine });
+    const told: SearchCost[] = [];
+    const node = ftsSearch(inner, {
+      ...options,
+      executor: engine,
+      cost: (cost) => told.push(cost),
+    });
+    failing = true;
     const answers = await node.read([
       "mutable://app/a/{id}?search=dent",
       "mutable://app/b/{id}?search=dent",
@@ -1076,6 +1089,10 @@ Deno.test("fts5 - a batch's shared statement that fails is asked again per searc
     assertEquals((answers[2][1] as Output[])[0][0], "mutable://app/c/1");
     // The shared statement was tried first.
     assert(statements.some((sql) => sql.includes("UNION ALL")));
+    // Statements the engine refused are counted as such: this is not how
+    // a read is ordinarily answered, and whoever watches `cost` sees it.
+    assert(told[0].statementsRefused >= 2, JSON.stringify(told[0]));
+    assert(told[0].statements > told[0].statementsRefused);
   } finally {
     db.close();
   }
@@ -1184,6 +1201,7 @@ Deno.test("fts5 - cost: one report per read, of the statements the read ran and 
     assertEquals(cost.rowsDrained, sum(index.map((s) => s.drained)));
     assertEquals(cost.rowsRead, sum(index.map((s) => s.rowsRead)));
     assertEquals(cost.rowsWritten, 0);
+    assertEquals(cost.statementsRefused, 0);
     // The rows of the pages are the node behind's: one row a record.
     assertEquals(cost.recordsRead, 4 + 30);
     assertEquals(cost.recordsRead, sum(behindRan.map((s) => s.drained)));
@@ -1440,6 +1458,124 @@ Deno.test("fts5 - cost: two reads in flight are each told their own", async () =
         alone.rare.rowsDrained + alone.rare.recordsRead,
       sum(metered.ran.map((s) => s.drained)),
     );
+  } finally {
+    db.close();
+  }
+});
+
+// ── A batch that fits the engine ─────────────────────────────────────
+
+/** `executor`, refusing what a Durable Object's SQLite refuses. */
+function durable(executor: SqliteExecutor): SqliteExecutor & { ran: string[] } {
+  const ran: string[] = [];
+  const wrapped: SqliteExecutor & { ran: string[] } = {
+    ran,
+    query(sql, args) {
+      const refusal = durableRefuses(sql, args ?? []);
+      if (refusal !== null) throw new Error(refusal);
+      ran.push(sql);
+      return executor.query(sql, args);
+    },
+    transaction: (fn) => executor.transaction(() => fn(wrapped)),
+  };
+  return wrapped;
+}
+
+Deno.test("fts5 - batch is required, with no default; one the database refuses is refused at mount, not read by read", async () => {
+  const { db, executor, inner, options } = await setup(jsonText);
+  try {
+    for (const batch of [undefined, 0, -1, 2.5, 41, "5", NaN]) {
+      assertThrows(
+        () =>
+          ftsSearch(
+            inner,
+            { ...options, batch } as unknown as FtsSearchOptions,
+          ),
+        Error,
+        "ftsSearch: batch is required",
+        String(batch),
+      );
+    }
+    // SQLite as it ships takes a compound of 40 terms.
+    ftsSearch(inner, { ...options, batch: 40 });
+    ftsSearch(inner, { ...options, batch: 1 });
+    // A Durable Object's takes 5: a node asked to batch 6 is refused when
+    // it is mounted, with what the database said.
+    const capped = durable(executor);
+    assertThrows(
+      () => ftsSearch(inner, { ...options, executor: capped, batch: 6 }),
+      Error,
+      "this database refuses a compound SELECT of 6 terms (too many terms in compound SELECT",
+    );
+    ftsSearch(inner, { ...options, executor: capped, batch: 5 });
+    // backfillFts does not read it.
+    const { batch: _batch, ...without } = options;
+    await backfillFts(inner, without as FtsSearchOptions);
+  } finally {
+    db.close();
+  }
+});
+
+Deno.test("fts5 - a read of 6, 20 and 40 searches runs batches the engine takes: no statement is refused", async () => {
+  const { db, executor, inner, options } = await setup(jsonText);
+  try {
+    const folders = Array.from(
+      { length: 40 },
+      (_, f) => `mutable://app/f${String(f).padStart(2, "0")}/`,
+    );
+    const records: Output[] = folders.flatMap((folder) =>
+      Array.from({ length: 30 }, (_, i): Output => [
+        `${folder}${String(i).padStart(2, "0")}`,
+        { title: i % 3 === 0 ? "Ana dentist" : i % 3 === 1 ? "Ana zed" : "k" },
+      ])
+    );
+    for (let at = 0; at < records.length; at += 200) {
+      await ftsSearch(inner, options).receive(records.slice(at, at + 200));
+    }
+    const capped = durable(executor);
+    const told: SearchCost[] = [];
+    const node = ftsSearch(
+      new SaveClient(mapJson, BYTES_ENTITY, new SqliteStore("t", capped)),
+      {
+        ...options,
+        executor: capped,
+        batch: 5,
+        cost: (cost) => told.push(cost),
+      },
+    );
+    await node.read([`${folders[0]}{id}?search=zed`]);
+    for (const count of [1, 5, 6, 20, 40]) {
+      for (const query of ["a", "dent", "ana%20zed"]) {
+        for (const format of ["", "&format=records"]) {
+          const locators = folders.slice(0, count).map((folder) =>
+            `${folder}{id}?search=${query}&limit=5${format}`
+          );
+          capped.ran.length = 0;
+          told.length = 0;
+          const answers = await node.read(locators);
+          const what = `${count} of ${query}${format}`;
+          for (const [, slot] of answers) {
+            assert(Array.isArray(slot), `${what}: ${JSON.stringify(slot)}`);
+            assertEquals(slot.length, 6, what);
+          }
+          const [cost] = told;
+          assertEquals(cost.statementsRefused, 0, what);
+          // One statement a side for every five searches, each round.
+          const sides = capped.ran.filter((sql) =>
+            sql.startsWith("SELECT * FROM (")
+          );
+          assertEquals(
+            sides.length,
+            2 * Math.ceil(count / 5) * cost.rounds,
+            what,
+          );
+          for (const sql of sides) {
+            assert(sql.split(" UNION ALL ").length <= 5, what);
+          }
+          assertEquals(cost.rounds, 1, what);
+        }
+      }
+    }
   } finally {
     db.close();
   }

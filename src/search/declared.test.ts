@@ -130,6 +130,7 @@ function ftsOptions(
     scope: ["mutable://app/accounts/{account}/notes/"],
     table: tableFor(d.key),
     deadlineMs: 30_000,
+    batch: 40,
     cost: null,
   };
 }
@@ -501,6 +502,7 @@ Deno.test("a search node that serves no declarations refuses one that names an i
       scope: [NOTES],
       table: "plain",
       deadlineMs: 30_000,
+      batch: 40,
       cost: null,
     }),
   ];
@@ -1066,6 +1068,7 @@ Deno.test("declaredSearch (fts5): declared while writes go on, refused while fil
         scope: [CORPUS_ROOT, "mutable://app/accounts/"],
         table: tableFor(d.key),
         deadlineMs: 30_000,
+        batch: 40,
         cost: null,
       });
       // A node already serving another app's index.

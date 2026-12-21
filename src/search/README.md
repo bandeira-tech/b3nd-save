@@ -71,11 +71,13 @@ Each of these answers searches and nothing else, all held to the same check
   whole-segment holes; a search wider than one scope entry is refused. A batch
   of search locators shares its work: each search word is looked up once in the
   index's vocabulary and asked by name, and each round is one statement for
-  every locator. `deadlineMs` is required, and is kept between statements (the
-  SQLite seam is synchronous: a statement running is not stopped, none starts
-  past it). `backfillFts` fills an index from what the node already holds, a
-  budget at a time, reading only what its scope's templates can name. An index
-  made by another layout is refused, not searched.
+  every `batch` locators (`batch` is required: the most terms the engine takes
+  in one compound `SELECT`, 5 in a Durable Object). `deadlineMs` is required,
+  and is kept between statements (the SQLite seam is synchronous: a statement
+  running is not stopped, none starts past it). `backfillFts` fills an index
+  from what the node already holds, a budget at a time, reading only what its
+  scope's templates can name. An index made by another layout is refused, not
+  searched.
 - **postings** (`indexing` + `postingSearch`, `postings.ts`,
   `posting-search.ts`): an index kept as plain outputs under a root of its own,
   read by seeking through posting lists over ordered keys. It runs on any store
@@ -536,7 +538,12 @@ locator whose folder lacked it. What changed:
   their walks (`UNION ALL`), and the rows of every page are one read of the node
   behind. The index's own statements per keystroke went from two per locator
   (about 100 at 50 locators) to 2 to 6; the rest of the statements counted are
-  the store's reads of the rows answered.
+  the store's reads of the rows answered. (That was measured on SQLite as it
+  ships, which takes a compound of that many terms. A Durable Object takes 5,
+  and there a batch statement of more was refused and every search asked alone;
+  `batch` is now a required knob, and a round is two statements for every
+  `batch` locators. See
+  [`../durable/README.md`](../durable/README.md#a-batch-that-fits-the-engine).)
 - **Neo4j** (`neo4j.ts`). Each word's edges are read once per round for every
   locator that goes from them, and each doc reached is handed only to the
   locators of its own folder (a `dir` kept on each doc), so a batch of 50 reads

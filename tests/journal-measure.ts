@@ -162,6 +162,7 @@ async function measure(n: number) {
       scope: [APP],
       table: "t_search",
       deadlineMs: 30_000,
+      batch: 40,
       cost: null,
     };
     const common = () => {
