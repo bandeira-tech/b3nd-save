@@ -28,7 +28,11 @@ import { BYTES_ENTITY } from "../../src/entity.ts";
 import { journalled } from "../../src/journal.ts";
 import { cursorOf } from "../../src/observe/mod.ts";
 import { SqliteStore } from "../../src/sqlite/store.ts";
-import { ftsSearch, provisionFtsSearch } from "../../src/search/fts5.ts";
+import {
+  ftsSearch,
+  provisionFtsSearch,
+  scopeToken,
+} from "../../src/search/fts5.ts";
 import { isSearchRefusal } from "../../src/search/refusal.ts";
 import {
   jsonText,
@@ -485,6 +489,61 @@ export class Bench extends DurableObject {
       if (Array.isArray(slot)) rows += slot.length - 1;
     }
     return { rows, by };
+  }
+
+  /**
+   * What a read of the latest records under each root, with no search
+   * word, would cost over the time index: `limit + 1` entries of the index
+   * in its order, then the `limit` records. Nothing in the package answers
+   * this; it is asked of the tables here, to count its rows. A root that
+   * is a scope entry's own prefix is one seek and a run; a root inside one
+   * reads the entry's index past what is outside the root.
+   */
+  async latest({ roots, limit }) {
+    const { executor } = this.#built;
+    const records = new SaveClient(
+      mapToBytes,
+      BYTES_ENTITY,
+      new SqliteStore(TABLE, executor),
+    );
+    const scopes = this.#config.scope.map((entry) => {
+      const pattern = entry.split("/").map((segment) =>
+        /^\{\w+\}$/.test(segment)
+          ? "[^/]+"
+          : segment.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+      ).join("/");
+      return new RegExp(`^${pattern}`);
+    });
+    this.#take();
+    const t0 = performance.now();
+    const found = [];
+    for (const root of roots) {
+      const base = scopes.map((s) => s.exec(root)?.[0]).find((b) => b);
+      if (base === undefined) throw new Error(`${root} is outside the scope`);
+      const inside = base !== root;
+      const rows = executor.query(
+        `SELECT uri FROM "${SEARCH_TABLE}_docs" INDEXED BY "${SEARCH_TABLE}_recent" WHERE scope = ?${
+          inside ? " AND uri >= ? AND uri < ?" : ""
+        } ORDER BY recency, uri LIMIT ?`,
+        inside
+          ? [scopeToken(base), root, `${root}\uffff`, limit + 1]
+          : [scopeToken(base), limit + 1],
+      ).rows;
+      found.push(rows.slice(0, limit).map((row) => row.uri));
+    }
+    const index = this.#take();
+    const uris = found.flat();
+    const read = uris.length === 0 ? [] : await records.read(uris);
+    const rows = this.#take();
+    return {
+      ms: performance.now() - t0,
+      answered: read.filter(([, payload]) => payload != null).length,
+      first: found[0],
+      indexRowsRead: index.rowsRead,
+      recordRowsRead: rows.rowsRead,
+      rowsRead: index.rowsRead + rows.rowsRead,
+      statements: index.statements + rows.statements,
+    };
   }
 
   async info() {

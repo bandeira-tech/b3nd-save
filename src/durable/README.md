@@ -240,8 +240,8 @@ URI).
 ### By order
 
 `B3ND_WORKERD=<binary> deno run -A tests/durable-measure.ts --phases=orders,timed-writes --places=5,20`.
-Rows only: nothing in this section is timed, so the machine's load does not bear
-on it.
+Rows only: nothing in this section and the one after it is timed, so the
+machine's load does not bear on it.
 
 The objects' indexes keep times. A record's time is the day it carries (a note's
 `updated`, a task's `due`, an event's `date`); contacts and bookmarks carry
@@ -307,6 +307,28 @@ and 11,018 / 18,414 / 6,130 at 5× (20 places; 1, 2, 4 letters), 2 to 7 times th
 figures above. Each place's walk then passes every other place's records, and
 stops only when the engine's side is done. URI order and `relevance` read the
 same either way.
+
+### No search word
+
+A search needs at least one word, and nothing here answers "the latest records
+under this path" for none. This is what such a read would cost if it walked the
+time index, counted over the same objects: `limit + 1` entries of the index,
+then the `limit` records. `limit=5`; rows read as index + records:
+
+| what is asked                                                  | 1×            | 5×            | a `find` over the same, today |
+| -------------------------------------------------------------- | ------------- | ------------- | ----------------------------- |
+| the latest of a place, the place a scope entry                 | 6 + 5 = 11    | 6 + 5 = 11    | 401 / 2,001                   |
+| the same for 20 places in one read                             | 120 + 100     | 120 + 100     | 8,020 / 40,020                |
+| a folder inside a place (notes, which carry a time)            | 14 + 5 = 19   | 19 + 5 = 24   | 121 / 601                     |
+| a folder inside a place whose records carry no time (contacts) | 326 + 5 = 331 | 1,606 + 5     | 81 / 401                      |
+| a place, with one scope entry above every place                | 156 + 5 = 161 | 153 + 5 = 158 | 401 / 2,001                   |
+
+At a scope entry's own prefix the cost is the page, whatever the place holds.
+Inside an entry it is the entry's records down to the page's last row: cheap for
+a folder among the latest, and worse than listing the folder for one whose
+records carry no time, since every record with a time comes first. That last row
+is the case to decide on: a path that is not a scope entry needs either an entry
+of its own or a bound on how far the walk may go.
 
 ### Memory and cold wake
 

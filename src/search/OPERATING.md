@@ -1095,6 +1095,9 @@ wants a miss and a wall to read alike maps its own refusals to an empty answer.
 - `recent` from an FTS5 index made without times: refused until the index is
   dropped, made again with `times: true` and filled (see
   [Latest first](#latest-first)).
+- The latest records under a path with no search word: a search needs a word,
+  and nothing answers this. What it would cost over the time index is measured
+  in [`../durable/README.md`](../durable/README.md#no-search-word).
 - `recent` on postings, and `relevance`: refused; postings are read in URI order
   and keep no key.
 - A ranked search cannot stop early: every node reads every match in scope

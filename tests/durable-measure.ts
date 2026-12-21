@@ -13,8 +13,9 @@
  *   - `orders`: one keystroke of 1, 2 and 4 letters, in URI order, by
  *     `x-order=relevance` and by `x-order=recent`, over objects whose index
  *     keeps times (`time: "dated"`), the scope given as the places
- *     searches start at; where one such read's rows go; and `recent` again
- *     with one scope entry above every place;
+ *     searches start at; where one such read's rows go; what a read of the
+ *     latest records with no search word would cost over the time index;
+ *     and `recent` again with one scope entry above every place;
  *   - `timed-writes`: rows per record write with the time kept and
  *     without, in the same `receive` and behind the follower.
  *
@@ -726,7 +727,59 @@ try {
         }
       }
 
-      out.orders = { filled: kept, keystrokes, explain: spent };
+      // For a pending decision: the latest records under a path, no search
+      // word. Not answered by the package; counted over its time index.
+      const latest: Record<string, unknown>[] = [];
+      for (
+        const [what, object, under] of [
+          ["a place, a scope entry", name("timed", scale, "none"), roots(1)],
+          [
+            `${most} places, each a scope entry`,
+            name("timed", scale, "none"),
+            roots(most),
+          ],
+          [
+            "a folder inside a place (notes)",
+            name("timed", scale, "none"),
+            [`${placeRoot(0)}notes/`],
+          ],
+          [
+            "a folder with no time (contacts)",
+            name("timed", scale, "none"),
+            [`${placeRoot(0)}contacts/`],
+          ],
+          [
+            "a place, under one entry for every place",
+            name("timed-whole", scale, "none"),
+            roots(1),
+          ],
+        ] as const
+      ) {
+        const got = await call<Record<string, unknown>>(rt, object, "latest", {
+          roots: under,
+          limit: LIMIT,
+        });
+        const find = await call<Baseline>(rt, object, "baseline", {
+          roots: under,
+          query: "a",
+          limit: LIMIT,
+          match: "words",
+        });
+        const row = {
+          what,
+          object,
+          limit: LIMIT,
+          answered: got.answered,
+          indexRowsRead: got.indexRowsRead,
+          recordRowsRead: got.recordRowsRead,
+          rowsRead: got.rowsRead,
+          findRowsRead: find.rowsRead,
+          first: got.first,
+        };
+        latest.push(row);
+        console.log("latest", JSON.stringify(row));
+      }
+      out.orders = { filled: kept, keystrokes, explain: spent, latest };
     }
 
     if (PHASES.has("timed-writes")) {
