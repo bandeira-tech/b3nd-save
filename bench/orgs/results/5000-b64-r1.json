@@ -1,0 +1,844 @@
+{
+ "orgs": 5000,
+ "layout": "b64",
+ "run": "r1",
+ "move": false,
+ "poll": 1000,
+ "nodeDeadlineMs": 1000,
+ "started": "2026-12-21T01:07:56.228Z",
+ "marks": [
+  {
+   "phase": "seed",
+   "at": "2026-12-21T01:07:56.904Z",
+   "uptime": "2:07  up 34 days, 11:58, 4 users, load averages: 7.96 11.57 13.86",
+   "arena": false,
+   "freeGb": 15.7
+  },
+  {
+   "phase": "idle",
+   "at": "2026-12-21T01:08:55.278Z",
+   "uptime": "2:08  up 34 days, 11:59, 4 users, load averages: 11.02 11.92 13.85",
+   "arena": false,
+   "freeGb": 14.6
+  },
+  {
+   "phase": "wake-all",
+   "at": "2026-12-21T01:09:06.002Z",
+   "uptime": "2:09  up 34 days, 12 hrs, 4 users, load averages: 9.79 11.63 13.73",
+   "arena": false,
+   "freeGb": 14.7
+  },
+  {
+   "phase": "warm",
+   "at": "2026-12-21T01:09:07.801Z",
+   "uptime": "2:09  up 34 days, 12 hrs, 4 users, load averages: 9.41 11.52 13.67",
+   "arena": false,
+   "freeGb": 14.7
+  },
+  {
+   "phase": "writes-rig",
+   "at": "2026-12-21T01:09:09.302Z",
+   "uptime": "2:09  up 34 days, 12 hrs, 4 users, load averages: 9.41 11.52 13.67",
+   "arena": false,
+   "freeGb": 14.7
+  },
+  {
+   "phase": "writes-direct",
+   "at": "2026-12-21T01:09:19.657Z",
+   "uptime": "2:09  up 34 days, 12 hrs, 4 users, load averages: 9.93 11.57 13.67",
+   "arena": false,
+   "freeGb": 14.6
+  },
+  {
+   "phase": "new-org",
+   "at": "2026-12-21T01:09:29.933Z",
+   "uptime": "2:09  up 34 days, 12 hrs, 4 users, load averages: 10.28 11.58 13.65",
+   "arena": false,
+   "freeGb": 14.5
+  },
+  {
+   "phase": "cold",
+   "at": "2026-12-21T01:09:30.084Z",
+   "uptime": "2:09  up 34 days, 12 hrs, 4 users, load averages: 10.28 11.58 13.65",
+   "arena": false,
+   "freeGb": 14.5
+  },
+  {
+   "phase": "hot",
+   "at": "2026-12-21T01:09:31.511Z",
+   "uptime": "2:09  up 34 days, 12 hrs, 4 users, load averages: 10.10 11.52 13.61",
+   "arena": false,
+   "freeGb": 14.6
+  },
+  {
+   "phase": "fanout-warm",
+   "at": "2026-12-21T01:10:00.013Z",
+   "uptime": "2:10  up 34 days, 12 hrs, 4 users, load averages: 8.74 11.09 13.40",
+   "arena": false,
+   "freeGb": 14.6
+  },
+  {
+   "phase": "fanout-cold",
+   "at": "2026-12-21T01:11:03.477Z",
+   "uptime": "2:11  up 34 days, 12:02, 4 users, load averages: 7.57 10.26 12.91",
+   "arena": false,
+   "freeGb": 14.6
+  }
+ ],
+ "nodes": 64,
+ "hosts": 8,
+ "records": 1672624,
+ "tiers": {
+  "large": {
+   "orgs": 50,
+   "records": 979209
+  },
+  "medium": {
+   "orgs": 200,
+   "records": 416577
+  },
+  "small": {
+   "orgs": 1000,
+   "records": 201821
+  },
+  "tiny": {
+   "orgs": 3750,
+   "records": 75017
+  }
+ },
+ "orgsPerNode": {
+  "n": 64,
+  "p50": 79,
+  "p95": 81,
+  "max": 81
+ },
+ "recordsPerNode": {
+  "n": 64,
+  "p50": 21842,
+  "p95": 67355,
+  "max": 83079
+ },
+ "arenaWaitedMin": 0,
+ "hostPids": [
+  90621,
+  90622,
+  90623,
+  90624,
+  90625,
+  90626,
+  90627,
+  90628
+ ],
+ "hostBaseline": {
+  "rssMb": 364.904448,
+  "fds": 256
+ },
+ "seed": {
+  "records": 1672624,
+  "writtenMs": 51283.781958,
+  "settledMs": 53298.190208,
+  "writtenPerS": 32615.067300805407,
+  "indexedPerS": 31382.378903907716
+ },
+ "idle": {
+  "open": 64,
+  "cpuCoresBusy": 0.030992907015987774,
+  "cpuMsPerNodePerS": 0.484264172124809,
+  "tailsPerS": 63.985356420104786,
+  "rssMb": 1677.7216,
+  "rssMbPerNode": 26.2144,
+  "rssMbPerNodeLessHosts": 20.512768,
+  "rssMbPerHost": [
+   170,
+   197,
+   228,
+   230,
+   186,
+   225,
+   201,
+   241
+  ],
+  "heapMb": 96.772392,
+  "fds": 520,
+  "fdsPerNode": 8.125,
+  "fdsPerNodeLessHosts": 4.125,
+  "fdsPerHost": [
+   65,
+   65,
+   65,
+   65,
+   65,
+   65,
+   65,
+   65
+  ]
+ },
+ "disk": {
+  "open": {
+   "nodes": 64,
+   "totalMb": 1152.061432,
+   "dbMb": 1001.959424,
+   "walMb": 148.004856,
+   "shmMb": 2.097152,
+   "perNodeKb": {
+    "n": 64,
+    "p50": 16183.688,
+    "p95": 38813.696,
+    "max": 49107.04
+   },
+   "tinyNodeKb": null,
+   "bytesPerRecord": 688.7749021896135
+  },
+  "rest": {
+   "nodes": 64,
+   "totalMb": 1020.452864,
+   "dbMb": 1020.452864,
+   "walMb": 0,
+   "shmMb": 0,
+   "perNodeKb": {
+    "n": 64,
+    "p50": 13824,
+    "p95": 37732.352,
+    "max": 45547.52
+   },
+   "tinyNodeKb": null,
+   "bytesPerRecord": 610.0910090970834
+  }
+ },
+ "evictAllMs": 327.1735420000041,
+ "wakeAll": {
+  "ms": 1732.721458,
+  "refused": 0
+ },
+ "warm": {
+  "all": {
+   "n": 800,
+   "p50": 1.2118329999939306,
+   "p95": 4.073124999995343,
+   "max": 19.084917000000132
+  },
+  "refused": 0,
+  "byTier": {
+   "large": {
+    "n": 200,
+    "p50": 2.2835829999967245,
+    "p95": 8.6018330000079,
+    "max": 19.084917000000132
+   },
+   "medium": {
+    "n": 200,
+    "p50": 1.4769579999992857,
+    "p95": 3.1164589999971213,
+    "max": 4.018041999996058
+   },
+   "small": {
+    "n": 200,
+    "p50": 1.0190829999919515,
+    "p95": 1.5677920000016456,
+    "max": 4.385624999995343
+   },
+   "tiny": {
+    "n": 200,
+    "p50": 0.9471249999915017,
+    "p95": 1.6392500000074506,
+    "max": 4.753208000009181
+   }
+  }
+ },
+ "writes": {
+  "writers": 16,
+  "batch": 10,
+  "outputs": 13480,
+  "perS": 1343.4529156752824,
+  "batchMs": {
+   "n": 1348,
+   "p50": 115.2690419999999,
+   "p95": 174.59725000000617,
+   "max": 381.0212499999907
+  },
+  "readBack": {
+   "asked": 500,
+   "present": 500
+  }
+ },
+ "writesDirect": {
+  "writers": 16,
+  "batch": 10,
+  "outputs": 104670,
+  "perS": 10452.230518519957,
+  "batchMs": {
+   "n": 10467,
+   "p50": 10.486458000013954,
+   "p95": 40.3445839999913,
+   "max": 200.53699999999662
+  },
+  "readBack": {
+   "asked": 500,
+   "present": 500
+  }
+ },
+ "newOrg": {
+  "findableMs": {
+   "n": 10,
+   "p50": 8.092042000003858,
+   "p95": 10.916125000003376,
+   "max": 10.916125000003376
+  },
+  "routeMs": {
+   "n": 10,
+   "p50": 1.829875000010361,
+   "p95": 6.656291999999667,
+   "max": 6.656291999999667
+  },
+  "firstWriteMs": {
+   "n": 10,
+   "p50": 3.9414580000011483,
+   "p95": 9.362666999993962,
+   "max": 9.362666999993962
+  }
+ },
+ "cold": {
+  "firstSearch": {
+   "n": 20,
+   "p50": 3.8148329999967245,
+   "p95": 5.416624999998021,
+   "max": 5.416624999998021
+  },
+  "nextSearch": {
+   "n": 20,
+   "p50": 1.1057920000021113,
+   "p95": 3.2001670000026934,
+   "max": 3.2001670000026934
+  },
+  "byTier": {}
+ },
+ "hot": {
+  "org": "o00374",
+  "records": 29933,
+  "node": "s12",
+  "orgsOnNode": 78,
+  "groups": {
+   "sameNode": 8,
+   "sameHost": 8,
+   "otherHost": 8
+  },
+  "baseline": {
+   "searches": {
+    "otherHost": {
+     "n": 1231,
+     "p50": 1.195292000003974,
+     "p95": 3.2032920000056038,
+     "max": 34.79329199998756
+    },
+    "sameNode": {
+     "n": 1246,
+     "p50": 1.0846249999885913,
+     "p95": 2.8585000000020955,
+     "max": 24.51495799999975
+    },
+    "sameHost": {
+     "n": 1246,
+     "p50": 1.220791999992798,
+     "p95": 3.04933299998811,
+     "max": 22.830042000001413
+    }
+   },
+   "freshness": {
+    "sameNode": {
+     "n": 49,
+     "p50": 3.4104999999981374,
+     "p95": 24.543875000003027,
+     "max": 26.041291000001365
+    },
+    "sameHost": {
+     "n": 49,
+     "p50": 3.776333000001614,
+     "p95": 25.59375,
+     "max": 28.91241699999955
+    },
+    "otherHost": {
+     "n": 49,
+     "p50": 3.4327500000072177,
+     "p95": 11.934666000001016,
+     "max": 54.6840419999935
+    }
+   },
+   "hotPerS": 0,
+   "hotBatchMs": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "max": null
+   }
+  },
+  "during": {
+   "searches": {
+    "otherHost": {
+     "n": 164,
+     "p50": 47.8179999999993,
+     "p95": 90.80645899999945,
+     "max": 124.5353749999922
+    },
+    "sameNode": {
+     "n": 121,
+     "p50": 75.75624999999127,
+     "p95": 135.85104199999478,
+     "max": 168.93283299999894
+    },
+    "sameHost": {
+     "n": 123,
+     "p50": 73.92558399999689,
+     "p95": 133.3451250000071,
+     "max": 169.31579199999396
+    }
+   },
+   "freshness": {
+    "sameNode": {
+     "n": 37,
+     "p50": 173.2602920000063,
+     "p95": 260.64891600000556,
+     "max": 318.0613749999902
+    },
+    "sameHost": {
+     "n": 39,
+     "p50": 159.09604200000467,
+     "p95": 239.56191699999908,
+     "max": 241.44137500000943
+    },
+    "otherHost": {
+     "n": 43,
+     "p50": 131.13508300000103,
+     "p95": 186.2568750000064,
+     "max": 265.9191659999924
+    }
+   },
+   "hotPerS": 1782.7719619768436,
+   "hotBatchMs": {
+    "n": 544,
+    "p50": 104.31025000000955,
+    "p95": 167.50008399999933,
+    "max": 235.16029200000048
+   }
+  }
+ },
+ "fanout": {
+  "warm": {
+   "rigOnlyMs": {
+    "10": 2.801458999994793,
+    "100": 19.48399999999674,
+    "5000": 1004.0595420000027
+   },
+   "cells": {
+    "node:10@300": {
+     "variant": "node",
+     "size": 10,
+     "deadlineMs": 300,
+     "queries": 20,
+     "complete": 20,
+     "partial": 0,
+     "blank": 0,
+     "answeredShare": {
+      "n": 20,
+      "p50": 1,
+      "p95": 1,
+      "max": 1
+     },
+     "ms": {
+      "n": 20,
+      "p50": 11.023583999995026,
+      "p95": 16.133417000004556,
+      "max": 16.133417000004556
+     },
+     "reasons": {}
+    },
+    "node:10@500": {
+     "variant": "node",
+     "size": 10,
+     "deadlineMs": 500,
+     "queries": 20,
+     "complete": 20,
+     "partial": 0,
+     "blank": 0,
+     "answeredShare": {
+      "n": 20,
+      "p50": 1,
+      "p95": 1,
+      "max": 1
+     },
+     "ms": {
+      "n": 20,
+      "p50": 12.992499999993015,
+      "p95": 24.21379199999501,
+      "max": 24.21379199999501
+     },
+     "reasons": {}
+    },
+    "node:10@none": {
+     "variant": "node",
+     "size": 10,
+     "deadlineMs": null,
+     "queries": 20,
+     "complete": 20,
+     "partial": 0,
+     "blank": 0,
+     "answeredShare": {
+      "n": 20,
+      "p50": 1,
+      "p95": 1,
+      "max": 1
+     },
+     "ms": {
+      "n": 20,
+      "p50": 11.405249999981606,
+      "p95": 17.057291999983136,
+      "max": 17.057291999983136
+     },
+     "reasons": {}
+    },
+    "node:100@300": {
+     "variant": "node",
+     "size": 100,
+     "deadlineMs": 300,
+     "queries": 20,
+     "complete": 20,
+     "partial": 0,
+     "blank": 0,
+     "answeredShare": {
+      "n": 20,
+      "p50": 1,
+      "p95": 1,
+      "max": 1
+     },
+     "ms": {
+      "n": 20,
+      "p50": 33.88079199998174,
+      "p95": 52.588166000001365,
+      "max": 52.588166000001365
+     },
+     "reasons": {}
+    },
+    "node:100@500": {
+     "variant": "node",
+     "size": 100,
+     "deadlineMs": 500,
+     "queries": 20,
+     "complete": 20,
+     "partial": 0,
+     "blank": 0,
+     "answeredShare": {
+      "n": 20,
+      "p50": 1,
+      "p95": 1,
+      "max": 1
+     },
+     "ms": {
+      "n": 20,
+      "p50": 41.16370800000732,
+      "p95": 91.55725000001257,
+      "max": 91.55725000001257
+     },
+     "reasons": {}
+    },
+    "node:100@none": {
+     "variant": "node",
+     "size": 100,
+     "deadlineMs": null,
+     "queries": 20,
+     "complete": 20,
+     "partial": 0,
+     "blank": 0,
+     "answeredShare": {
+      "n": 20,
+      "p50": 1,
+      "p95": 1,
+      "max": 1
+     },
+     "ms": {
+      "n": 20,
+      "p50": 34.86204199999338,
+      "p95": 101.74220899998909,
+      "max": 101.74220899998909
+     },
+     "reasons": {}
+    },
+    "node:5000@300": {
+     "variant": "node",
+     "size": 5000,
+     "deadlineMs": 300,
+     "queries": 10,
+     "complete": 6,
+     "partial": 4,
+     "blank": 0,
+     "answeredShare": {
+      "n": 10,
+      "p50": 1,
+      "p95": 1,
+      "max": 1
+     },
+     "ms": {
+      "n": 10,
+      "p50": 1307.1757919999945,
+      "p95": 1838.4322920000122,
+      "max": 1838.4322920000122
+     },
+     "reasons": {
+      "route: TimeoutError: read route s15 did not answer within 300 ms": 237,
+      "route: TimeoutError: read route s43 did not answer within 300 ms": 162,
+      "route: TimeoutError: read route s18 did not answer within 300 ms": 219,
+      "route: TimeoutError: read route s5 did not answer within 300 ms": 154,
+      "route: TimeoutError: read route s38 did not answer within 300 ms": 78,
+      "route: TimeoutError: read route s31 did not answer within 300 ms": 156,
+      "route: TimeoutError: read route s26 did not answer within 300 ms": 237,
+      "route: TimeoutError: read route s33 did not answer within 300 ms": 158,
+      "route: TimeoutError: read route s8 did not answer within 300 ms": 158,
+      "route: TimeoutError: read route s47 did not answer within 300 ms": 77,
+      "route: TimeoutError: read route s55 did not answer within 300 ms": 81,
+      "route: TimeoutError: read route s42 did not answer within 300 ms": 78,
+      "route: TimeoutError: read route s48 did not answer within 300 ms": 79,
+      "route: TimeoutError: read route s62 did not answer within 300 ms": 79,
+      "route: TimeoutError: read route s30 did not answer within 300 ms": 74,
+      "route: TimeoutError: read route s23 did not answer within 300 ms": 74,
+      "route: TimeoutError: read route s36 did not answer within 300 ms": 81,
+      "route: TimeoutError: read route s58 did not answer within 300 ms": 160,
+      "route: TimeoutError: read route s40 did not answer within 300 ms": 81,
+      "route: TimeoutError: read route s35 did not answer within 300 ms": 77,
+      "route: TimeoutError: read route s9 did not answer within 300 ms": 162,
+      "route: TimeoutError: read route s11 did not answer within 300 ms": 74,
+      "route: TimeoutError: read route s51 did not answer within 300 ms": 76,
+      "route: TimeoutError: read route s32 did not answer within 300 ms": 76,
+      "route: TimeoutError: read route s53 did not answer within 300 ms": 79,
+      "route: TimeoutError: read route s63 did not answer within 300 ms": 152,
+      "route: TimeoutError: read route s59 did not answer within 300 ms": 81,
+      "route: TimeoutError: read route s54 did not answer within 300 ms": 81,
+      "route: TimeoutError: read route s45 did not answer within 300 ms": 158,
+      "route: TimeoutError: read route s41 did not answer within 300 ms": 79,
+      "route: TimeoutError: read route s4 did not answer within 300 ms": 74,
+      "route: TimeoutError: read route s56 did not answer within 300 ms": 74,
+      "route: TimeoutError: read route s20 did not answer within 300 ms": 80,
+      "route: TimeoutError: read route s19 did not answer within 300 ms": 160,
+      "route: TimeoutError: read route s25 did not answer within 300 ms": 76,
+      "route: TimeoutError: read route s44 did not answer within 300 ms": 75,
+      "route: TimeoutError: read route s49 did not answer within 300 ms": 148,
+      "route: TimeoutError: read route s61 did not answer within 300 ms": 156,
+      "route: TimeoutError: read route s2 did not answer within 300 ms": 154,
+      "route: TimeoutError: read route s21 did not answer within 300 ms": 154,
+      "route: TimeoutError: read route s3 did not answer within 300 ms": 79,
+      "route: TimeoutError: read route s39 did not answer within 300 ms": 160,
+      "route: TimeoutError: read route s17 did not answer within 300 ms": 79,
+      "route: TimeoutError: read route s34 did not answer within 300 ms": 79,
+      "route: TimeoutError: read route s14 did not answer within 300 ms": 79,
+      "route: TimeoutError: read route s1 did not answer within 300 ms": 80,
+      "route: TimeoutError: read route s27 did not answer within 300 ms": 79,
+      "route: TimeoutError: read route s16 did not answer within 300 ms": 77,
+      "route: TimeoutError: read route s7 did not answer within 300 ms": 79,
+      "route: TimeoutError: read route s0 did not answer within 300 ms": 80,
+      "route: TimeoutError: read route s52 did not answer within 300 ms": 79,
+      "route: TimeoutError: read route s22 did not answer within 300 ms": 79
+     }
+    },
+    "node:5000@500": {
+     "variant": "node",
+     "size": 5000,
+     "deadlineMs": 500,
+     "queries": 10,
+     "complete": 8,
+     "partial": 2,
+     "blank": 0,
+     "answeredShare": {
+      "n": 10,
+      "p50": 1,
+      "p95": 1,
+      "max": 1
+     },
+     "ms": {
+      "n": 10,
+      "p50": 1426.2550000000047,
+      "p95": 1942.891082999995,
+      "max": 1942.891082999995
+     },
+     "reasons": {
+      "route: TimeoutError: read route s55 did not answer within 500 ms": 162,
+      "route: TimeoutError: read route s35 did not answer within 500 ms": 77,
+      "route: TimeoutError: read route s3 did not answer within 500 ms": 79,
+      "route: TimeoutError: read route s11 did not answer within 500 ms": 74,
+      "route: TimeoutError: read route s19 did not answer within 500 ms": 80,
+      "route: TimeoutError: read route s51 did not answer within 500 ms": 76,
+      "route: TimeoutError: read route s39 did not answer within 500 ms": 80,
+      "route: TimeoutError: read route s63 did not answer within 500 ms": 76,
+      "route: TimeoutError: read route s2 did not answer within 500 ms": 77,
+      "route: TimeoutError: read route s47 did not answer within 500 ms": 77,
+      "route: TimeoutError: read route s26 did not answer within 500 ms": 79,
+      "route: TimeoutError: read route s52 did not answer within 500 ms": 79,
+      "route: TimeoutError: read route s12 did not answer within 500 ms": 78,
+      "route: TimeoutError: read route s60 did not answer within 500 ms": 79,
+      "route: TimeoutError: read route s50 did not answer within 500 ms": 77,
+      "route: TimeoutError: read route s20 did not answer within 500 ms": 80,
+      "route: TimeoutError: read route s58 did not answer within 500 ms": 80,
+      "route: TimeoutError: read route s61 did not answer within 500 ms": 78,
+      "route: TimeoutError: read route s42 did not answer within 500 ms": 78,
+      "route: TimeoutError: read route s29 did not answer within 500 ms": 81,
+      "route: TimeoutError: read route s5 did not answer within 500 ms": 77,
+      "route: TimeoutError: read route s27 did not answer within 500 ms": 79,
+      "route: TimeoutError: read route s32 did not answer within 500 ms": 76,
+      "route: TimeoutError: read route s62 did not answer within 500 ms": 79,
+      "route: TimeoutError: read route s22 did not answer within 500 ms": 79,
+      "route: TimeoutError: read route s24 did not answer within 500 ms": 81,
+      "route: TimeoutError: read route s30 did not answer within 500 ms": 74,
+      "route: TimeoutError: read route s44 did not answer within 500 ms": 75,
+      "route: TimeoutError: read route s0 did not answer within 500 ms": 80,
+      "route: TimeoutError: read route s40 did not answer within 500 ms": 81,
+      "route: TimeoutError: read route s46 did not answer within 500 ms": 80,
+      "route: TimeoutError: read route s9 did not answer within 500 ms": 81,
+      "route: TimeoutError: read route s31 did not answer within 500 ms": 78,
+      "route: TimeoutError: read route s18 did not answer within 500 ms": 73,
+      "route: TimeoutError: read route s17 did not answer within 500 ms": 79,
+      "route: TimeoutError: read route s45 did not answer within 500 ms": 79,
+      "route: TimeoutError: read route s1 did not answer within 500 ms": 80,
+      "route: TimeoutError: read route s48 did not answer within 500 ms": 79,
+      "route: TimeoutError: read route s53 did not answer within 500 ms": 79,
+      "route: TimeoutError: read route s57 did not answer within 500 ms": 78,
+      "route: TimeoutError: read route s37 did not answer within 500 ms": 73,
+      "route: TimeoutError: read route s38 did not answer within 500 ms": 78,
+      "route: TimeoutError: read route s49 did not answer within 500 ms": 74
+     }
+    },
+    "node:5000@none": {
+     "variant": "node",
+     "size": 5000,
+     "deadlineMs": null,
+     "queries": 10,
+     "complete": 10,
+     "partial": 0,
+     "blank": 0,
+     "answeredShare": {
+      "n": 10,
+      "p50": 1,
+      "p95": 1,
+      "max": 1
+     },
+     "ms": {
+      "n": 10,
+      "p50": 1452.3487079999759,
+      "p95": 2029.6198330000043,
+      "max": 2029.6198330000043
+     },
+     "reasons": {}
+    }
+   }
+  },
+  "cold": {
+   "rigOnlyMs": {},
+   "cells": {
+    "node:5000@300": {
+     "variant": "node",
+     "size": 5000,
+     "deadlineMs": 300,
+     "queries": 1,
+     "complete": 0,
+     "partial": 1,
+     "blank": 0,
+     "answeredShare": {
+      "n": 1,
+      "p50": 0.3882,
+      "p95": 0.3882,
+      "max": 0.3882
+     },
+     "ms": {
+      "n": 1,
+      "p50": 1398.368084000016,
+      "p95": 1398.368084000016,
+      "max": 1398.368084000016
+     },
+     "reasons": {
+      "route: TimeoutError: read route s38 did not answer within 300 ms": 78,
+      "route: TimeoutError: read route s51 did not answer within 300 ms": 76,
+      "route: TimeoutError: read route s34 did not answer within 300 ms": 79,
+      "route: TimeoutError: read route s3 did not answer within 300 ms": 79,
+      "route: TimeoutError: read route s39 did not answer within 300 ms": 80,
+      "route: TimeoutError: read route s21 did not answer within 300 ms": 77,
+      "route: TimeoutError: read route s22 did not answer within 300 ms": 79,
+      "route: TimeoutError: read route s25 did not answer within 300 ms": 76,
+      "route: TimeoutError: read route s35 did not answer within 300 ms": 77,
+      "route: TimeoutError: read route s43 did not answer within 300 ms": 81,
+      "route: TimeoutError: read route s9 did not answer within 300 ms": 81,
+      "route: TimeoutError: read route s17 did not answer within 300 ms": 79,
+      "route: TimeoutError: read route s33 did not answer within 300 ms": 79,
+      "route: TimeoutError: read route s50 did not answer within 300 ms": 77,
+      "route: TimeoutError: read route s26 did not answer within 300 ms": 79,
+      "route: TimeoutError: read route s12 did not answer within 300 ms": 78,
+      "route: TimeoutError: read route s13 did not answer within 300 ms": 80,
+      "route: TimeoutError: read route s42 did not answer within 300 ms": 78,
+      "route: TimeoutError: read route s47 did not answer within 300 ms": 77,
+      "route: TimeoutError: read route s0 did not answer within 300 ms": 80,
+      "route: TimeoutError: read route s23 did not answer within 300 ms": 74,
+      "route: TimeoutError: read route s29 did not answer within 300 ms": 81,
+      "route: TimeoutError: read route s20 did not answer within 300 ms": 80,
+      "route: TimeoutError: read route s8 did not answer within 300 ms": 79,
+      "route: TimeoutError: read route s57 did not answer within 300 ms": 78,
+      "route: TimeoutError: read route s32 did not answer within 300 ms": 76,
+      "route: TimeoutError: read route s15 did not answer within 300 ms": 79,
+      "route: TimeoutError: read route s30 did not answer within 300 ms": 74,
+      "route: TimeoutError: read route s36 did not answer within 300 ms": 81,
+      "route: TimeoutError: read route s55 did not answer within 300 ms": 81,
+      "route: TimeoutError: read route s14 did not answer within 300 ms": 79,
+      "route: TimeoutError: read route s28 did not answer within 300 ms": 77,
+      "route: TimeoutError: read route s59 did not answer within 300 ms": 81,
+      "route: TimeoutError: read route s53 did not answer within 300 ms": 79,
+      "route: TimeoutError: read route s45 did not answer within 300 ms": 79,
+      "route: TimeoutError: read route s24 did not answer within 300 ms": 81,
+      "route: TimeoutError: read route s2 did not answer within 300 ms": 77,
+      "route: TimeoutError: read route s37 did not answer within 300 ms": 73,
+      "route: TimeoutError: read route s46 did not answer within 300 ms": 80
+     }
+    },
+    "node:5000@500": {
+     "variant": "node",
+     "size": 5000,
+     "deadlineMs": 500,
+     "queries": 1,
+     "complete": 1,
+     "partial": 0,
+     "blank": 0,
+     "answeredShare": {
+      "n": 1,
+      "p50": 1,
+      "p95": 1,
+      "max": 1
+     },
+     "ms": {
+      "n": 1,
+      "p50": 1149.1131659999955,
+      "p95": 1149.1131659999955,
+      "max": 1149.1131659999955
+     },
+     "reasons": {}
+    },
+    "node:5000@none": {
+     "variant": "node",
+     "size": 5000,
+     "deadlineMs": null,
+     "queries": 1,
+     "complete": 1,
+     "partial": 0,
+     "blank": 0,
+     "answeredShare": {
+      "n": 1,
+      "p50": 1,
+      "p95": 1,
+      "max": 1
+     },
+     "ms": {
+      "n": 1,
+      "p50": 1198.319083999988,
+      "p95": 1198.319083999988,
+      "max": 1198.319083999988
+     },
+     "reasons": {}
+    }
+   }
+  }
+ },
+ "load1End": 7.12255859375,
+ "scratchRemoved": true,
+ "ended": "2026-12-21T01:11:08.972Z"
+}

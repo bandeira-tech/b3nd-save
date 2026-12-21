@@ -1,0 +1,112 @@
+{
+ "poll": 1000,
+ "hosts": 8,
+ "maxFiles": 122880,
+ "stopped": "max",
+ "steps": [
+  {
+   "open": 2500,
+   "openStepMs": 4544.013875,
+   "rssMb": 1672.47872,
+   "rssMbPerNode": 0.5230297088,
+   "fds": 10264,
+   "fdsPerNode": 4.0032,
+   "idleCores": 0.26793290625111343,
+   "tailsPerS": 2503.9729738676815,
+   "systemFiles": 14115,
+   "availableMb": 4842.913792,
+   "uptime": "5:09  up 34 days, 15 hrs, 4 users, load averages: 11.61 10.02 10.46"
+  },
+  {
+   "open": 5000,
+   "openStepMs": 4882.159291,
+   "rssMb": 2601.517056,
+   "rssMbPerNode": 0.4473225216000001,
+   "fds": 20264,
+   "fdsPerNode": 4.0016,
+   "idleCores": 0.40688357872712566,
+   "tailsPerS": 4999.969362766208,
+   "systemFiles": 21642,
+   "availableMb": 4424.4992,
+   "uptime": "5:10  up 34 days, 15:01, 4 users, load averages: 10.63 9.92 10.41"
+  },
+  {
+   "open": 7500,
+   "openStepMs": 5994.964124999999,
+   "rssMb": 3562.012672,
+   "rssMbPerNode": 0.4262810965333333,
+   "fds": 30264,
+   "fdsPerNode": 4.0010666666666665,
+   "idleCores": 0.5988007116381583,
+   "tailsPerS": 7529.993923897204,
+   "systemFiles": 29150,
+   "availableMb": 3920.969728,
+   "uptime": "5:10  up 34 days, 15:01, 4 users, load averages: 9.99 9.83 10.37"
+  },
+  {
+   "open": 10000,
+   "openStepMs": 6008.892749999999,
+   "rssMb": 4690.280448,
+   "rssMbPerNode": 0.4325376,
+   "fds": 40264,
+   "fdsPerNode": 4.0008,
+   "idleCores": 1.1944319530073355,
+   "tailsPerS": 7831.775370534705,
+   "systemFiles": 36614,
+   "availableMb": 3886.907392,
+   "uptime": "5:11  up 34 days, 15:02, 4 users, load averages: 11.49 10.21 10.50"
+  },
+  {
+   "open": 12500,
+   "openStepMs": 5476.2026669999905,
+   "rssMb": 5835.32544,
+   "rssMbPerNode": 0.43763367935999997,
+   "fds": 50264,
+   "fdsPerNode": 4.00064,
+   "idleCores": 1.4494349456022342,
+   "tailsPerS": 12448.581261637573,
+   "systemFiles": 44089,
+   "availableMb": 3593.568256,
+   "uptime": "5:11  up 34 days, 15:02, 4 users, load averages: 11.90 10.46 10.58"
+  },
+  {
+   "open": 15000,
+   "openStepMs": 8760.850791999997,
+   "rssMb": 6845.104128,
+   "rssMbPerNode": 0.432013312,
+   "fds": 60264,
+   "fdsPerNode": 4.000533333333333,
+   "idleCores": 1.663959961942996,
+   "tailsPerS": 12827.808493221619,
+   "systemFiles": 51479,
+   "availableMb": 3410.132992,
+   "uptime": "5:11  up 34 days, 15:02, 4 users, load averages: 18.29 12.16 11.19"
+  },
+  {
+   "open": 17500,
+   "openStepMs": 194365.295042,
+   "rssMb": 9058.648064,
+   "rssMbPerNode": 0.4967853494857144,
+   "fds": 70264,
+   "fdsPerNode": 4.000457142857143,
+   "idleCores": 4.0385705255579,
+   "tailsPerS": 14320.073059093029,
+   "systemFiles": 59103,
+   "availableMb": 3031.69536,
+   "uptime": "5:15  up 34 days, 15:06, 4 users, load averages: 20.65 18.37 14.30"
+  },
+  {
+   "open": 20000,
+   "openStepMs": 493800.27191699995,
+   "rssMb": 10328.4736,
+   "rssMbPerNode": 0.4981784576,
+   "fds": 80264,
+   "fdsPerNode": 4.0004,
+   "idleCores": 4.5396705643156965,
+   "tailsPerS": 16200.812017844115,
+   "systemFiles": 66646,
+   "availableMb": 3053.256704,
+   "uptime": "5:24  up 34 days, 15:15, 4 users, load averages: 21.37 20.45 17.41"
+  }
+ ]
+}

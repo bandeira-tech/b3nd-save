@@ -1,0 +1,209 @@
+{
+ "orgs": 5000,
+ "layout": "b16",
+ "run": "m2",
+ "move": {
+  "org": "o02064",
+  "from": "s10",
+  "orgsOnShared": 317,
+  "records": 20000,
+  "outputsMoved": 20142,
+  "copyMs": 1799.7423750000016,
+  "outputsPerS": 11191.60179800733,
+  "resent": 0,
+  "settledMs": {
+   "n": 41,
+   "p50": 32.207832999993116,
+   "p95": 63.30562500000087,
+   "max": 72.61287500000617
+  },
+  "reconcile": [
+   {
+    "differed": 1,
+    "written": 0,
+    "removed": 0,
+    "ms": 98.58649999999761
+   },
+   {
+    "differed": 0,
+    "written": 0,
+    "removed": 0,
+    "ms": 92.25295900000492
+   }
+  ],
+  "inStepAfterCopyMs": 192.09262500000477,
+  "findableProbe": {
+   "asked": 516,
+   "misses": 0,
+   "ms": 671.3449170000022
+  },
+  "startToFindableMs": 2664.514167000001,
+  "flipAtMs": 2665.8905000000013,
+  "retire": [
+   {
+    "removed": 20156,
+    "ms": 1135.2286250000034
+   },
+   {
+    "removed": 0,
+    "ms": 0.6581250000017462
+   }
+  ],
+  "moveMs": 5804.187375000001,
+  "writes": {
+   "before": 405,
+   "during": 205,
+   "after": 398
+  },
+  "touched": 998,
+  "truth": 20317,
+  "onNew": 20317,
+  "lost": {
+   "missing": 0,
+   "wrong": 0,
+   "extra": 0
+  },
+  "leftOnOld": 0,
+  "reads": {
+   "g-before": {
+    "n": 93,
+    "p50": 3.626416999999492,
+    "p95": 10.196708000003127,
+    "max": 33.546457999997074,
+    "refused": 0,
+    "errors": 0
+   },
+   "neighbour-before": {
+    "n": 93,
+    "p50": 1.4509580000012647,
+    "p95": 6.946042000003217,
+    "max": 9.522916000001715,
+    "refused": 0,
+    "errors": 0
+   },
+   "g-during": {
+    "n": 46,
+    "p50": 2.7542500000054133,
+    "p95": 7.83341699999437,
+    "max": 27.278874999996333,
+    "refused": 0,
+    "errors": 0
+   },
+   "neighbour-during": {
+    "n": 46,
+    "p50": 0.9350840000042808,
+    "p95": 11.111375000000407,
+    "max": 580.697500000002,
+    "refused": 0,
+    "errors": 0
+   },
+   "g-after": {
+    "n": 93,
+    "p50": 3.1912499999889405,
+    "p95": 8.823707999996259,
+    "max": 26.53645799998776,
+    "refused": 0,
+    "errors": 0
+   },
+   "neighbour-after": {
+    "n": 93,
+    "p50": 0.9438329999975394,
+    "p95": 5.41387499999837,
+    "max": 22.16741699999693,
+    "refused": 0,
+    "errors": 0
+   }
+  }
+ },
+ "poll": 1000,
+ "nodeDeadlineMs": 1000,
+ "started": "2026-12-21T04:06:22.766Z",
+ "marks": [
+  {
+   "phase": "seed",
+   "at": "2026-12-21T04:06:23.403Z",
+   "uptime": "5:06  up 34 days, 14:57, 4 users, load averages: 8.95 7.87 9.98",
+   "arena": false,
+   "freeGb": 53
+  },
+  {
+   "phase": "move-grow",
+   "at": "2026-12-21T04:07:05.952Z",
+   "uptime": "5:07  up 34 days, 14:58, 4 users, load averages: 12.72 9.08 10.33",
+   "arena": false,
+   "freeGb": 52.1
+  },
+  {
+   "phase": "move",
+   "at": "2026-12-21T04:07:19.340Z",
+   "uptime": "5:07  up 34 days, 14:58, 4 users, load averages: 11.17 8.91 10.25",
+   "arena": false,
+   "freeGb": 52
+  },
+  {
+   "phase": "move-check",
+   "at": "2026-12-21T04:07:35.284Z",
+   "uptime": "5:07  up 34 days, 14:58, 4 users, load averages: 9.21 8.59 10.11",
+   "arena": false,
+   "freeGb": 52
+  }
+ ],
+ "nodes": 16,
+ "hosts": 8,
+ "records": 1672624,
+ "tiers": {
+  "large": {
+   "orgs": 50,
+   "records": 979209
+  },
+  "medium": {
+   "orgs": 200,
+   "records": 416577
+  },
+  "small": {
+   "orgs": 1000,
+   "records": 201821
+  },
+  "tiny": {
+   "orgs": 3750,
+   "records": 75017
+  }
+ },
+ "orgsPerNode": {
+  "n": 16,
+  "p50": 314,
+  "p95": 318,
+  "max": 318
+ },
+ "recordsPerNode": {
+  "n": 16,
+  "p50": 100424,
+  "p95": 176320,
+  "max": 176320
+ },
+ "arenaWaitedMin": 0,
+ "hostPids": [
+  31381,
+  31382,
+  31383,
+  31384,
+  31385,
+  31386,
+  31387,
+  31388
+ ],
+ "hostBaseline": {
+  "rssMb": 362.807296,
+  "fds": 256
+ },
+ "seed": {
+  "records": 1672624,
+  "writtenMs": 40448.441042000006,
+  "settledMs": 42459.708959,
+  "writtenPerS": 41352.001632478634,
+  "indexedPerS": 39393.20454634113
+ },
+ "load1End": 9.21484375,
+ "scratchRemoved": true,
+ "ended": "2026-12-21T04:07:35.559Z"
+}

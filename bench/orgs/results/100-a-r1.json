@@ -1,0 +1,848 @@
+{
+ "orgs": 100,
+ "layout": "a",
+ "run": "r1",
+ "move": false,
+ "poll": 1000,
+ "nodeDeadlineMs": 1000,
+ "started": "2026-12-21T01:30:35.986Z",
+ "marks": [
+  {
+   "phase": "seed",
+   "at": "2026-12-21T01:30:37.294Z",
+   "uptime": "2:30  up 34 days, 12:21, 4 users, load averages: 16.03 10.93 10.32",
+   "arena": false,
+   "freeGb": 22.8
+  },
+  {
+   "phase": "idle",
+   "at": "2026-12-21T01:30:47.726Z",
+   "uptime": "2:30  up 34 days, 12:21, 4 users, load averages: 13.99 10.73 10.27",
+   "arena": false,
+   "freeGb": 22.8
+  },
+  {
+   "phase": "wake-all",
+   "at": "2026-12-21T01:30:58.463Z",
+   "uptime": "2:30  up 34 days, 12:21, 4 users, load averages: 14.78 11.02 10.37",
+   "arena": false,
+   "freeGb": 22.8
+  },
+  {
+   "phase": "warm",
+   "at": "2026-12-21T01:30:58.632Z",
+   "uptime": "2:30  up 34 days, 12:21, 4 users, load averages: 14.78 11.02 10.37",
+   "arena": false,
+   "freeGb": 22.8
+  },
+  {
+   "phase": "writes-rig",
+   "at": "2026-12-21T01:30:59.298Z",
+   "uptime": "2:30  up 34 days, 12:21, 4 users, load averages: 14.78 11.02 10.37",
+   "arena": false,
+   "freeGb": 22.8
+  },
+  {
+   "phase": "writes-direct",
+   "at": "2026-12-21T01:31:09.473Z",
+   "uptime": "2:31  up 34 days, 12:22, 4 users, load averages: 13.73 10.92 10.34",
+   "arena": false,
+   "freeGb": 22.7
+  },
+  {
+   "phase": "new-org",
+   "at": "2026-12-21T01:31:19.657Z",
+   "uptime": "2:31  up 34 days, 12:22, 4 users, load averages: 12.78 10.81 10.31",
+   "arena": false,
+   "freeGb": 22.6
+  },
+  {
+   "phase": "cold",
+   "at": "2026-12-21T01:31:19.781Z",
+   "uptime": "2:31  up 34 days, 12:22, 4 users, load averages: 12.78 10.81 10.31",
+   "arena": false,
+   "freeGb": 22.6
+  },
+  {
+   "phase": "hot",
+   "at": "2026-12-21T01:31:20.833Z",
+   "uptime": "2:31  up 34 days, 12:22, 4 users, load averages: 12.78 10.81 10.31",
+   "arena": false,
+   "freeGb": 22.6
+  },
+  {
+   "phase": "fanout-warm",
+   "at": "2026-12-21T01:31:49.199Z",
+   "uptime": "2:31  up 34 days, 12:22, 4 users, load averages: 10.18 10.36 10.17",
+   "arena": false,
+   "freeGb": 22.5
+  },
+  {
+   "phase": "fanout-cold",
+   "at": "2026-12-21T01:32:16.878Z",
+   "uptime": "2:32  up 34 days, 12:23, 4 users, load averages: 10.15 10.33 10.16",
+   "arena": false,
+   "freeGb": 22.5
+  }
+ ],
+ "nodes": 100,
+ "hosts": 8,
+ "records": 41759,
+ "tiers": {
+  "large": {
+   "orgs": 1,
+   "records": 29078
+  },
+  "medium": {
+   "orgs": 4,
+   "records": 7243
+  },
+  "small": {
+   "orgs": 20,
+   "records": 4004
+  },
+  "tiny": {
+   "orgs": 75,
+   "records": 1434
+  }
+ },
+ "orgsPerNode": {
+  "n": 100,
+  "p50": 1,
+  "p95": 1,
+  "max": 1
+ },
+ "recordsPerNode": {
+  "n": 100,
+  "p50": 22,
+  "p95": 1347,
+  "max": 29078
+ },
+ "arenaWaitedMin": 0,
+ "hostPids": [
+  14582,
+  14583,
+  14584,
+  14585,
+  14586,
+  14587,
+  14588,
+  14589
+ ],
+ "hostBaseline": {
+  "rssMb": 364.904448,
+  "fds": 256
+ },
+ "seed": {
+  "records": 41759,
+  "writtenMs": 3342.2596249999997,
+  "settledMs": 5347.758041,
+  "writtenPerS": 12494.2418259922,
+  "indexedPerS": 7808.692854060261
+ },
+ "idle": {
+  "open": 100,
+  "cpuCoresBusy": 0.028993377066071496,
+  "cpuMsPerNodePerS": 0.28993377066071496,
+  "tailsPerS": 100.17711662139187,
+  "rssMb": 646.971392,
+  "rssMbPerNode": 6.46971392,
+  "rssMbPerNodeLessHosts": 2.8206694400000005,
+  "rssMbPerHost": [
+   212,
+   53,
+   45,
+   89,
+   52,
+   69,
+   69,
+   57
+  ],
+  "heapMb": 136.293064,
+  "fds": 664,
+  "fdsPerNode": 6.64,
+  "fdsPerNodeLessHosts": 4.08,
+  "fdsPerHost": [
+   85,
+   81,
+   81,
+   85,
+   81,
+   89,
+   81,
+   81
+  ]
+ },
+ "disk": {
+  "open": {
+   "nodes": 100,
+   "totalMb": 50.063288,
+   "dbMb": 17.813504,
+   "walMb": 28.972984,
+   "shmMb": 3.2768,
+   "perNodeKb": {
+    "n": 100,
+    "p50": 193.456,
+    "p95": 1787.896,
+    "max": 18489.344
+   },
+   "tinyNodeKb": {
+    "n": 75,
+    "p50": 189.336,
+    "p95": 197.576,
+    "max": 197.576
+   },
+   "bytesPerRecord": 1198.862233291027
+  },
+  "rest": {
+   "nodes": 100,
+   "totalMb": 33.120256,
+   "dbMb": 33.120256,
+   "walMb": 0,
+   "shmMb": 0,
+   "perNodeKb": {
+    "n": 100,
+    "p50": 69.632,
+    "p95": 1134.592,
+    "max": 17412.096
+   },
+   "tinyNodeKb": {
+    "n": 75,
+    "p50": 65.536,
+    "p95": 73.728,
+    "max": 73.728
+   },
+   "bytesPerRecord": 793.1285710864723
+  }
+ },
+ "evictAllMs": 96.96849999999904,
+ "wakeAll": {
+  "ms": 99.41970899999797,
+  "refused": 0
+ },
+ "warm": {
+  "all": {
+   "n": 525,
+   "p50": 0.7741249999999127,
+   "p95": 2.030292000003101,
+   "max": 17.572375000003376
+  },
+  "refused": 0,
+  "byTier": {
+   "large": {
+    "n": 25,
+    "p50": 2.433000000000902,
+    "p95": 11.400750000000698,
+    "max": 15.290750000000116
+   },
+   "medium": {
+    "n": 100,
+    "p50": 1.0218750000021828,
+    "p95": 2.5233750000006694,
+    "max": 17.572375000003376
+   },
+   "small": {
+    "n": 200,
+    "p50": 0.8137080000014976,
+    "p95": 1.4731250000004366,
+    "max": 16.259915999999066
+   },
+   "tiny": {
+    "n": 200,
+    "p50": 0.6585419999973965,
+    "p95": 0.9827079999995476,
+    "max": 1.3967919999995502
+   }
+  }
+ },
+ "writes": {
+  "writers": 16,
+  "batch": 10,
+  "outputs": 53640,
+  "perS": 5331.062717771554,
+  "batchMs": {
+   "n": 5364,
+   "p50": 28.864458000000013,
+   "p95": 67.92745899999863,
+   "max": 363.2064590000009
+  },
+  "readBack": {
+   "asked": 500,
+   "present": 500
+  }
+ },
+ "writesDirect": {
+  "writers": 16,
+  "batch": 10,
+  "outputs": 59710,
+  "perS": 5959.477300579721,
+  "batchMs": {
+   "n": 5971,
+   "p50": 27.660541999997804,
+   "p95": 56.07141599999886,
+   "max": 130.98962500000198
+  },
+  "readBack": {
+   "asked": 500,
+   "present": 500
+  }
+ },
+ "newOrg": {
+  "findableMs": {
+   "n": 10,
+   "p50": 4.733334000004106,
+   "p95": 6.015458000001672,
+   "max": 6.015458000001672
+  },
+  "routeMs": {
+   "n": 10,
+   "p50": 0.10683300000528106,
+   "p95": 0.20287500000267755,
+   "max": 0.20287500000267755
+  },
+  "firstWriteMs": {
+   "n": 10,
+   "p50": 3.7732909999976982,
+   "p95": 5.159333000003244,
+   "max": 5.159333000003244
+  }
+ },
+ "cold": {
+  "firstSearch": {
+   "n": 15,
+   "p50": 3.377208999998402,
+   "p95": 53.53641699999571,
+   "max": 53.53641699999571
+  },
+  "nextSearch": {
+   "n": 15,
+   "p50": 1.1638749999983702,
+   "p95": 11.441832999997132,
+   "max": 11.441832999997132
+  },
+  "byTier": {
+   "large": {
+    "n": 1,
+    "p50": 53.53641699999571,
+    "p95": 53.53641699999571,
+    "max": 53.53641699999571
+   },
+   "medium": {
+    "n": 4,
+    "p50": 7.259666999998444,
+    "p95": 9.130207999995037,
+    "max": 9.130207999995037
+   },
+   "small": {
+    "n": 5,
+    "p50": 3.377208999998402,
+    "p95": 10.775375000004715,
+    "max": 10.775375000004715
+   },
+   "tiny": {
+    "n": 5,
+    "p50": 2.713792000002286,
+    "p95": 2.7912080000023707,
+    "max": 2.7912080000023707
+   }
+  }
+ },
+ "hot": {
+  "org": "o00033",
+  "records": 29078,
+  "node": "o00033",
+  "orgsOnNode": 1,
+  "groups": {
+   "sameHost": 8,
+   "otherHost": 8
+  },
+  "baseline": {
+   "searches": {
+    "sameHost": {
+     "n": 1306,
+     "p50": 0.775207999999111,
+     "p95": 2.4132920000047307,
+     "max": 16.439707999998063
+    },
+    "otherHost": {
+     "n": 1294,
+     "p50": 0.9167499999966822,
+     "p95": 2.465209000001778,
+     "max": 16.16383300000598
+    }
+   },
+   "freshness": {
+    "sameHost": {
+     "n": 50,
+     "p50": 1.8409170000013546,
+     "p95": 9.510541999996349,
+     "max": 16.12616600000183
+    },
+    "otherHost": {
+     "n": 50,
+     "p50": 2.026791999996931,
+     "p95": 8.302875000001222,
+     "max": 12.583915999995952
+    }
+   },
+   "hotPerS": 0,
+   "hotBatchMs": {
+    "n": 0,
+    "p50": null,
+    "p95": null,
+    "max": null
+   }
+  },
+  "during": {
+   "searches": {
+    "sameHost": {
+     "n": 510,
+     "p50": 19.50554099999863,
+     "p95": 49.30291600000055,
+     "max": 182.77795799999876
+    },
+    "otherHost": {
+     "n": 1796,
+     "p50": 1.5661669999972219,
+     "p95": 4.157290999995894,
+     "max": 109.00624999999854
+    }
+   },
+   "freshness": {
+    "sameHost": {
+     "n": 60,
+     "p50": 45.702125000003434,
+     "p95": 98.21050000000105,
+     "max": 178.22587499999645
+    },
+    "otherHost": {
+     "n": 73,
+     "p50": 2.6346669999984442,
+     "p95": 14.726249999999709,
+     "max": 121.06600000000617
+    }
+   },
+   "hotPerS": 8138.171214337998,
+   "hotBatchMs": {
+    "n": 2456,
+    "p50": 21.420749999997497,
+    "p95": 49.41962500000227,
+    "max": 232.24383300000045
+   }
+  }
+ },
+ "fanout": {
+  "warm": {
+   "rigOnlyMs": {
+    "10": 0.14704199999687262,
+    "100": 0.9976250000036089
+   },
+   "cells": {
+    "node:10@300": {
+     "variant": "node",
+     "size": 10,
+     "deadlineMs": 300,
+     "queries": 20,
+     "complete": 20,
+     "partial": 0,
+     "blank": 0,
+     "answeredShare": {
+      "n": 20,
+      "p50": 1,
+      "p95": 1,
+      "max": 1
+     },
+     "ms": {
+      "n": 20,
+      "p50": 3.771958999990602,
+      "p95": 7.798957999999402,
+      "max": 7.798957999999402
+     },
+     "reasons": {}
+    },
+    "node:10@500": {
+     "variant": "node",
+     "size": 10,
+     "deadlineMs": 500,
+     "queries": 20,
+     "complete": 20,
+     "partial": 0,
+     "blank": 0,
+     "answeredShare": {
+      "n": 20,
+      "p50": 1,
+      "p95": 1,
+      "max": 1
+     },
+     "ms": {
+      "n": 20,
+      "p50": 2.9785419999971054,
+      "p95": 43.58724999999686,
+      "max": 43.58724999999686
+     },
+     "reasons": {}
+    },
+    "node:10@none": {
+     "variant": "node",
+     "size": 10,
+     "deadlineMs": null,
+     "queries": 20,
+     "complete": 20,
+     "partial": 0,
+     "blank": 0,
+     "answeredShare": {
+      "n": 20,
+      "p50": 1,
+      "p95": 1,
+      "max": 1
+     },
+     "ms": {
+      "n": 20,
+      "p50": 3.218416999996407,
+      "p95": 15.10008299999754,
+      "max": 15.10008299999754
+     },
+     "reasons": {}
+    },
+    "node:100@300": {
+     "variant": "node",
+     "size": 100,
+     "deadlineMs": 300,
+     "queries": 20,
+     "complete": 20,
+     "partial": 0,
+     "blank": 0,
+     "answeredShare": {
+      "n": 20,
+      "p50": 1,
+      "p95": 1,
+      "max": 1
+     },
+     "ms": {
+      "n": 20,
+      "p50": 24.120999999999185,
+      "p95": 50.132334000008996,
+      "max": 50.132334000008996
+     },
+     "reasons": {}
+    },
+    "node:100@500": {
+     "variant": "node",
+     "size": 100,
+     "deadlineMs": 500,
+     "queries": 20,
+     "complete": 20,
+     "partial": 0,
+     "blank": 0,
+     "answeredShare": {
+      "n": 20,
+      "p50": 1,
+      "p95": 1,
+      "max": 1
+     },
+     "ms": {
+      "n": 20,
+      "p50": 20.490084000004572,
+      "p95": 68.38270800000464,
+      "max": 68.38270800000464
+     },
+     "reasons": {}
+    },
+    "node:100@none": {
+     "variant": "node",
+     "size": 100,
+     "deadlineMs": null,
+     "queries": 20,
+     "complete": 20,
+     "partial": 0,
+     "blank": 0,
+     "answeredShare": {
+      "n": 20,
+      "p50": 1,
+      "p95": 1,
+      "max": 1
+     },
+     "ms": {
+      "n": 20,
+      "p50": 24.041041999997105,
+      "p95": 81.56812500000524,
+      "max": 81.56812500000524
+     },
+     "reasons": {}
+    },
+    "host:10@300": {
+     "variant": "host",
+     "size": 10,
+     "deadlineMs": 300,
+     "queries": 20,
+     "complete": 20,
+     "partial": 0,
+     "blank": 0,
+     "answeredShare": {
+      "n": 20,
+      "p50": 1,
+      "p95": 1,
+      "max": 1
+     },
+     "ms": {
+      "n": 20,
+      "p50": 2.9325839999946766,
+      "p95": 16.835791999998037,
+      "max": 16.835791999998037
+     },
+     "reasons": {}
+    },
+    "host:10@500": {
+     "variant": "host",
+     "size": 10,
+     "deadlineMs": 500,
+     "queries": 20,
+     "complete": 20,
+     "partial": 0,
+     "blank": 0,
+     "answeredShare": {
+      "n": 20,
+      "p50": 1,
+      "p95": 1,
+      "max": 1
+     },
+     "ms": {
+      "n": 20,
+      "p50": 2.9499590000050375,
+      "p95": 15.987042000007932,
+      "max": 15.987042000007932
+     },
+     "reasons": {}
+    },
+    "host:10@none": {
+     "variant": "host",
+     "size": 10,
+     "deadlineMs": null,
+     "queries": 20,
+     "complete": 20,
+     "partial": 0,
+     "blank": 0,
+     "answeredShare": {
+      "n": 20,
+      "p50": 1,
+      "p95": 1,
+      "max": 1
+     },
+     "ms": {
+      "n": 20,
+      "p50": 2.8418749999982538,
+      "p95": 21.248584000000847,
+      "max": 21.248584000000847
+     },
+     "reasons": {}
+    },
+    "host:100@300": {
+     "variant": "host",
+     "size": 100,
+     "deadlineMs": 300,
+     "queries": 20,
+     "complete": 20,
+     "partial": 0,
+     "blank": 0,
+     "answeredShare": {
+      "n": 20,
+      "p50": 1,
+      "p95": 1,
+      "max": 1
+     },
+     "ms": {
+      "n": 20,
+      "p50": 16.542166999992332,
+      "p95": 42.96675000000687,
+      "max": 42.96675000000687
+     },
+     "reasons": {}
+    },
+    "host:100@500": {
+     "variant": "host",
+     "size": 100,
+     "deadlineMs": 500,
+     "queries": 20,
+     "complete": 20,
+     "partial": 0,
+     "blank": 0,
+     "answeredShare": {
+      "n": 20,
+      "p50": 1,
+      "p95": 1,
+      "max": 1
+     },
+     "ms": {
+      "n": 20,
+      "p50": 14.277207999999519,
+      "p95": 33.7398749999993,
+      "max": 33.7398749999993
+     },
+     "reasons": {}
+    },
+    "host:100@none": {
+     "variant": "host",
+     "size": 100,
+     "deadlineMs": null,
+     "queries": 20,
+     "complete": 20,
+     "partial": 0,
+     "blank": 0,
+     "answeredShare": {
+      "n": 20,
+      "p50": 1,
+      "p95": 1,
+      "max": 1
+     },
+     "ms": {
+      "n": 20,
+      "p50": 14.542125000007218,
+      "p95": 43.55912499999977,
+      "max": 43.55912499999977
+     },
+     "reasons": {}
+    }
+   }
+  },
+  "cold": {
+   "rigOnlyMs": {},
+   "cells": {
+    "node:100@300": {
+     "variant": "node",
+     "size": 100,
+     "deadlineMs": 300,
+     "queries": 1,
+     "complete": 1,
+     "partial": 0,
+     "blank": 0,
+     "answeredShare": {
+      "n": 1,
+      "p50": 1,
+      "p95": 1,
+      "max": 1
+     },
+     "ms": {
+      "n": 1,
+      "p50": 136.64829199999804,
+      "p95": 136.64829199999804,
+      "max": 136.64829199999804
+     },
+     "reasons": {}
+    },
+    "node:100@500": {
+     "variant": "node",
+     "size": 100,
+     "deadlineMs": 500,
+     "queries": 1,
+     "complete": 1,
+     "partial": 0,
+     "blank": 0,
+     "answeredShare": {
+      "n": 1,
+      "p50": 1,
+      "p95": 1,
+      "max": 1
+     },
+     "ms": {
+      "n": 1,
+      "p50": 66.20537499999045,
+      "p95": 66.20537499999045,
+      "max": 66.20537499999045
+     },
+     "reasons": {}
+    },
+    "node:100@none": {
+     "variant": "node",
+     "size": 100,
+     "deadlineMs": null,
+     "queries": 1,
+     "complete": 1,
+     "partial": 0,
+     "blank": 0,
+     "answeredShare": {
+      "n": 1,
+      "p50": 1,
+      "p95": 1,
+      "max": 1
+     },
+     "ms": {
+      "n": 1,
+      "p50": 99.52158299999428,
+      "p95": 99.52158299999428,
+      "max": 99.52158299999428
+     },
+     "reasons": {}
+    },
+    "host:100@300": {
+     "variant": "host",
+     "size": 100,
+     "deadlineMs": 300,
+     "queries": 1,
+     "complete": 1,
+     "partial": 0,
+     "blank": 0,
+     "answeredShare": {
+      "n": 1,
+      "p50": 1,
+      "p95": 1,
+      "max": 1
+     },
+     "ms": {
+      "n": 1,
+      "p50": 56.59470799998962,
+      "p95": 56.59470799998962,
+      "max": 56.59470799998962
+     },
+     "reasons": {}
+    },
+    "host:100@500": {
+     "variant": "host",
+     "size": 100,
+     "deadlineMs": 500,
+     "queries": 1,
+     "complete": 1,
+     "partial": 0,
+     "blank": 0,
+     "answeredShare": {
+      "n": 1,
+      "p50": 1,
+      "p95": 1,
+      "max": 1
+     },
+     "ms": {
+      "n": 1,
+      "p50": 67.47950000000128,
+      "p95": 67.47950000000128,
+      "max": 67.47950000000128
+     },
+     "reasons": {}
+    },
+    "host:100@none": {
+     "variant": "host",
+     "size": 100,
+     "deadlineMs": null,
+     "queries": 1,
+     "complete": 1,
+     "partial": 0,
+     "blank": 0,
+     "answeredShare": {
+      "n": 1,
+      "p50": 1,
+      "p95": 1,
+      "max": 1
+     },
+     "ms": {
+      "n": 1,
+      "p50": 64.37345899999491,
+      "p95": 64.37345899999491,
+      "max": 64.37345899999491
+     },
+     "reasons": {}
+    }
+   }
+  }
+ },
+ "load1End": 9.7412109375,
+ "scratchRemoved": true,
+ "ended": "2026-12-21T01:32:19.000Z"
+}

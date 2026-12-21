@@ -764,7 +764,8 @@ async function fanOut(label: string, cold: boolean) {
         // One request per node: at a thousand nodes and up each read opens
         // that many sockets, so few reads, 35 s apart (TIME_WAIT is 30 s
         // here), to leave the machine's ephemeral ports to everyone else.
-        const wide = variant === "node" && routes().length >= 1000;
+        const wide = variant === "node" && routes().length >= 1000 &&
+          size >= 1000;
         const queries = cold ? 1 : wide ? 3 : size >= 1000 ? 10 : 20;
         const counts = { complete: 0, partial: 0, blank: 0 };
         const ms: number[] = [];
@@ -793,11 +794,13 @@ async function fanOut(label: string, cold: boolean) {
           for (const p of payloads.filter(failed)) {
             const r = (p as { refused: { code?: string; message?: string } })
               .refused;
-            const why = `${r.code}: ${String(r.message).slice(0, 60)}`;
+            const why = `${r.code}: ${
+              String(r.message).replace(/route \S+ /, "route * ").slice(0, 70)
+            }`;
             reasons[why] = (reasons[why] ?? 0) + 1;
           }
           answered.push(payloads.filter((p) => !failed(p)).length / size);
-          await pause(wide && size >= 1000 ? 35_000 : cold ? 0 : 100);
+          await pause(wide ? 35_000 : cold ? 0 : 100);
         }
         out[`${variant}:${size}@${d ?? "none"}`] = {
           variant,
