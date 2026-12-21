@@ -79,7 +79,12 @@ know would be keeping a different contract from the one written.
   keep times when there is one
   (`provisionFtsSearch(…, { prefixes, times: d.timeOf !== null })`): a
   declaration that names a `time` answers `x-order=recent`, one that names none
-  refuses it;
+  refuses it. `declaredSearch` holds the layer to that: when it takes a
+  declaration that names a `time` (at mount, and at `declare`) it asks the layer
+  one search in `x-order=recent`, and a layer that refuses the order (an index
+  made without times, a strategy handed no `timeOf`) refuses the mount, with
+  what to do. The one search is a read of the layer, and over an engine that
+  does not answer it takes the layer's deadline;
 - `covers(uri)`.
 
 Uncovered URIs, excluded siblings, and payloads that fail to decode have no text

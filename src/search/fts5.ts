@@ -228,8 +228,10 @@
  * each record's words, which stops at `limit + 1` matches. A word few
  * records hold is done by the engine in a handful of rows; a word most
  * hold, which is what one or two letters are, by the walk in about as many
- * rows as the page is long. Without a `limit` every match is wanted, and
- * the engine is asked for all of them.
+ * rows as the page is long. The first round is what the page needs, as
+ * in URI order: `limit + 1` candidates asked of the engine and three
+ * times as many records walked. Without a `limit` every match is wanted,
+ * and the engine is asked for all of them.
  *
  * ## Rows the node behind no longer holds
  *

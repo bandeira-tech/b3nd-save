@@ -15,7 +15,13 @@ The part before `?` names the records, as a template with holes left in it or as
 a glob listing (`…/**?fn=find`). `search` keeps the ones whose text matches.
 `limit` and `cursor` page through them in ascending code-point order of URI,
 each page ending in the cursor slot every listing here already ends in when it
-is paged: `[<this locator with cursor=…>, { next }]`.
+is paged: `[<this locator with cursor=…>, { next }]`. The slot's locator is the
+search as it was asked: the same path (the template or the glob, never the
+literal prefix it was resolved to), the same `search`, and the `x-search.index`
+it was answered under (the one the reader named; the default's name when the
+reader named none and the node answered under a default index). So the next page
+is asked by reading the slot's locator as it is. `searchConformance` holds every
+engine to it.
 
 What travels is the matches, not the region.
 
@@ -807,6 +813,13 @@ A door needs `literalScope`, and the index a search names (`indexAsked`,
 They are exported on their own, as `@bandeira-tech/b3nd-save/search/door`
 (`door.ts`), which imports `text.ts` and nothing else: no store, nothing of Deno
 or Node. The same test walks its module graph.
+
+A door that answers a slot itself, and a client that reads one, need what a
+refused slot holds: `isSearchRefusal`, `searchRefusal` and the codes
+(`SEARCH_REFUSAL_CODES`, `SearchRefusalCode`, `EngineRefusalCode`,
+`SearchRefusal`). They are `@bandeira-tech/b3nd-save/search/refusal`
+(`refusal.ts`), which imports nothing at all; the same test walks its module
+graph too.
 
 `literalScope` narrows what a search reads; it does not decide who may read it.
 Who may read what stays the door's job. What each wrapper refuses on its own:

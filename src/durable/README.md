@@ -375,20 +375,22 @@ with what was waited for and what to pass.
 
 What it checks there:
 
-| check                                                                                                                          | runs                                    | result |
-| ------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------- | ------ |
-| `searchConformance`, each read once the follower is caught up                                                                  | seeds 1–6, prefix lists `[]`, `[1,2,3]` | pass   |
-| the same with a `timeOf`: `x-order=recent` among its orders                                                                    | seeds 1–6, prefix lists `[]`, `[1,2,3]` | pass   |
-| `observeConformance` over the journal, in the object                                                                           | seeds 1–4, retention unbounded and 200  | pass   |
-| `observeConformance` from a Worker, through the object's RPC stub                                                              | seeds 1–3                               | pass   |
-| a search, a `status`, over the same stub                                                                                       | 3                                       | pass   |
-| `searchConformance`, `index: "inline"`, a write found by the next read                                                         | seeds 1–6, prefix lists `[]`, `[1,2,3]` | pass   |
-| an inline index mounted on an operator's node and executor (`tests/durable/mount.ts`): its checks, a fill, `searchConformance` | seeds 1–3, `[]`, `[1,2,3]`              | pass   |
-| `cost` of a read against the object's meter, row for row                                                                       | 4 reads, prefix lists `[]`, `[1,2,3]`   | pass   |
-| the checks of [Long addresses](#long-addresses), five shapes                                                                   | 9 per shape                             | pass   |
+| check                                                                                                                                        | runs                                    | result |
+| -------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------- | ------ |
+| `searchConformance` with a `timeOf`, `x-order=recent` among its orders, each read once the follower is caught up                             | seeds 1–6, prefix lists `[]`, `[1,2,3]` | pass   |
+| the same with no `timeOf`: `recent` must be refused                                                                                          | seeds 1–2, `[]`                         | pass   |
+| `observeConformance` over the journal, in the object                                                                                         | seeds 1–4, retention unbounded and 200  | pass   |
+| `observeConformance` from a Worker, through the object's RPC stub                                                                            | seeds 1–3                               | pass   |
+| a search, a `status`, over the same stub                                                                                                     | 3                                       | pass   |
+| both again with `index: "inline"`, a write found by the next read                                                                            | seeds 1–6, `[]`, `[1,2,3]`; seeds 1–2   | pass   |
+| an inline index mounted on an operator's node and executor (`tests/durable/mount.ts`): its checks, a fill, `searchConformance` with `recent` | seeds 1–3, `[]`, `[1,2,3]`              | pass   |
+| `cost` of a read against the object's meter, row for row, two of them in `x-order=recent`; both index modes                                  | 6 reads, prefix lists `[]`, `[1,2,3]`   | pass   |
+| the checks of [Long addresses](#long-addresses), five shapes                                                                                 | 9 per shape                             | pass   |
 
-The first row is now two seeds without a `timeOf` (`recent` must be refused);
-the twelve runs with prefix lists carry one.
+`recent` is checked both ways of keeping the index: the time is written with the
+words, by the follower or in the write's own transaction. The reads in
+`x-order=recent` are counted as any other's: no statement refused, the meter's
+rows and statements those of the report.
 
 The first run found that a journalled write of more than about 30 records failed
 in the object ("too many SQL variables"): the journal's batched statements bound
@@ -750,6 +752,33 @@ and 11,018 / 18,414 / 6,130 at 5× (20 places; 1, 2, 4 letters), 2 to 7 times th
 figures above. Each place's walk then passes every other place's records, and
 stops only when the engine's side is done. URI order and `relevance` read the
 same either way.
+
+**After the first round of `recent` is sized from `limit`.** The table above was
+measured when a first round asked the engine for 16 candidates and walked 48
+records whatever the `limit`. `recent` now starts from `limit + 1` candidates
+and three times as many records walked, as URI order does
+([The first round, sized from `limit`](#the-first-round-sized-from-limit)).
+Measured again at 20 places only (`--phases=orders --places=20`), rows read per
+keystroke, the mean of the three words (the costliest in brackets), no prefix
+lists:
+
+| scale | letters | URI order     | relevance        | recent, before | recent, now   |
+| ----- | ------- | ------------- | ---------------- | -------------- | ------------- |
+| 1×    | 1       | 1,131 (1,971) | 16,772 (21,743)  | 1,711 (1,711)  | 755 (843)     |
+| 1×    | 2       | 2,842 (3,961) | 8,649 (20,549)   | 2,144 (2,477)  | 1,855 (2,505) |
+| 1×    | 4       | 707 (1,078)   | 4,399 (12,489)   | 838 (1,711)    | 652 (1,214)   |
+| 5×    | 1       | 1,211 (2,211) | 81,635 (105,787) | 1,711 (1,711)  | 777 (909)     |
+| 5×    | 2       | 6,231 (9,231) | 42,912 (99,683)  | 2,474 (3,295)  | 2,029 (3,135) |
+| 5×    | 4       | 2,138 (5,128) | 29,221 (83,677)  | 2,598 (5,944)  | 2,199 (5,726) |
+
+A word most records hold is done in its first round, which is now 6 candidates
+and 18 records walked a place: 711 rows for 20 places where it was 1,711.
+`relevance` reads what it read. With one scope entry above every place the
+smaller first round does not help, and can cost a round more: `recent` read
+9,848 / 6,224 / 3,992 rows at 1× and 11,017 / 20,191 / 5,961 at 5× (it was
+10,617 / 5,836 / 3,715 and 11,018 / 18,414 / 6,130), up to a tenth more on two
+letters. The 5-place rows, the table of where one read's rows go, and the two
+sections after this one were not measured again.
 
 ### No search word
 

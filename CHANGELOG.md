@@ -2,6 +2,54 @@
 
 ## Unreleased
 
+### Changed — search: a declared time and `x-order=recent` agree at mount
+
+A declaration that names a `time` is served with `x-order=recent`; one that
+names none refuses it. The two could disagree: a declaration with a time mounted
+on an index provisioned without times refused `recent` read by read.
+
+- `declaredSearch` asks the layer of each declaration that names a `time` one
+  search in `x-order=recent`, at mount and at `declare`. A layer that refuses
+  the order refuses the mount, and the error says what to do (give the layer the
+  declaration's `timeOf`; drop an index made without times, provision it with
+  `times: true` and fill it). **Breaking for a mount that disagreed**: it threw
+  at read time, and now throws when the node is built. The one search is a read
+  of the layer: the layer's own `cost` listener is told of it, the node's is
+  not, and over an engine that does not answer it takes the layer's deadline.
+- `durableSearchNode` given a `timeOf` over an index made without times throws
+  when it is built, naming the tables to drop. It used to answer in URI order
+  and refuse `recent`.
+- `ftsSearch` on its own is as it was: given a `timeOf` over an index made
+  without times it answers in URI order and by `relevance`, and refuses
+  `recent`.
+- `rank.ts` exports `refusesOrder(error, order)`: whether a thrown value is a
+  node's refusal of that order.
+
+### Added — search conformance: the cursor slot's shape
+
+`searchConformance` checks the locator of every cursor slot: the path as it was
+asked (the template or the glob), `search`, and `x-search.index` (the index the
+reader named; with the new option `index`, the default a subject answers unnamed
+searches under; none otherwise). Every engine here builds the slot with
+`answerPage` and passed unchanged.
+
+### Added — search: `./search/refusal`, the refusal without the stores
+
+`@bandeira-tech/b3nd-save/search/refusal` (`refusal.ts`): `isSearchRefusal`,
+`searchRefusal`, `SEARCH_REFUSAL_CODES` and the refusal's types, for a client
+that reads a search slot and a door that answers one. It imports nothing;
+`light.test.ts` walks its module graph. `./search` exports them still.
+
+### Changed — search: the first round of `x-order=recent` is sized from `limit`
+
+On FTS5, `recent` asked the engine for 16 candidates and walked 48 records per
+search whatever the `limit`; it now starts from `limit + 1` and three times as
+many, as URI order does, and its statements are counted in what a read cost. In
+a Durable Object, 20 places, `limit=5`, scope given as the places: 755 rows a
+keystroke of one letter where it read 1,711. With one scope entry above every
+place it can read up to a tenth more on two letters (see
+`src/durable/README.md`, "By order").
+
 ### Measured — writes landing during searches, and the Durable Object figures again
 
 `tests/durable-measure.ts --phases=amid`: four typists searching twenty places

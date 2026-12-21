@@ -349,8 +349,12 @@ page or the engine's side is done: 2 to 7 times the rows on the measure above.
 **An index made before, or made with `times: false`, holds no time.** Given a
 `timeOf`, the node still answers from it in URI order and by `relevance`, and
 refuses `x-order=recent` (`SearchError`, a 400) instead of answering in an order
-it cannot know; `status()` says so. `times` is asked of a new index only, so
-provisioning again does not change it. To have `recent`:
+it cannot know; `status()` says so. That is `ftsSearch` on its own. The two
+nodes that take the choice from somewhere else do not leave it to be found read
+by read: `declaredSearch`, for a declaration that names a `time`, and
+`durableSearchNode`, given a `timeOf`, refuse to mount over such an index, and
+say what to drop. `times` is asked of a new index only, so provisioning again
+does not change it. To have `recent`:
 
 1. drop `{table}_docs`, `{table}_fts`, `{table}_vocab` and `{table}_layout`;
 2. call `provisionFtsSearch(executor, table, { prefixes, times: true })`;
