@@ -442,25 +442,21 @@ export class IndexedDBStore implements EntityStore<IndexedDBEntityMeta> {
     meta: IndexedDBEntityMeta,
     uri: string,
   ): Promise<EntityRecord | undefined> {
-    try {
-      const store = await this.getStore();
-      const storageKey = meta.isBytes ? uri : `${meta.storageRoot}${uri}`;
-      return await new Promise<EntityRecord | undefined>((resolve) => {
-        const req = store.get(storageKey);
-        req.onsuccess = () => {
-          const doc = req.result;
-          if (!doc) return resolve(undefined);
-          if (meta.isBytes) {
-            resolve({ payload: (doc as StoredBytes).payload });
-          } else {
-            resolve((doc as StoredEntity).record);
-          }
-        };
-        req.onerror = () => resolve(undefined);
-      });
-    } catch {
-      return undefined;
-    }
+    const store = await this.getStore();
+    const storageKey = meta.isBytes ? uri : `${meta.storageRoot}${uri}`;
+    return await new Promise<EntityRecord | undefined>((resolve, reject) => {
+      const req = store.get(storageKey);
+      req.onsuccess = () => {
+        const doc = req.result;
+        if (!doc) return resolve(undefined);
+        if (meta.isBytes) {
+          resolve({ payload: (doc as StoredBytes).payload });
+        } else {
+          resolve((doc as StoredEntity).record);
+        }
+      };
+      req.onerror = () => reject(req.error ?? new Error("Read failed"));
+    });
   }
 
   /**
@@ -554,19 +550,15 @@ export class IndexedDBStore implements EntityStore<IndexedDBEntityMeta> {
     const format = parsed.params.format ?? "full";
     const onlyKeys = format === "uris";
 
-    try {
-      const entries = await this._walkLeaves(meta, parsed, onlyKeys, true);
-      if (onlyKeys) return entries.map((e) => e.uri);
-      return entries.map((e): Output<EntityRecord> => {
-        if (!e.doc) return [e.uri, undefined as unknown as EntityRecord];
-        if (meta.isBytes) {
-          return [e.uri, { payload: (e.doc as StoredBytes).payload }];
-        }
-        return [e.uri, (e.doc as StoredEntity).record];
-      });
-    } catch {
-      return [];
-    }
+    const entries = await this._walkLeaves(meta, parsed, onlyKeys, true);
+    if (onlyKeys) return entries.map((e) => e.uri);
+    return entries.map((e): Output<EntityRecord> => {
+      if (!e.doc) return [e.uri, undefined as unknown as EntityRecord];
+      if (meta.isBytes) {
+        return [e.uri, { payload: (e.doc as StoredBytes).payload }];
+      }
+      return [e.uri, (e.doc as StoredEntity).record];
+    });
   }
 
   /**
@@ -587,19 +579,15 @@ export class IndexedDBStore implements EntityStore<IndexedDBEntityMeta> {
     const format = parsed.params.format ?? "full";
     const onlyKeys = format === "uris";
 
-    try {
-      const entries = await this._walkLeaves(meta, parsed, onlyKeys, false);
-      if (onlyKeys) return entries.map((e) => e.uri);
-      return entries.map((e): Output<EntityRecord> => {
-        if (!e.doc) return [e.uri, undefined as unknown as EntityRecord];
-        if (meta.isBytes) {
-          return [e.uri, { payload: (e.doc as StoredBytes).payload }];
-        }
-        return [e.uri, (e.doc as StoredEntity).record];
-      });
-    } catch {
-      return [];
-    }
+    const entries = await this._walkLeaves(meta, parsed, onlyKeys, false);
+    if (onlyKeys) return entries.map((e) => e.uri);
+    return entries.map((e): Output<EntityRecord> => {
+      if (!e.doc) return [e.uri, undefined as unknown as EntityRecord];
+      if (meta.isBytes) {
+        return [e.uri, { payload: (e.doc as StoredBytes).payload }];
+      }
+      return [e.uri, (e.doc as StoredEntity).record];
+    });
   }
 
   private async _count(
@@ -609,12 +597,7 @@ export class IndexedDBStore implements EntityStore<IndexedDBEntityMeta> {
     if (parsed.params.pattern !== undefined) {
       throw new Error(`${STORE_NAME}: pattern filter not supported`);
     }
-    try {
-      const entries = await this._walkLeaves(meta, parsed, true, true);
-      return entries.length;
-    } catch {
-      return 0;
-    }
+    return (await this._walkLeaves(meta, parsed, true, true)).length;
   }
 
   // ── Delete ───────────────────────────────────────────────────────

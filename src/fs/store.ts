@@ -225,21 +225,39 @@ export class FsStore implements EntityStore<FsEntityMeta> {
   private async _readOne(uri: string): Promise<EntityRecord | undefined> {
     try {
       assertPathSafe(uri);
-      const stream = await this.executor.readFile(this._dataPath(uri));
-      return { payload: stream };
     } catch {
-      return undefined;
+      return undefined; // Never written, so never there.
     }
+    const path = this._dataPath(uri);
+    try {
+      return { payload: await this.executor.readFile(path) };
+    } catch (err) {
+      return await this._absent(path, err, undefined);
+    }
+  }
+
+  /**
+   * `answer` when nothing is at `path`; otherwise `err`, since what is
+   * there and could not be read is a failure and not a miss.
+   */
+  private async _absent<T>(
+    path: string,
+    err: unknown,
+    answer: T,
+  ): Promise<T> {
+    if (await this.executor.exists(path)) throw err;
+    return answer;
   }
 
   /** List direct-child URIs under a prefix (no recursion). */
   private async _listChildUris(prefixUri: string): Promise<string[]> {
     assertPathSafe(prefixUri);
+    const dir = this._dirForPrefix(prefixUri);
     let files: string[];
     try {
-      files = await this.executor.listFiles(this._dirForPrefix(prefixUri));
-    } catch {
-      return [];
+      files = await this.executor.listFiles(dir);
+    } catch (err) {
+      return await this._absent(dir, err, []);
     }
     const base = prefixUri.replace(/\/+$/, "");
     return files
@@ -266,8 +284,8 @@ export class FsStore implements EntityStore<FsEntityMeta> {
       for await (const relPath of this.executor.walkFiles(dir)) {
         out.push(base ? `${base}/${relPath}` : relPath);
       }
-    } catch {
-      return [];
+    } catch (err) {
+      return await this._absent(dir, err, []);
     }
     return out;
   }
@@ -369,12 +387,20 @@ export class FsStore implements EntityStore<FsEntityMeta> {
     for (const uri of uris) {
       try {
         assertPathSafe(uri);
-        await this.executor.removeFile(this._dataPath(uri));
-        results.push({ success: true });
       } catch {
-        // File may not exist — succeed silently (matches the
-        // miss-is-not-an-error convention).
+        results.push({ success: true }); // Never written, so gone.
+        continue;
+      }
+      const path = this._dataPath(uri);
+      try {
+        await this.executor.removeFile(path)
+          .catch((err) => this._absent(path, err, undefined));
         results.push({ success: true });
+      } catch (err) {
+        results.push({
+          success: false,
+          ...storageFailure(err, "Delete failed", uri),
+        });
       }
     }
     return results;

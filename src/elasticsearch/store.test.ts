@@ -658,3 +658,46 @@ Deno.test("ElasticsearchStore — fn=count over `**` uses pushDownCount (native 
     "deep count must not walk via search/handlers.find",
   );
 });
+
+Deno.test("ElasticsearchStore - a URI is a name, not a web address", async () => {
+  const store = freshStore();
+  const meta = store.entitySupport(BYTES_ENTITY);
+  await store.provisionEntity(meta);
+  const uris = ["a", "a b", "a#b", "a#c", "caf\u00e9"]
+    .map((t) => `store://app/${t}`);
+  await store.write(
+    meta,
+    uris.map((uri, i) => ({ uri, record: { payload: new Uint8Array([i]) } })),
+  );
+  const rows = await store.read<EntityRecord>(meta, uris);
+  assertEquals(rows.map(([, r]) => (r.payload as Uint8Array)[0]), [
+    0,
+    1,
+    2,
+    3,
+    4,
+  ]);
+  const [[, listed]] = await store.read<string[]>(meta, [
+    "store://app/*?fn=ls&format=uris",
+  ]);
+  assertEquals([...(listed as string[])].sort(), uris);
+});
+
+Deno.test("ElasticsearchStore - a failing cluster is not an empty one", async () => {
+  const executor = createMockElasticsearchExecutor();
+  const store = new ElasticsearchStore("test", executor);
+  const meta = store.entitySupport(BYTES_ENTITY);
+  await store.provisionEntity(meta);
+  const down = () => Promise.reject(new Error("503"));
+  Object.assign(executor, { get: down, search: down, count: down });
+  for (
+    const locator of [
+      "store://app/a",
+      "store://app/*?fn=ls",
+      "store://app/**?fn=find",
+      "store://app/*?fn=count",
+    ]
+  ) {
+    await assertRejects(() => store.read(meta, [locator]), Error, "503");
+  }
+});

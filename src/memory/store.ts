@@ -104,6 +104,23 @@ interface Bucket {
   readonly records: Map<string, EntityRecord>;
 }
 
+/**
+ * A record sharing nothing mutable with `record`. Every other backend
+ * gives this by serializing; here the caller's bytes would otherwise be
+ * the store's, and a change to one a silent change to the other.
+ */
+function ownRecord<T>(record: T): T {
+  if (record === null || typeof record !== "object") return record;
+  return Object.fromEntries(
+    Object.entries(record).map(([name, value]) => [
+      name,
+      // `slice` and not a structured clone, which would copy the whole
+      // buffer behind a small view.
+      value instanceof Uint8Array ? value.slice() : structuredClone(value),
+    ]),
+  ) as T;
+}
+
 export class MemoryStore
   implements EntityStore<MemoryEntityMeta>, JournalMedium<MemoryEntityMeta> {
   private readonly buckets = new Map<string, Bucket>();
@@ -224,8 +241,8 @@ export class MemoryStore
       try {
         const normalised = needsBytesNormalisation(record, meta.bytesFields)
           ? await normaliseBytesFields(record, meta.bytesFields)
-          : { ...record };
-        bucket.records.set(uri, normalised);
+          : record;
+        bucket.records.set(uri, ownRecord(normalised));
         results.push({ success: true });
       } catch (err) {
         results.push({
@@ -239,12 +256,12 @@ export class MemoryStore
 
   // ── Read ─────────────────────────────────────────────────────────
 
-  read<T = EntityRecord | undefined>(
+  async read<T = EntityRecord | undefined>(
     meta: MemoryEntityMeta,
     urls: string[],
   ): Promise<Output<T>[]> {
     const bucket = this.buckets.get(meta.support.entity);
-    return dispatchRead<T>(urls, STORE_NAME, {
+    const out = await dispatchRead<unknown>(urls, STORE_NAME, {
       read: (p) => bucket?.records.get(p.uri),
       ls: (p) =>
         applyReadParams(
@@ -273,6 +290,15 @@ export class MemoryStore
           STORE_NAME,
         ),
     });
+    // Copied last, so a page copies the rows it answers and no others.
+    return out.map(([url, payload]): Output<T> => [
+      url,
+      (Array.isArray(payload)
+        ? payload.map((row) =>
+          Array.isArray(row) ? [row[0], ownRecord(row[1])] : row
+        )
+        : ownRecord(payload)) as T,
+    ]);
   }
 
   /**

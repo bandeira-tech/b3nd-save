@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+### Added — what an app may count on from any node
+
+- `./node/conformance`: `nodeConformance(subject, clauses)` asks a node, through
+  `receive`, `read` and `observe` alone, which of `NODE_CLAUSES` it holds, and
+  `unmet(report, needs)` names what an app needs and it lacks. Every backend's
+  profile is pinned in `src/node/conformance.test.ts` and tabled in
+  `src/node/README.md`.
+
+### Fixed — what that check found
+
+- **`SaveClient`: outputs on one URI in one `receive` apply in order.** Writes
+  went to the store before deletes, so `[uri, null], [uri, next]` left the
+  record deleted, on every backend.
+- **A failure is not a miss.** Elasticsearch, IndexedDB and the filesystem
+  answered a failed read, listing or count as `undefined`, `[]` or `0`; SQLite,
+  IPFS and S3's custom entities did so for a single record. They throw now, as
+  SQLite's listings have since 0.14.0. An entity not provisioned still reads as
+  empty. A filesystem delete that fails is reported as failed.
+- **Elasticsearch: a URI is its own name.** `#…` was dropped, so `a#b` and `a`
+  were one record, and names not ASCII were listed percent-encoded, under URIs
+  nobody wrote. **Records whose names hold such characters are stored under a
+  new `_id`**: written before, they must be written again to be found.
+- **S3: a listing names a record with `_` as written.** Its first `_` came back
+  as `://`.
+- **Memory: a record is the store's own.** Changing the bytes handed to `write`
+  or got from `read` changed the record.
+
 ### Changed — search: a declared time and `x-order=recent` agree at mount
 
 A declaration that names a `time` is served with `x-order=recent`; one that

@@ -296,15 +296,12 @@ export class IpfsStore implements EntityStore<IpfsEntityMeta> {
     if (!bucket) return undefined;
     const entry = bucket.index.get(uri);
     if (!entry) return undefined;
-    try {
-      const stream = await this.executor.cat(entry.cid);
-      if (meta.isBytes) return { payload: stream };
-      const bytes = await new Response(stream).bytes();
-      const text = new TextDecoder().decode(bytes);
-      return decodeRecord(meta.fields, JSON.parse(text));
-    } catch {
-      return undefined;
-    }
+    // The index names it, so not getting it is a failure and not a miss.
+    const stream = await this.executor.cat(entry.cid);
+    if (meta.isBytes) return { payload: stream };
+    const bytes = await new Response(stream).bytes();
+    const text = new TextDecoder().decode(bytes);
+    return decodeRecord(meta.fields, JSON.parse(text));
   }
 
   /** Shallow direct-leaves from the entity's in-memory URI index. */

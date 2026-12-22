@@ -172,7 +172,12 @@ Deno.test("MemoryStore - custom entity: write/read round-trip retains values", a
   assert(rec);
   assertEquals((rec as EntityRecord).name, "Alice");
   assertEquals((rec as EntityRecord).age, 30);
-  assert((rec as EntityRecord).blob === blob);
+  assertEquals((rec as EntityRecord).blob, new Uint8Array([1, 2, 3, 4]));
+  // The store's own copy, going in and coming out.
+  blob.fill(0);
+  ((rec as EntityRecord).blob as Uint8Array).fill(9);
+  const [[, again]] = await store.read(meta, ["data://users/alice"]);
+  assertEquals((again as EntityRecord).blob, new Uint8Array([1, 2, 3, 4]));
   assertEquals((rec as EntityRecord).extras, { tags: ["a"] });
 });
 

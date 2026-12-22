@@ -589,10 +589,14 @@ CREATE INDEX IF NOT EXISTS "idx_${meta.tableName}_uri" ON "${meta.tableName}" (u
       );
       if (!res.rows || res.rows.length === 0) return undefined;
       return adaptRowForRead(meta, res.rows[0]);
-    } catch {
-      // `no such table` and other natural read failures surface as
-      // misses — matches the convention that unprovisioned entities
-      // read empty rather than throwing.
+    } catch (err) {
+      // An entity not provisioned has no table, and reads as empty. Any
+      // other failure is not a miss, and is not answered as one.
+      const res = this.executor.query(
+        `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`,
+        [meta.tableName],
+      );
+      if (res.rows && res.rows.length > 0) throw err;
       return undefined;
     }
   }

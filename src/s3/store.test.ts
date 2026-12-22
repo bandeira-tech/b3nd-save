@@ -454,3 +454,18 @@ Deno.test("S3Store — fn=ls remains shallow even when deep keys exist", async (
   // direct leaf survives. Find (above) keeps them; ls drops them.
   assertEquals(raw, ["data://u/alice"]);
 });
+
+Deno.test("S3Store - a listing names a record with `_` as it was written", async () => {
+  const store = freshStore();
+  const meta = store.entitySupport(BYTES_ENTITY);
+  await store.provisionEntity(meta);
+  const uris = ["store://app/_", "store://app/a_b", "store://app/x_y/z_"];
+  await store.write(
+    meta,
+    uris.map((uri) => ({ uri, record: { payload: new Uint8Array([1]) } })),
+  );
+  const [[, found]] = await store.read<string[]>(meta, [
+    "store://app/**?fn=find&format=uris&sortBy=uri",
+  ]);
+  assertEquals(found, uris);
+});

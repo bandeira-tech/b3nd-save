@@ -197,9 +197,9 @@ for (const [name, make] of [["memory", memory], ["sqlite", sqlite]] as const) {
       assertEquals(entries.map(changeIn), [
         { seq: 1, uri: "mutable://app/a", op: "write" },
         { seq: 2, uri: "mutable://app/b/c", op: "write" },
-        // SaveClient hands a store its writes, then its deletes.
-        { seq: 3, uri: "mutable://app/a", op: "write" },
-        { seq: 4, uri: "mutable://app/a", op: "delete" },
+        // In the order received.
+        { seq: 3, uri: "mutable://app/a", op: "delete" },
+        { seq: 4, uri: "mutable://app/a", op: "write" },
       ]);
       assertEquals(await journalHead(client, J), seqKey(J, 4));
       // From a cursor: what came after it.
