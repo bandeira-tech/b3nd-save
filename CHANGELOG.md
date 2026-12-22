@@ -746,7 +746,15 @@ to the part below the prefix only. Results for prefixes that differ from stored
 URIs only by case change: they no longer match. The Postgres store is unchanged;
 its `LIKE` is case-sensitive and has no such cap.
 
-### Fixed — a paged listing keeps its rows and its cursor through `SaveClient`
+### Breaking — a paged listing keeps its rows and its cursor through `SaveClient`
+
+**Code that finds the cursor slot by its empty payload must change.** In 0.14.0
+the last row of a listing with `limit=` reached the caller as
+`[cursorUri, undefined]`; it is now `[cursorUri, { next }]`, as the store always
+answered. A test such as `payload == null && uri.includes("?fn=")` no longer
+sees it and takes it for a record. Know the slot by the request instead: when
+`limit=` was asked, the last row is the slot. That reads both versions, so it
+can ship first.
 
 A listing asked for with `limit=` ends in a cursor slot,
 `[cursorUri, { next }]`. `SaveClient.read` did not expect it. With `format=uris`
