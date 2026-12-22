@@ -27,6 +27,7 @@ await build({
     { name: "./payload", path: "./src/payload.ts" },
     { name: "./read", path: "./src/read.ts" },
     { name: "./dispatch", path: "./src/dispatch.ts" },
+    { name: "./node/conformance", path: "./src/node/conformance.ts" },
     { name: "./memory", path: "./src/memory/mod.ts" },
     { name: "./postgres", path: "./src/postgres/mod.ts" },
     { name: "./mongo", path: "./src/mongo/mod.ts" },
