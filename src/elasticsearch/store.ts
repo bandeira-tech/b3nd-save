@@ -95,18 +95,20 @@ function escapeLuceneRegex(input: string): string {
 /**
  * Parse a URI into the `(protocol, hostname, docId)` tuple. ES index
  * naming gets layered on top by each entity meta.
+ *
+ * By hand and not with `URL`, which reads a URI as a web address: it
+ * drops `#…` (so `a#b` and `a` were one record), resolves `..`, and
+ * percent-encodes what is not ASCII (so a listing named records by URIs
+ * nobody wrote).
  */
 function uriParts(uri: string): {
   protocol: string;
   hostname: string;
   docId: string;
 } {
-  const url = new URL(uri);
-  return {
-    protocol: url.protocol.replace(":", ""),
-    hostname: url.hostname,
-    docId: url.pathname.substring(1),
-  };
+  const parts = /^([^:/]+):\/\/([^/]*)\/?([^]*)$/.exec(uri);
+  if (parts === null) throw new Error(`${STORE_NAME}: not a URI: '${uri}'`);
+  return { protocol: parts[1], hostname: parts[2], docId: parts[3] };
 }
 
 /**
@@ -346,18 +348,14 @@ export class ElasticsearchStore
     meta: ElasticsearchEntityMeta,
     uri: string,
   ): Promise<EntityRecord | undefined> {
-    try {
-      const { protocol, hostname, docId } = uriParts(uri);
-      const index = this._dataIndex(meta, protocol, hostname);
-      const doc = await this.executor.get(index, docId);
-      if (!doc) return undefined;
-      if (meta.isBytes) {
-        return { payload: decodeBase64(doc.payload as string) };
-      }
-      return decodeRecord(meta.fields, doc);
-    } catch {
-      return undefined;
+    const { protocol, hostname, docId } = uriParts(uri);
+    const index = this._dataIndex(meta, protocol, hostname);
+    const doc = await this.executor.get(index, docId);
+    if (!doc) return undefined;
+    if (meta.isBytes) {
+      return { payload: decodeBase64(doc.payload as string) };
     }
+    return decodeRecord(meta.fields, doc);
   }
 
   /**
@@ -444,12 +442,7 @@ export class ElasticsearchStore
     }
     if (format === "uris") body._source = false;
 
-    let result;
-    try {
-      result = await this.executor.search(index, body);
-    } catch {
-      return format === "uris" ? [] : [];
-    }
+    const result = await this.executor.search(index, body);
     if (format === "uris") {
       return result.hits.map((hit) => `${protocol}://${hostname}/${hit._id}`);
     }
@@ -547,12 +540,7 @@ export class ElasticsearchStore
     }
     if (format === "uris") body._source = false;
 
-    let result;
-    try {
-      result = await this.executor.search(index, body);
-    } catch {
-      return format === "uris" ? [] : [];
-    }
+    const result = await this.executor.search(index, body);
     if (format === "uris") {
       return result.hits.map((hit) => `${protocol}://${hostname}/${hit._id}`);
     }
@@ -575,18 +563,14 @@ export class ElasticsearchStore
     const cursorPath = parsed.params.cursor !== undefined
       ? uriParts(parsed.params.cursor).docId
       : undefined;
-    try {
-      return await this.executor.count(index, {
-        query: this._leafQuery(
-          docId,
-          parsed.params.pattern,
-          cursorPath,
-          parsed.params.sortOrder,
-        ),
-      });
-    } catch {
-      return 0;
-    }
+    return await this.executor.count(index, {
+      query: this._leafQuery(
+        docId,
+        parsed.params.pattern,
+        cursorPath,
+        parsed.params.sortOrder,
+      ),
+    });
   }
 
   // ── Delete ───────────────────────────────────────────────────────
