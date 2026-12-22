@@ -171,6 +171,18 @@ function isCursorSlot(entry: unknown): entry is CursorSlot {
     (typeof next === "string" || next === null);
 }
 
+interface PendingDelete {
+  wireUri: string;
+  storeUri: string;
+  /** Its place in the batch received. */
+  index: number;
+}
+
+interface PendingWrite<TIn> extends PendingDelete {
+  record: EntityRecord;
+  wire: TIn;
+}
+
 export class SaveClient<TIn = unknown, TOut = TIn> extends ObserveEmitter
   implements ProtocolInterfaceNode {
   readonly mapper: SaveMapper<TIn, TOut>;
@@ -195,20 +207,32 @@ export class SaveClient<TIn = unknown, TOut = TIn> extends ObserveEmitter
     this.meta = store.entitySupport(target);
   }
 
+  /**
+   * Outputs on one URI apply in the order given. The store takes writes
+   * and deletes in separate calls, so an output that would overtake an
+   * earlier one on its URI starts a new pair of calls: a delete and a
+   * write of the same URI always, two writes of it where the store does
+   * not say (`atomicBatch`) that one call applies them in order.
+   */
   async receive(msgs: Output<TIn | null>[]): Promise<ReceiveResult[]> {
     const results: ReceiveResult[] = new Array(msgs.length);
-    const writes: {
-      wireUri: string;
-      storeUri: string;
-      record: EntityRecord;
-      wire: TIn;
-      index: number;
-    }[] = [];
-    const deletes: {
-      wireUri: string;
-      storeUri: string;
-      index: number;
-    }[] = [];
+    let writes: PendingWrite<TIn>[] = [];
+    let deletes: PendingDelete[] = [];
+    let pending = new Map<string, "write" | "delete">();
+    const ordersWrites = this.store.capabilities?.().atomicBatch === true;
+    const inTurn = async (storeUri: string, kind: "write" | "delete") => {
+      const before = pending.get(storeUri);
+      if (
+        before !== undefined &&
+        (before !== kind || (kind === "write" && !ordersWrites))
+      ) {
+        await this._apply(writes, deletes, results);
+        writes = [];
+        deletes = [];
+        pending = new Map();
+      }
+      pending.set(storeUri, kind);
+    };
 
     for (let i = 0; i < msgs.length; i++) {
       const [wireUri, wirePayload] = msgs[i];
@@ -220,6 +244,7 @@ export class SaveClient<TIn = unknown, TOut = TIn> extends ObserveEmitter
         if (wirePayload === null) {
           // Delete — URI-only translation.
           const { uri: storeUri } = await this.mapper.toStore(wireUri);
+          await inTurn(storeUri, "delete");
           deletes.push({ wireUri, storeUri, index: i });
         } else {
           const { uri: storeUri, record } = await this.mapper.toStore(
@@ -231,6 +256,7 @@ export class SaveClient<TIn = unknown, TOut = TIn> extends ObserveEmitter
               "mapper.toStore returned no record for a non-null payload",
             );
           }
+          await inTurn(storeUri, "write");
           writes.push({
             wireUri,
             storeUri,
@@ -247,6 +273,16 @@ export class SaveClient<TIn = unknown, TOut = TIn> extends ObserveEmitter
       }
     }
 
+    await this._apply(writes, deletes, results);
+    return results;
+  }
+
+  /** Hand the store one call of writes and one of deletes. */
+  private async _apply(
+    writes: readonly PendingWrite<TIn>[],
+    deletes: readonly PendingDelete[],
+    results: ReceiveResult[],
+  ): Promise<void> {
     if (writes.length > 0) {
       const writeResults = await this.store.write(
         this.meta,
@@ -274,8 +310,6 @@ export class SaveClient<TIn = unknown, TOut = TIn> extends ObserveEmitter
       }
       if (deletedUris.length > 0) this._emitDeletes(deletedUris);
     }
-
-    return results;
   }
 
   async read<T = TOut | undefined>(urls: string[]): Promise<Output<T>[]> {

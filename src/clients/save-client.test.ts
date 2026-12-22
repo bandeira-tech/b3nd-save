@@ -426,3 +426,56 @@ Deno.test("SaveClient.mapper - encodes structured wire payloads into BYTES_ENTIT
   const [[, bytes]] = await client.read(["mutable://greet"]);
   assertEquals(dec(bytes), JSON.stringify({ msg: "hello" }));
 });
+
+Deno.test("SaveClient - outputs on one URI in one receive apply in order", async () => {
+  const store = new MemoryStore();
+  const client = await bytesClient(store);
+  await client.receive([["d://a", enc("old")], ["d://b", enc("old")]]);
+  const seen: string[] = [];
+  const write = store.write.bind(store);
+  const remove = store.delete.bind(store);
+  store.write = (m, e) => {
+    seen.push(`write ${e.map((x) => x.uri)}`);
+    return write(m, e);
+  };
+  store.delete = (m, u) => {
+    seen.push(`delete ${u}`);
+    return remove(m, u);
+  };
+
+  const results = await client.receive([
+    ["d://a", null],
+    ["d://a", enc("new")],
+    ["d://b", enc("new")],
+    ["d://b", null],
+  ]);
+  assertEquals(results.map((x) => x.accepted), [true, true, true, true]);
+  const [[, a], [, b]] = await client.read(["d://a", "d://b"]);
+  assertEquals(dec(a), "new");
+  assertEquals(b, undefined);
+  assertEquals(seen, [
+    "delete d://a",
+    "write d://a,d://b",
+    "delete d://b",
+  ]);
+
+  // Nothing overtakes anything: one call of each, as many as there are.
+  seen.length = 0;
+  await client.receive([["d://a", null], ["d://b", enc("x")], ["d://c", null]]);
+  assertEquals(seen, ["write d://b", "delete d://a,d://c"]);
+});
+
+Deno.test("SaveClient - a URI written twice shares a call only where the store orders one", async () => {
+  for (const atomicBatch of [false, true]) {
+    const store = new MemoryStore();
+    store.capabilities = () => ({ atomicBatch });
+    const client = await bytesClient(store);
+    let calls = 0;
+    const write = store.write.bind(store);
+    store.write = (m, e) => (calls++, write(m, e));
+    await client.receive([["d://a", enc("one")], ["d://a", enc("two")]]);
+    assertEquals(calls, atomicBatch ? 1 : 2);
+    const [[, a]] = await client.read(["d://a"]);
+    assertEquals(dec(a), "two");
+  }
+});
