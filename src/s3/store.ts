@@ -100,10 +100,14 @@ function uriToKey(uri: string): string {
   return uri.replace("://", "_").replace(/^\//, "");
 }
 
-/** Inverse of `uriToKey` with `.bin` suffix stripping. */
-function keyTailToUri(tail: string): string {
+/**
+ * The URI of the key ending in `tail` below `prefixUri`. Only the first
+ * `_` of a whole key stands for `://`; below a prefix the tail is as it
+ * was written, `_` and all.
+ */
+function keyTailToUri(prefixUri: string, tail: string): string {
   const noExt = tail.endsWith(EXT) ? tail.slice(0, -EXT.length) : tail;
-  return noExt.replace("_", "://");
+  return prefixUri === "" ? noExt.replace("_", "://") : `${prefixUri}${noExt}`;
 }
 
 /**
@@ -315,13 +319,9 @@ export class S3Store implements EntityStore<S3EntityMeta> {
     const stream = await this.executor.getObject(this._dataKey(meta, uri));
     if (!stream) return undefined;
     if (meta.isBytes) return { payload: stream };
-    try {
-      const bytes = await new Response(stream).bytes();
-      const text = new TextDecoder().decode(bytes);
-      return decodeRecord(meta.fields, JSON.parse(text));
-    } catch {
-      return undefined;
-    }
+    const bytes = await new Response(stream).bytes();
+    const text = new TextDecoder().decode(bytes);
+    return decodeRecord(meta.fields, JSON.parse(text));
   }
 
   /** List direct-child URIs under a prefix (no recursion into sub-prefixes). */
@@ -336,7 +336,7 @@ export class S3Store implements EntityStore<S3EntityMeta> {
       if (!key.endsWith(EXT)) continue;
       const tail = key.slice(keyPrefix.length);
       if (tail.includes("/")) continue;
-      uris.push(`${prefixUri}${keyTailToUri(tail)}`);
+      uris.push(keyTailToUri(prefixUri, tail));
     }
     return uris;
   }
@@ -365,7 +365,7 @@ export class S3Store implements EntityStore<S3EntityMeta> {
     for (const key of keys) {
       if (!key.endsWith(EXT)) continue;
       const tail = key.slice(keyPrefix.length);
-      uris.push(`${prefixUri}${keyTailToUri(tail)}`);
+      uris.push(keyTailToUri(prefixUri, tail));
     }
     return uris;
   }
