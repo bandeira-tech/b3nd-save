@@ -70,6 +70,16 @@ What the rows mean for a protocol:
   or fold names before they become URIs.
 - **`address.long`, `list.long`**: keep a URI's path under 256 characters.
 
+## Following pages
+
+With `limit=`, the last row of a listing is its cursor slot,
+`[locator, { next
+}]`: know it by having asked for a page, not by what it holds.
+`next: null` says there is no more. A `next` that is not null says only that
+there may be: when the last page is exactly full, some backends name a page that
+turns out empty. Follow it to the end, or show "more" once the next page has a
+row.
+
 ## Not checked
 
 That two writers on one URI cannot lose an update (no node offers a precondition
